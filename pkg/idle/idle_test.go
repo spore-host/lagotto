@@ -637,7 +637,10 @@ func TestCreateOneShotsIdempotent(t *testing.T) {
 func TestMarkActive(t *testing.T) {
 	ctx := context.Background()
 	table := lifecycletest.New()
-	c, _ := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return table, nil }, Owner: "alice"})
+	// The creator marked it more than the mark bound ago: libs v0.58.0's
+	// Claim (the holder's, below) refuses a younger MarkActive.
+	c, _ := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return table, nil }, Owner: "alice",
+		Now: func() time.Time { return time.Now().Add(-(lifecycle.DefaultMarkBound + time.Minute)) }})
 	if err := MarkActive(ctx, c, region, "create watch w-1"); err != nil {
 		t.Fatal(err)
 	}
