@@ -305,6 +305,49 @@ func TestClaimOnlyAfterGrace(t *testing.T) {
 	}
 }
 
+// TestGraceSlack is lagotto#356: the run a whole number of ticks after the
+// one that started the idle clock fires a little earlier in its second, so
+// it measures the region idle for just under the grace. Within GraceSlack
+// of the grace it reports (and claims) on time, rather than a tick later;
+// further short, it waits. The idle line says the slack.
+func TestGraceSlack(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		short time.Duration // how far short of the grace the run measures
+		want  Outcome
+	}{
+		{"a few hundred ms short (scheduler jitter)", 300 * time.Millisecond, OutcomeReported},
+		{"exactly the slack short", GraceSlack, OutcomeReported},
+		{"just past the slack", GraceSlack + time.Millisecond, OutcomeWaiting},
+		{"a tick short", time.Hour, OutcomeWaiting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := context.Background()
+			if r := Tick(ctx, h.cfg(false), h.deps()); r.Outcome != OutcomeWaiting {
+				t.Fatalf("first tick %+v", r)
+			}
+			h.advance(24*time.Hour - tc.short)
+			r := Tick(ctx, h.cfg(false), h.deps())
+			if r.Outcome != tc.want || r.Err != nil {
+				t.Fatalf("%s short of the grace: %+v\n%s", tc.short, r, h.log())
+			}
+			want := "active=false idle_for=" + (24*time.Hour - tc.short).Round(time.Second).String() + " grace=24h0m0s slack=1m0s"
+			if !strings.Contains(h.log(), want) {
+				t.Errorf("the idle line does not give the slack (%q):\n%s", want, h.log())
+			}
+		})
+	}
+	// A grace under two minutes (a live check's LAGOTTO_IDLE_GRACE) gets
+	// half its length.
+	for grace, want := range map[time.Duration]time.Duration{24 * time.Hour: time.Minute, 2 * time.Minute: time.Minute,
+		time.Minute: 30 * time.Second, 30 * time.Second: 15 * time.Second} {
+		if c := (Config{Grace: grace}); c.slack() != want || c.due() != grace-want {
+			t.Errorf("grace %s: slack %s, due %s; want slack %s", grace, c.slack(), c.due(), want)
+		}
+	}
+}
+
 // TestPostClaimRecheckReleases: a watch appears between the verdict and the
 // claim's re-read. The teardown re-reads after claiming, finds it, and gives
 // the lease back without planning anything.

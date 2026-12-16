@@ -638,6 +638,17 @@ non-positive value is ignored with a warning and 24 h is used. `lagotto deploy`
 does not set the variable, and a deploy that changes the function's
 configuration drops one you set by hand. Any activity restarts the clock.
 
+A run that measures the region idle for up to **a minute short** of the grace
+takes it as passed (lagotto#356; half the grace for one under two minutes).
+The idle poller runs once an hour, so the default grace is a whole number of
+its runs, and the run a grace after the one that started the clock may fire a
+moment earlier in its second: judged to the millisecond, the teardown came at
+24 h or at 25 h at random. Each idle `idle-verdict` line ends with the slack:
+
+```text
+idle-verdict region=<r> active=false idle_for=23h59m59s grace=24h0m0s slack=1m0s
+```
+
 ### What happens once the grace has passed
 
 Each poller removes **its own region only**. It never deletes, schedules the
