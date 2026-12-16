@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Built and tested with Go 1.27.5 and `golang.org/x/net` v0.64.0** (from
+  1.27.4 and v0.62.0), in both modules, for GO-2026-7051 (excessive CPU in
+  IDNA processing in `net/http` and `x/net/idna`) and GO-2026-7052 (excessive
+  CPU in `httputil.ReverseProxy` and HTTP/2 when forwarding many trailers),
+  both reachable from the poller's and the CLI's HTTP clients. The `x/net`
+  bump brings `golang.org/x/crypto` v0.60.0, `x/sync` v0.25.0, `x/sys`
+  v0.50.0, `x/term` v0.48.0 and `x/text` v0.44.0.
+
 ## [0.74.0] - 2026-11-26
 
 ### Changed
