@@ -880,6 +880,28 @@ deletes nothing, and `SPORE_LASTMILE=reap` still reports (libs#79 and
 lagotto#328 turn it on). `lagotto teardown --iam-roles` and `--plan --mode
 reap` delete.
 
+**The last mile's report is a forecast** (lagotto#344). In report mode no
+poller removes its region, and each poller's report gives its lease back
+ACTIVE, which restarts its region's grace, so idle regions whose graces end
+hours apart are never all past them at once: a report that waited for every
+poller to be gone would never show the plan. So the last mile counts a region
+whose poller will remove it (lagotto's function, its rate schedule ENABLED, no
+one-shot job pending, nothing in use there, its lifecycle item not in use) as
+pending, not as a blocker, and reports the plan reap mode makes once those
+pollers have run:
+
+```text
+debug: lastmile: account-wide REPORT outcome=would-delete type=AWS::IAM::Role name="lagotto-capacity-poller-role" arn=...
+debug: lastmile: account-wide REPORT outcome=would-remove-after-pollers why="nothing else needs them: they go once the pollers have removed their regions" pending="us-east-1: its poller would remove the region once idle for 24h0m0s (idle for 3h0m0s); us-west-2: its poller would remove the region once idle for 24h0m0s (its idle time starts at its next run)"
+```
+
+A region whose item is not IDLE (its poller has just reported, or has not run
+yet) has no idle time to give. A poller whose rate schedule is DISABLED never
+runs, so never removes its region: it blocks, and says so, as does everything
+else above (a region in use, a creator running, the global scope's own
+grace). Reap mode, and `lagotto teardown --iam-roles`' check before it
+deletes, do not forecast: they go ahead only once no poller is left.
+
 ### Report mode (this release)
 
 The poller runs steps 1 to 7 as a report: it claims the lease, re-checks,

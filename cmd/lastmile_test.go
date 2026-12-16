@@ -27,6 +27,7 @@ import (
 	"github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/lagotto/pkg/awscfg"
+	"github.com/spore-host/lagotto/pkg/idle"
 	"github.com/spore-host/lagotto/pkg/inventory"
 	"github.com/spore-host/lagotto/pkg/inventory/inventorytest"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
@@ -1257,8 +1258,10 @@ func (w *lmWorld) idleGlobal(d time.Duration) {
 
 // TestLastMileAccountWideReport: past the global grace, with no poller, job
 // or item anywhere, the last mile reports what the account-wide teardown
-// would remove, and writes nothing; with a poller left, it reports the
-// blocker.
+// would remove, and writes nothing; with an idle region's poller left, it
+// reports the same plan, once that poller has removed its region
+// (lagotto#344); with a poller that never runs, or one in an active region,
+// it reports the blocker.
 func TestLastMileAccountWideReport(t *testing.T) {
 	w := newLMWorld(t)
 	lmAccountWide(w)
@@ -1281,16 +1284,60 @@ func TestLastMileAccountWideReport(t *testing.T) {
 		t.Errorf("%d write(s); report mode writes none", w.writes()-before)
 	}
 
-	w = newLMWorld(t)
-	lmAccountWide(w)
-	w.facts.Regions[1].Function = inventorytest.Deployed("us-west-2", "123456789012").Function
-	w.facts.Regions[1].Schedules = inventorytest.Deployed("us-west-2", "123456789012").Schedules
+	// An idle region's poller, 3 h into its grace: it removes its region
+	// first, and the plan is the same (lagotto#344).
+	withPoller := func(state string, watches int) *lmWorld {
+		w := newLMWorld(t)
+		lmAccountWide(w)
+		w.idleGlobal(25 * time.Hour)
+		d := inventorytest.Deployed(lmWest, lmAccount)
+		w.facts.Regions[1].Function, w.facts.Regions[1].Schedules = d.Function, d.Schedules
+		w.facts.Regions[1].Schedules[0].State = state
+		w.facts.Regions[1].ActiveWatches = watches
+		w.advance(-3 * time.Hour)
+		if _, _, err := w.participant(idle.PollerOwner(lmWest)).Observe(context.Background(), tags.ToolLagotto, lmWest, false); err != nil {
+			t.Fatal(err)
+		}
+		w.advance(3 * time.Hour)
+		return w
+	}
+	w = withPoller("ENABLED", 0)
+	before = w.writes()
 	probeCmd(t, "lm-probe", "", nil)
 	if _, stderr, err = execRoot(t, "lm-probe", "--verbose"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stderr, `account-wide REPORT outcome=blocked`) || !strings.Contains(stderr, "us-west-2: a poller is deployed") {
-		t.Errorf("no blocker reported:\n%s", stderr)
+	for _, want := range []string{
+		`debug: lastmile: account-wide REPORT outcome=would-delete type=AWS::IAM::Role name="lagotto-capacity-poller-role"`,
+		`debug: lastmile: account-wide REPORT outcome=would-remove-after-pollers why="nothing else needs them: they go once the pollers have removed their regions" ` +
+			`pending="us-west-2: its poller would remove the region once idle for 24h0m0s (idle for 3h0m0s)"`,
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	if w.writes() != before {
+		t.Errorf("%d write(s); report mode writes none", w.writes()-before)
+	}
+	// A poller whose rate schedule is DISABLED never runs: it blocks.
+	withPoller("DISABLED", 0)
+	probeCmd(t, "lm-probe", "", nil)
+	if _, stderr, err = execRoot(t, "lm-probe", "--verbose"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr, `account-wide REPORT outcome=blocked`) ||
+		!strings.Contains(stderr, "us-west-2: a poller is deployed, but its rate schedule is DISABLED, so it never runs and never removes its region") {
+		t.Errorf("no blocker reported for a DISABLED poller:\n%s", stderr)
+	}
+	// So does one in a region in use.
+	withPoller("ENABLED", 1)
+	probeCmd(t, "lm-probe", "", nil)
+	if _, stderr, err = execRoot(t, "lm-probe", "--verbose"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr, `account-wide REPORT outcome=blocked`) || !strings.Contains(stderr, "us-west-2: a poller is deployed") ||
+		!strings.Contains(stderr, "us-west-2: in use (1 active watch(es))") {
+		t.Errorf("no blocker reported for an active region's poller:\n%s", stderr)
 	}
 	// A function lagotto does not remove (untagged: an older lagotto's, or
 	// not lagotto's) is named as such: no poller will ever remove it.

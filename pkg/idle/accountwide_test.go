@@ -90,6 +90,14 @@ func (w *awWorld) run(reap bool, grace time.Duration) AccountWideResult {
 	return TearDownAccountWide(context.Background(), w.cfg(reap, grace), w.deps())
 }
 
+// forecast is a run with AccountWideConfig.Forecast, as the last mile makes
+// it (lagotto#344).
+func (w *awWorld) forecast(reap bool, grace time.Duration) AccountWideResult {
+	cfg := w.cfg(reap, grace)
+	cfg.Forecast = true
+	return TearDownAccountWide(context.Background(), cfg, w.deps())
+}
+
 func (w *awWorld) log() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -214,14 +222,19 @@ func TestAccountWideReportWritesNothing(t *testing.T) {
 }
 
 // TestAccountWideBlockers: each condition keeps everything, in either mode,
-// and nothing is deleted.
+// and nothing is deleted. A forecast (the last mile's report, lagotto#344)
+// is blocked by each too, except by an idle region's poller, which removes
+// its region first: that region is pending, and the plan is reported.
 func TestAccountWideBlockers(t *testing.T) {
 	ctx := context.Background()
 	cases := map[string]struct {
 		set  func(w *awWorld)
 		want string
+		// pending: a forecast reports this region pending, not blocking.
+		pending string
 	}{
-		"a poller": {func(w *awWorld) { w.src.SetRegion(inventorytest.Deployed("us-west-2", acct)) }, "us-west-2: a poller is deployed (it removes its region once idle for 24h0m0s)"},
+		"a poller": {func(w *awWorld) { w.src.SetRegion(inventorytest.Deployed("us-west-2", acct)) }, "us-west-2: a poller is deployed (it removes its region once idle for 24h0m0s)",
+			"us-west-2: its poller would remove the region once idle for 24h0m0s (its idle time starts at its next run)"},
 		"an idle poller with its own grace": {func(w *awWorld) {
 			r := inventorytest.Deployed("us-west-2", acct)
 			r.Function.IdleGrace = "30m"
@@ -231,16 +244,45 @@ func TestAccountWideBlockers(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.advance(10 * time.Minute)
-		}, "us-west-2: a poller is deployed (it removes its region once idle for 30m0s; idle for 10m0s)"},
+		}, "us-west-2: a poller is deployed (it removes its region once idle for 30m0s; idle for 10m0s)",
+			"us-west-2: its poller would remove the region once idle for 30m0s (idle for 10m0s)"},
+		// A poller whose rate schedule is DISABLED never runs, so never
+		// removes its region (lagotto#348).
+		"a poller whose schedule is DISABLED": {func(w *awWorld) {
+			r := inventorytest.Deployed("us-west-2", acct)
+			r.Schedules[0].State = "DISABLED"
+			w.src.SetRegion(r)
+		}, "us-west-2: a poller is deployed, but its rate schedule is DISABLED, so it never runs and never removes its region; " +
+			"arm a watch there (which switches it on), or run 'lagotto deploy --teardown --region us-west-2'", ""},
+		"an active region's poller": {func(w *awWorld) {
+			r := inventorytest.Deployed("us-west-2", acct)
+			r.ActiveWatches = 1
+			w.src.SetRegion(r)
+		}, "us-west-2: in use (1 active watch(es))", ""},
+		"an idle poller whose item is under a live lease": {func(w *awWorld) {
+			w.src.SetRegion(inventorytest.Deployed("us-west-2", acct))
+			c := w.client(PollerOwner("us-west-2"))
+			if _, _, err := c.Observe(ctx, Tool, "us-west-2", false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Claim(ctx, Tool, "us-west-2", 0); err != nil {
+				t.Fatal(err)
+			}
+		}, "us-west-2: its lifecycle item is in use (a teardown holds its lease (lagotto-poller/us-west-2)", ""},
+		"an idle poller with a pending job": {func(w *awWorld) {
+			r := inventorytest.Deployed("us-west-2", acct)
+			r.Schedules = append(r.Schedules, inventory.Schedule{Group: runtimeiam.TeardownScheduleGroup, Name: FunctionJobName, State: "ENABLED"})
+			w.src.SetRegion(r)
+		}, "us-west-2: one-shot job lagotto-teardown-function is pending", ""},
 		"a pending job": {func(w *awWorld) {
 			w.src.SetRegion(inventory.Region{Region: "us-west-2", Schedules: []inventory.Schedule{{Group: runtimeiam.TeardownScheduleGroup,
 				Name: FunctionJobName}}})
-		}, "us-west-2: one-shot job lagotto-teardown-function is pending"},
+		}, "us-west-2: one-shot job lagotto-teardown-function is pending", ""},
 		"an ACTIVE item (watch --local)": {func(w *awWorld) {
 			if err := w.client("bob").MarkActive(ctx, Tool, "us-west-2"); err != nil {
 				t.Fatal(err)
 			}
-		}, "us-west-2: its lifecycle item is in use (marked active at"},
+		}, "us-west-2: its lifecycle item is in use (marked active at", ""},
 		"a live regional lease": {func(w *awWorld) {
 			c := w.client(PollerOwner("us-west-2"))
 			if _, _, err := c.Observe(ctx, Tool, "us-west-2", false); err != nil {
@@ -249,12 +291,12 @@ func TestAccountWideBlockers(t *testing.T) {
 			if _, err := c.Claim(ctx, Tool, "us-west-2", 0); err != nil {
 				t.Fatal(err)
 			}
-		}, "us-west-2: its lifecycle item is in use (a teardown holds its lease (lagotto-poller/us-west-2)"},
+		}, "us-west-2: its lifecycle item is in use (a teardown holds its lease (lagotto-poller/us-west-2)", ""},
 		"a hold": {func(w *awWorld) {
 			if err := w.client("bob").AddHold(ctx, Tool, "us-west-2", "spawn"); err != nil {
 				t.Fatal(err)
 			}
-		}, "us-west-2: its lifecycle item is in use (held by"},
+		}, "us-west-2: its lifecycle item is in use (held by", ""},
 		"an item that cannot be read": {func(w *awWorld) {
 			w.tables["us-west-2"].Err = func(op string, _ any) error {
 				if op == "GetItem" {
@@ -262,30 +304,126 @@ func TestAccountWideBlockers(t *testing.T) {
 				}
 				return nil
 			}
-		}, "us-west-2: could not read its lifecycle item"},
-		"a region that cannot be read": {func(w *awWorld) { w.src.Fail("us-west-2 Poller", errors.New("AccessDenied")) }, "us-west-2: could not be read in full"},
-		"IAM that cannot be read":      {func(w *awWorld) { w.src.Fail("global CLIPolicy", errors.New("AccessDenied")) }, "the footprint could not be read in full"},
+		}, "us-west-2: could not read its lifecycle item", ""},
+		"a region that cannot be read": {func(w *awWorld) { w.src.Fail("us-west-2 Poller", errors.New("AccessDenied")) }, "us-west-2: could not be read in full", ""},
+		"IAM that cannot be read":      {func(w *awWorld) { w.src.Fail("global CLIPolicy", errors.New("AccessDenied")) }, "the footprint could not be read in full", ""},
 		"an active region": {func(w *awWorld) {
 			w.src.SetRegion(inventory.Region{Region: "us-west-2", Tables: inventorytest.Deployed("us-west-2", acct).Tables, ActiveWatches: 1})
-		}, "us-west-2: in use"},
+		}, "us-west-2: in use", ""},
 	}
 	for name, c := range cases {
 		for _, reap := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/reap=%t", name, reap), func(t *testing.T) {
-				w := newAWWorld(t)
-				c.set(w)
-				r := w.run(reap, 0)
-				if r.Outcome != AccountWideBlocked || !strings.Contains(strings.Join(r.Blockers, "\n"), c.want) {
-					t.Errorf("%+v\n%s", r, w.log())
-				}
-				if len(w.ev.list()) != 0 {
-					t.Errorf("deleted %v", w.ev.list())
-				}
-				if _, ok := w.global(); ok {
-					t.Error("a blocked run made a global item")
-				}
-			})
+			for _, forecast := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/reap=%t/forecast=%t", name, reap, forecast), func(t *testing.T) {
+					w := newAWWorld(t)
+					c.set(w)
+					before := w.writes()
+					r := w.run(reap, 0)
+					if forecast {
+						r = w.forecast(reap, 0)
+					}
+					switch {
+					case forecast && !reap && c.pending != "":
+						if r.Outcome != AccountWideWouldAfterPollers || strings.Join(r.Pending, "\n") != c.pending || len(r.Blockers) != 0 ||
+							r.Result.Count(fp.OutcomeWouldDelete) != len(allAccountWide) {
+							t.Errorf("%+v\n%s", r, w.log())
+						}
+						if want := fmt.Sprintf("pending=%q", c.pending); !strings.Contains(w.log(), want) {
+							t.Errorf("log lacks %s:\n%s", want, w.log())
+						}
+						if strings.Contains(w.log(), "dead_item") {
+							t.Errorf("a pending region was judged dead:\n%s", w.log())
+						}
+					case r.Outcome != AccountWideBlocked || !strings.Contains(strings.Join(r.Blockers, "\n"), c.want):
+						t.Errorf("%+v\n%s", r, w.log())
+					}
+					if len(w.ev.list()) != 0 {
+						t.Errorf("deleted %v", w.ev.list())
+					}
+					if _, ok := w.global(); ok {
+						t.Error("a blocked run made a global item")
+					}
+					if !reap && w.writes() != before {
+						t.Errorf("report mode wrote %d time(s)", w.writes()-before)
+					}
+				})
+			}
 		}
+	}
+}
+
+// TestAccountWideForecastStaggered is lagotto#344: two idle regions whose
+// graces end hours apart, in report mode. us-east-1's poller has reported
+// (its report gave its lease back ACTIVE, which restarts its grace);
+// us-west-2's is 3 h into its grace. Neither is past its grace, and the
+// report never was for both at once, so without a forecast the last mile
+// reports a blocker on every run. With one it reports the plan, with both
+// regions pending, and writes nothing.
+func TestAccountWideForecastStaggered(t *testing.T) {
+	ctx := context.Background()
+	w := newAWWorld(t)
+	for _, r := range []string{region, "us-west-2"} {
+		w.src.SetRegion(inventorytest.Deployed(r, acct))
+	}
+	east := w.client(PollerOwner(region))
+	w.advance(-25 * time.Hour)
+	if _, _, err := east.Observe(ctx, Tool, region, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.client("an earlier run").Observe(ctx, Tool, lifecycle.ScopeGlobal, false); err != nil {
+		t.Fatal(err)
+	}
+	w.advance(22 * time.Hour)
+	if _, _, err := w.client(PollerOwner("us-west-2")).Observe(ctx, Tool, "us-west-2", false); err != nil {
+		t.Fatal(err)
+	}
+	w.advance(3 * time.Hour)
+	// us-east-1's report: claimed past its grace, given back.
+	l, err := east.Claim(ctx, Tool, region, DefaultGrace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := w.writes()
+
+	r := w.run(false, DefaultGrace)
+	if r.Outcome != AccountWideBlocked || !strings.Contains(strings.Join(r.Blockers, "\n"), "us-west-2: a poller is deployed") {
+		t.Errorf("without a forecast: %+v\n%s", r, w.log())
+	}
+	r = w.forecast(false, DefaultGrace)
+	want := []string{
+		region + ": its poller would remove the region once idle for 24h0m0s (its idle time starts at its next run)",
+		"us-west-2: its poller would remove the region once idle for 24h0m0s (idle for 3h0m0s)",
+	}
+	if r.Outcome != AccountWideWouldAfterPollers || strings.Join(r.Pending, "\n") != strings.Join(want, "\n") ||
+		r.Result.Count(fp.OutcomeWouldDelete) != len(allAccountWide) {
+		t.Fatalf("%+v\n%s", r, w.log())
+	}
+	for _, line := range []string{
+		`account-wide REPORT outcome=would-delete type=AWS::IAM::Role name="lagotto-capacity-poller-role"`,
+		`account-wide REPORT outcome=would-remove-after-pollers why="nothing else needs them: they go once the pollers have removed their regions" pending=`,
+	} {
+		if !strings.Contains(w.log(), line) {
+			t.Errorf("log lacks %s:\n%s", line, w.log())
+		}
+	}
+	if w.writes() != before || len(w.ev.list()) != 0 {
+		t.Errorf("report mode wrote %d time(s), deleted %v", w.writes()-before, w.ev.list())
+	}
+	// The global scope's own grace still holds a forecast back.
+	if err := w.client("deploy").MarkActive(ctx, Tool, lifecycle.ScopeGlobal); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.forecast(false, DefaultGrace); r.Outcome != AccountWideBlocked || !strings.Contains(r.Why, "a creator is running") {
+		t.Errorf("with a creator's mark: %+v", r)
+	}
+	// Reap mode ignores Forecast: the pollers block it, and nothing goes.
+	w2 := newAWWorld(t)
+	w2.src.SetRegion(inventorytest.Deployed("us-west-2", acct))
+	if r := w2.forecast(true, 0); r.Outcome != AccountWideBlocked || len(r.Pending) != 0 || len(w2.ev.list()) != 0 {
+		t.Errorf("reap: %+v, deleted %v", r, w2.ev.list())
 	}
 }
 
