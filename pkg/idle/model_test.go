@@ -447,8 +447,8 @@ type regionSpec struct {
 	// the rate schedule is ENABLED (a watch armed it) rather than DISABLED
 	// (as deploy creates it: lagotto#348).
 	deployed, enabled bool
-	// item: "absent", "idle" (25 h), "active", "stale" (a teardown whose
-	// holder died).
+	// item: "absent", "idle" (25 h), "idling" (3 h: lagotto#344),
+	// "active", "stale" (a teardown whose holder died).
 	item string
 	// jobs are one-shot jobs an earlier run left, due 30 min in.
 	jobs []string
