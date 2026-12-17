@@ -13,7 +13,7 @@ import (
 // tables, so it must name every table that command deletes, the scheduled
 // table included (#250).
 func TestDeployTeardownPromptNamesEveryTable(t *testing.T) {
-	p := deployTeardownPrompt("us-west-2", "123456789012", "lagotto-lambda-123456789012-us-west-2")
+	p := deployTeardownPrompt("us-west-2", "123456789012", "lagotto-lambda-123456789012-us-west-2", nil)
 	for _, want := range []string{watchesTable, historyTable, "lagotto-scheduled-launches", "'lagotto teardown' deletes those"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, p)
@@ -24,7 +24,7 @@ func TestDeployTeardownPromptNamesEveryTable(t *testing.T) {
 // deploy --teardown keeps the per-launch schedules with the scheduled-launches
 // table and names the command that deletes both (#260).
 func TestDeployTeardownPromptNamesTheScheduleDeleter(t *testing.T) {
-	p := deployTeardownPrompt("us-west-2", "123456789012", "bucket")
+	p := deployTeardownPrompt("us-west-2", "123456789012", "bucket", nil)
 	if !strings.Contains(p, "'lagotto-launch-sl-*' schedules") || !strings.Contains(p, "'lagotto teardown' deletes both") {
 		t.Errorf("prompt does not say what deletes the per-launch schedules:\n%s", p)
 	}
@@ -34,15 +34,15 @@ func TestDeployTeardownPromptNamesTheScheduleDeleter(t *testing.T) {
 // manages it, and names a user-supplied --lambda-bucket as retained (#264).
 func TestDeployTeardownPromptArtifactBucket(t *testing.T) {
 	def := "lagotto-lambda-123456789012-us-west-2"
-	p := deployTeardownPrompt("us-west-2", "123456789012", "")
+	p := deployTeardownPrompt("us-west-2", "123456789012", "", nil)
 	if !strings.Contains(p, "then the artifact bucket "+def) || !strings.Contains(p, "lagotto:managed=cli") || strings.Contains(p, "--lambda-bucket") {
 		t.Errorf("default prompt:\n%s", p)
 	}
-	p = deployTeardownPrompt("us-west-2", "123456789012", "my-bucket")
+	p = deployTeardownPrompt("us-west-2", "123456789012", "my-bucket", nil)
 	if !strings.Contains(p, "RETAINED: your --lambda-bucket my-bucket") || !strings.Contains(p, "then the artifact bucket "+def) {
 		t.Errorf("user-bucket prompt:\n%s", p)
 	}
-	p = deployTeardownPrompt("us-west-2", "123456789012", def)
+	p = deployTeardownPrompt("us-west-2", "123456789012", def, nil)
 	if strings.Contains(p, "then the artifact bucket") || !strings.Contains(p, "RETAINED: your --lambda-bucket "+def) {
 		t.Errorf("explicit default-named bucket must be retained, not deleted:\n%s", p)
 	}
@@ -64,13 +64,13 @@ func TestTeardownArtifactBucketRetainsUserSupplied(t *testing.T) {
 	ctx := context.Background()
 	def := deploy.DefaultBucketName("123456789012", "us-west-2")
 	f := &fakeBucketDeleter{}
-	if _, err := teardownArtifactBucket(ctx, f, "us-west-2", "123456789012", def); err != nil || f.calls != 0 {
+	if _, err := teardownArtifactBucket(ctx, f, "us-west-2", "123456789012", def, nil); err != nil || f.calls != 0 {
 		t.Errorf("explicit default-named --lambda-bucket: calls %d err %v", f.calls, err)
 	}
-	if _, err := teardownArtifactBucket(ctx, f, "us-west-2", "123456789012", ""); err != nil || f.calls != 1 {
+	if _, err := teardownArtifactBucket(ctx, f, "us-west-2", "123456789012", "", nil); err != nil || f.calls != 1 {
 		t.Errorf("no --lambda-bucket: calls %d err %v", f.calls, err)
 	}
-	if _, err := teardownArtifactBucket(ctx, f, "us-west-2", "123456789012", "my-bucket"); err != nil || f.calls != 2 {
+	if _, err := teardownArtifactBucket(ctx, f, "us-west-2", "123456789012", "my-bucket", nil); err != nil || f.calls != 2 {
 		t.Errorf("other --lambda-bucket still deletes the managed default: calls %d err %v", f.calls, err)
 	}
 }

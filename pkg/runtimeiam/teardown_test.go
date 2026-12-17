@@ -151,6 +151,100 @@ func TestPollerTeardownGrants(t *testing.T) {
 	}
 }
 
+// TestPollerReadsLagottoStacks (lagotto#368): the poller reads the stack a
+// resource's stack tags name when it is named lagotto* (a migrated
+// `lagotto-prod` as well as `lagotto`), in any region, by ID or name: the
+// pattern the lagotto-cli-user policy reads (cliiam
+// TestPollerReadsTheCLIUsersStacks). A grant on `lagotto` alone kept a
+// deleted lagotto-prod's region and the poller roles forever. It reads no
+// other stack, whose parameters and outputs it does not need: a stack of
+// another name stays kept, the safe direction. It may only read: no other
+// CloudFormation action, and no other account's stacks.
+func TestPollerReadsLagottoStacks(t *testing.T) {
+	doc, err := PolicyDocument("aws", tdAccount, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants := mustGrants(t, doc)
+	stack := func(acct, region, name string) string {
+		return "arn:aws:cloudformation:" + region + ":" + acct + ":stack/" + name + "/0f2c1e30-1111-2222-3333-444455556666"
+	}
+	for s, reads := range map[string]bool{
+		stack(tdAccount, "us-east-1", "lagotto"):        true,
+		stack(tdAccount, "us-east-1", "lagotto-prod"):   true,
+		stack(tdAccount, "eu-west-1", "lagotto-prod"):   true,
+		stack(tdAccount, "us-west-2", "lagottostaging"): true,
+		stack(tdAccount, "us-west-2", "capacity-watch"): false,
+		stack(tdAccount, "us-east-1", "my-lagotto"):     false,
+		stack("210987654321", "us-east-1", "lagotto"):   false,
+	} {
+		if got := Allows(grants, "cloudformation:DescribeStacks", s); got != reads {
+			t.Errorf("the poller may read %s: %t, want %t", s, got, reads)
+		}
+		for _, a := range []string{"cloudformation:DeleteStack", "cloudformation:UpdateStack", "cloudformation:CreateStack",
+			"cloudformation:SetStackPolicy", "cloudformation:ListStackResources", "cloudformation:GetTemplate"} {
+			if Allows(grants, a, s) {
+				t.Errorf("the poller is allowed %s on %s", a, s)
+			}
+		}
+	}
+}
+
+// TestPreStackReadPolicyLacksOnlyTheStackRead (lagotto#368): a runtime
+// policy from before lagotto#368, which read only `stack/lagotto/*` in the
+// footprint's shared statement, is reported as lacking that one read, so
+// `lagotto doctor` names the grant `lagotto setup` adds and nothing else.
+func TestPreStackReadPolicyLacksOnlyTheStackRead(t *testing.T) {
+	doc, err := PolicyDocument("aws", tdAccount, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Version   string
+		Statement []map[string]any
+	}
+	if err := json.Unmarshal([]byte(doc), &p); err != nil {
+		t.Fatal(err)
+	}
+	// Rebuild the pre-#368 statement: DescribeStacks and stack/lagotto/* in
+	// the shared one, beside lambda:ListTags.
+	var kept []map[string]any
+	moved := false
+	for _, st := range p.Statement {
+		if fmt.Sprint(st["Action"]) == "[cloudformation:DescribeStacks]" {
+			moved = true
+			continue
+		}
+		kept = append(kept, st)
+	}
+	shared := false
+	for _, st := range kept {
+		acts, _ := st["Action"].([]any)
+		if !strings.Contains(fmt.Sprint(acts), "lambda:ListTags") {
+			continue
+		}
+		res, _ := st["Resource"].([]any)
+		st["Action"] = append(acts, "cloudformation:DescribeStacks")
+		st["Resource"] = append(res, "arn:aws:cloudformation:*:"+tdAccount+":stack/lagotto/*")
+		shared = true
+	}
+	if !moved || !shared {
+		t.Fatalf("the policy's layout changed (DescribeStacks statement %t, shared statement %t)", moved, shared)
+	}
+	p.Statement = kept
+	old, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff, err := DiffRuntimePolicy(string(old), "us-east-1", tdAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := DistinctActions(diff.Missing); fmt.Sprint(got) != "[cloudformation:DescribeStacks]" {
+		t.Errorf("a pre-#368 policy lacks %v, want only cloudformation:DescribeStacks: %v", got, diff.Missing)
+	}
+}
+
 // TestPollerCannotDeleteAnythingAccountWide: no IAM role, profile or policy
 // of lagotto's is in reach of the poller's IAM writes, nor of its teardown
 // jobs' (the invoke role's) (lagotto#340): the CLI removes them.

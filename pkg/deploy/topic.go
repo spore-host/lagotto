@@ -189,18 +189,24 @@ func (d *Deployer) deleteAlertsTopic(ctx context.Context, region, accountID stri
 }
 
 // isSNSNotFound reports whether err means "that topic isn't there". SNS answers
-// with NotFoundException for a missing topic; some endpoints use the bare
-// "NotFound" query-protocol code, which the SDK surfaces as a generic API error,
-// so fall back to matching the code.
+// GetTopicAttributes and DeleteTopic for a missing topic with NotFoundException
+// (code "NotFound"), and ListTagsForResource with ResourceNotFoundException,
+// whose code is "ResourceNotFound" (lagotto#368 review). An endpoint whose
+// code the SDK does not model surfaces as a generic API error, so the codes
+// are matched too.
 func isSNSNotFound(err error) bool {
 	var nf *snstypes.NotFoundException
 	if errors.As(err, &nf) {
 		return true
 	}
+	var rnf *snstypes.ResourceNotFoundException
+	if errors.As(err, &rnf) {
+		return true
+	}
 	var apiErr interface{ ErrorCode() string }
 	if errors.As(err, &apiErr) {
 		switch apiErr.ErrorCode() {
-		case "NotFound", "NotFoundException", "ResourceNotFoundException":
+		case "NotFound", "NotFoundException", "ResourceNotFound", "ResourceNotFoundException":
 			return true
 		}
 	}

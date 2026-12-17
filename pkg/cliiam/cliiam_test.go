@@ -355,3 +355,28 @@ func TestLeaseSentinelConditionIsThePolicys(t *testing.T) {
 	}
 	t.Fatal("no TeardownLeaseSentinel statement")
 }
+
+// TestPollerReadsTheCLIUsersStacks (lagotto#368): the poller role reads the
+// CloudFormation stacks the lagotto-cli-user policy reads, stack/lagotto*/*,
+// so the poller's idle teardown and an administrator's `lagotto teardown
+// --plan` judge a stack the same way, and a stack of another name is kept by
+// both.
+func TestPollerReadsTheCLIUsersStacks(t *testing.T) {
+	doc, err := runtimeiam.PolicyDocument("aws", "123456789012", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants, err := runtimeiam.ParsePolicy(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, g := range grants {
+		if g.Action == "cloudformation:DescribeStacks" {
+			got = append(got, g.Resource)
+		}
+	}
+	if want := "arn:aws:cloudformation:*:123456789012:" + legacyStackPattern; len(got) != 1 || got[0] != want {
+		t.Errorf("the poller reads stacks %v, want only %s", got, want)
+	}
+}

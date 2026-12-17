@@ -1083,6 +1083,10 @@ The poller's teardown leaves, and logs as `phase=kept`:
 - Capacity reservations, training jobs, the legacy CloudFormation stack
   `lagotto`, and anything matched by name only (made before lagotto#324 tagged
   everything).
+- **Everything in a region a CloudFormation stack owns** (lagotto#348),
+  and the poller and invoke roles while one is left. Such a region reports,
+  but is never removed. Delete the stack, then run `lagotto teardown`
+  ([CloudFormation](#alternate-deploy-via-cloudformation-iac--enterprise)).
 
 The `lagotto-teardown` groups are lagotto's regional **residue**. The CLI's
 **lazy last mile** (libs#78) checks for it after a command succeeds, at most
@@ -1191,6 +1195,95 @@ same region, and moving an existing stack's schedule into another group would
 replace a named resource. The stack's resources carry the template's tags, not
 the spore.host ones ([Tags](#tags)); every lagotto command still finds a
 schedule in `default`.
+
+**lagotto removes nothing in a region a stack owns, so a template region is
+removed by deleting its stack** (lagotto#348). A region where any of
+lagotto's resources (the poller function, its topic or log group, the
+artifact bucket, or a table) carries a stack's tag
+(`aws:cloudformation:stack-name`, CloudFormation's own) is kept whole,
+because the stack's poller runs hourly against all of it. Every lagotto
+teardown judges a region by this one rule:
+
+- The idle teardown and `lagotto teardown --plan` keep every lagotto resource
+  in that region as not deletable: the stack's function, topic and
+  schedule, and the CLI's tables, bucket and log group too. The reason they
+  give is `region deployed by CloudFormation stack <name>; delete the stack,
+  then run 'lagotto teardown'`.
+- The poller and invoke roles stay too, while any such region is left, since
+  the stack's poller runs as one and its schedule assumes the other.
+- `lagotto deploy --teardown` and `lagotto teardown` refuse such a region, and
+  delete nothing. They also refuse a region whose tags name a stack they
+  cannot read, and one where they cannot read the tags of a resource they
+  would delete. A read they would not need does not stop them: `lagotto
+  teardown`, which deletes only the tables, goes ahead when it cannot read
+  the poller function's tags (throttled, or `lambda:GetFunction` denied) and
+  no table names a stack. A resource that is gone stops nothing either, so a
+  re-run after a partial teardown goes ahead.
+- Both resolve the AWS account and its partition first, and refuse without
+  them: the topic's, log group's and bucket's tags are read by ARNs these
+  name, and they are what say a stack owns a region where no table does. An
+  STS failure (expired credentials, say) refuses, and so does an ISO or
+  European Sovereign Cloud region when STS reported no caller ARN.
+- The default artifact bucket is the one exception (lagotto#368). A
+  `lagotto-lambda-<account>-<region>` name that another account owns is not
+  this account's, so it stops nothing, as before: no stack of this account's
+  owns it, and the bucket's own deleter refuses it. S3 answers both that and
+  a read this account may not make with a 403, so lagotto tells them apart by
+  listing the account's own buckets of the name (`s3:ListAllMyBuckets`). When
+  it cannot read the tags of this account's bucket, `deploy --teardown`
+  keeps the bucket alone, says so in its prompt and its error, and deletes
+  the rest of the poller; re-run it once the tags can be read.
+- A template region's poller reports its idle verdict, with `phase=kept` rows
+  giving that reason, but never removes the region.
+- The last mile counts such a region's poller as a blocker, never as
+  pending.
+- `lagotto doctor` says the same. For a DISABLED schedule in the stack's
+  `default` group it never offers a `lagotto deploy`: with no watch active,
+  it offers the stack's own fixes, updating it with this release's template
+  or deleting it; with watches active, only `lagotto extend` and `lagotto
+  watch`, which re-enable the schedule at once, and the stack's update once
+  no watch is active.
+
+To remove the region, check what the stack owns, delete it, and then run
+`lagotto teardown` for what the stack only referenced:
+
+```bash
+aws cloudformation list-stack-resources --stack-name lagotto --region us-east-1
+aws cloudformation delete-stack --stack-name lagotto --region us-east-1
+lagotto teardown --region us-east-1
+```
+
+A stack an older lagotto created may own more than the template does now,
+such as the IAM roles every region's poller uses, or the tables. Deleting
+that stack deletes those as well, so read `list-stack-resources` first.
+
+A stack deleted with its resources retained leaves its tag on what it
+retained, and nothing can remove that tag, so lagotto reads the stack each
+tag names, whatever its name: by its `aws:cloudformation:stack-id` where the
+resource has one (in the stack's own region, for an account-wide resource),
+else by name. The tag is stale once that read finds the stack gone
+(`DELETE_COMPLETE`, or no such stack; one recreated under the same name is
+another stack). A stack it cannot read counts as there.
+
+The poller's role may read the stacks named `lagotto*`
+(`cloudformation:DescribeStacks` on `stack/lagotto*/*`, in every region;
+lagotto#368), the same pattern `lagotto-cli-user` reads: `lagotto` and a
+`lagotto-prod` a migration left. It is the one CloudFormation action the
+role has, and it only reads. Before lagotto#368 it could read only
+`stack/lagotto/*`, and a denied read counts as the stack being there, so to
+such a poller a `lagotto-prod` region, and the poller roles with it, stayed
+kept even once that stack was deleted. `lagotto setup` writes the wider
+grant; until an administrator runs it, a poller keeps such a region, which is
+safe, and `lagotto doctor` reports the runtime policy as out of date.
+
+The poller does not read a stack of any other name: it needs no other
+stack's parameters or outputs. A tag naming one, which it cannot read, counts
+as the stack being there, so the poller keeps that region and the poller
+roles, which is the safe direction. `lagotto teardown --plan`, `lagotto
+teardown` and `deploy --teardown` judge it with their caller's own reads, by
+the same rule: an administrator who may read the stack finds it there or
+gone, and a caller limited to `lagotto-cli-user`'s `stack/lagotto*/*` keeps
+the region, as the poller does.
 
 ```bash
 # Set VERSION to the lagotto release you want, e.g. the one `lagotto version` prints.

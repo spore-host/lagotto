@@ -258,9 +258,21 @@ func PlanTeardown(planned, live *fp.Report, o Options) (*fp.Plan, []Kept, error)
 	}
 	var remaining []fp.Resource
 	var kept []Kept
+	current := map[string]fp.Resource{}
+	if live != nil {
+		for _, r := range live.Resources {
+			current[r.ARN] = r
+		}
+	}
 	for _, r := range planned.Resources {
 		by, isKept := keptBy[r.ARN]
+		why, owned := plannedStackOwner(r, current)
 		switch {
+		case owned:
+			// Never planned: libs' executor re-judges each step with
+			// footprint.Deletable, which does not know the rule yet
+			// (libs#100).
+			kept = append(kept, Kept{Resource: r, Reason: why})
 		case !isKept:
 			remaining = append(remaining, r)
 		case by == "":
@@ -272,4 +284,19 @@ func PlanTeardown(planned, live *fp.Report, o Options) (*fp.Plan, []Kept, error)
 	sort.SliceStable(kept, func(i, j int) bool { return kept[i].Resource.ARN < kept[j].Resource.ARN })
 	plan, err := fp.NewPlan(Tool, Patterns(o), remaining)
 	return plan, kept, err
+}
+
+// plannedStackOwner reports whether the planned resource r belongs to a
+// CloudFormation stack (Classify's StackOwnedReason), and why. The live
+// footprint is the judge where it has r, since it was read now; a plan
+// file's resource it does not have counts as the stack's whenever its own
+// tags, or its own verdict, name one.
+func plannedStackOwner(r fp.Resource, live map[string]fp.Resource) (string, bool) {
+	if cur, ok := live[r.ARN]; ok {
+		return cur.Reason, IsStackKept(cur)
+	}
+	if owner := deploy.OwningStack([]map[string]string{r.Tags}, nil); owner.Owned() {
+		return StackOwnedReason(owner.Name), true
+	}
+	return r.Reason, IsStackKept(r)
 }

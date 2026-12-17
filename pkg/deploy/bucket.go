@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -341,6 +342,18 @@ func isBucketNotFound(err error) bool {
 		return true
 	}
 	return false
+}
+
+// isS3Forbidden reports whether an S3 error is a 403: S3's answer both to a
+// call whose ExpectedBucketOwner is not the bucket's owner and to one the
+// caller may not make.
+func isS3Forbidden(err error) bool {
+	switch apiErrorCode(err) {
+	case "AccessDenied", "Forbidden":
+		return true
+	}
+	var re interface{ HTTPStatusCode() int }
+	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusForbidden
 }
 
 // apiErrorCode returns the smithy API error code of err, or "".

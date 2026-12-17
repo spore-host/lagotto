@@ -19,6 +19,14 @@ only logged a warning); 'lagotto deploy' never sets it. Until then, run this to
 remove them. The match history is deleted with them: keep it with 'lagotto
 history export' first.
 
+It deletes nothing in a region a CloudFormation stack owns (lagotto#348): one
+where any of lagotto's resources, the poller function, its topic or log group,
+the artifact bucket or a table, is tagged aws:cloudformation:stack-name by a
+stack that is not gone, or by one that cannot be read. The stack's poller uses
+these tables. Delete the stack, then run this. It also refuses when it cannot
+read a table's tags, or cannot resolve the AWS account or its partition, which
+name the topic, log group and bucket whose tags it reads.
+
 By default it refuses to delete tables that still hold records, so you don't lose
 match history or a pending scheduled launch; pass --force to delete regardless.
 The scheduled-launches table is deleted only if it carries lagotto's

@@ -149,6 +149,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slow them. A DISABLED schedule in the `lagotto` group is deploy's, stack
   or not, and keeps `lagotto deploy` as the fix. No IAM changes: deploy
   already passes the invoke role to the schedule.
+- **lagotto removes nothing in a region a CloudFormation stack owns**
+  (#368). Now that the template's poller runs and judges its region idle, a
+  region where any of lagotto's resources (the poller function, its topic or
+  log group, the artifact bucket, a table) carries `aws:cloudformation:stack-name`
+  for a stack that is not gone is kept whole. The idle teardown, the
+  account-wide check and `lagotto teardown --plan` keep every resource there,
+  the CLI's tables, bucket and log group as well as the stack's own, as not
+  deletable (`region deployed by CloudFormation stack <name>; delete the
+  stack, then run 'lagotto teardown'`), and the poller and invoke roles while
+  any such region is left; none of it is planned. `lagotto deploy --teardown`
+  and `lagotto teardown` refuse such a region, one whose tags name a stack
+  they cannot read, and one where they cannot read the tags of what they
+  delete, and delete nothing; a read they do not need (for `lagotto
+  teardown`, the poller function's) does not stop them. `lagotto teardown`
+  also refuses, as `deploy --teardown` does, when it cannot resolve the AWS
+  account (an STS failure) or the region's partition, since the topic's, log
+  group's and bucket's tags are read by ARNs these name. A resource that is
+  gone stops nothing: a missing topic, which SNS answers with
+  `ResourceNotFound`, is no unread tag, so a re-run after a partial teardown
+  goes ahead. The default artifact
+  bucket is the exception: a `lagotto-lambda-<account>-<region>` name another
+  account owns is not this account's and stops nothing, and one whose tags
+  cannot be read is kept alone by `deploy --teardown`, which says why in its
+  prompt and error and deletes the rest of the poller. All of them judge by
+  the same rule. Such a region's poller reports its verdict but never
+  removes the region (with reap on, it removes nothing and releases), and
+  the last mile counts its poller as a blocker, never as pending. A stack tag
+  is stale once a read of the stack it names, of whatever name, by its
+  `aws:cloudformation:stack-id` where it has one, finds the stack gone; a
+  stack that cannot be read counts as there. `lagotto doctor` says a
+  template region is removed by deleting the stack, then running `lagotto
+  teardown`. IAM: `lagotto setup` lets the poller's role read the stacks
+  named `lagotto*` (`cloudformation:DescribeStacks` on `stack/lagotto*/*`,
+  read-only, in a statement of its own; it read only `stack/lagotto/*`), the
+  pattern `lagotto-cli-user` reads, so a deleted migrated stack such as
+  `lagotto-prod` no longer keeps its region and the poller roles forever. A
+  stack of another name, which the poller cannot read, counts as there, so
+  its region stays kept, the safe direction; an administrator's `lagotto
+  teardown --plan` judges it. Until an administrator runs `setup`, a
+  `lagotto-prod` region stays kept too and `lagotto doctor` reports the
+  runtime policy lacking that read. `lagotto deploy --teardown` may now list the account's
+  buckets (`s3:ListAllMyBuckets`) to tell another account's bucket from a
+  denied read.
 
 ### Security
 

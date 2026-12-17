@@ -826,9 +826,8 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 		// The footprint's reads of the rest of a region's deployment
 		// (lagotto#326): the poller function, its log group's tags, lagotto's
 		// two schedule groups (lagotto, lagotto-teardown) and their tags, and
-		// the legacy CloudFormation stack (a region a stack still owns is
-		// reported, never torn down), and the poller's own role, read (never
-		// written) for the footprint: the CLI removes it (lagotto#340).
+		// the poller's own role, read (never written) for the footprint: the
+		// CLI removes it (lagotto#340).
 		// One statement to stay well inside the role's inline-policy limit:
 		// each action belongs to one service, so it matches only the resource
 		// of that service. GetFunction returns the function's tags only to a
@@ -836,14 +835,27 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 		// GetFunction), and the delete guard reads those tags.
 		{Effect: "Allow", Action: []string{
 			"lambda:GetFunction", "lambda:ListTags", "logs:ListTagsForResource", "scheduler:GetScheduleGroup",
-			"scheduler:ListTagsForResource", "cloudformation:DescribeStacks", "iam:GetRole",
+			"scheduler:ListTagsForResource", "iam:GetRole",
 		}, Resource: []string{
 			RoleARN(partition, accountID),
 			regional("lambda", "function:"+pollerFunctionName),
 			regional("logs", "log-group:"+pollerLogGroupName+"*"),
 			regional("scheduler", "schedule-group/"+schedgroup.Name+"*"),
-			regional("cloudformation", "stack/lagotto/*"),
 		}},
+		// The CloudFormation stack a resource's stack tags name, for the
+		// footprint: a region a stack still owns is reported, never torn down
+		// (lagotto#348). Stacks named lagotto*, the pattern the
+		// lagotto-cli-user policy reads (a migrated lagotto-prod, read by its
+		// ID, as well as lagotto), not only `lagotto` (lagotto#368). Not every
+		// stack: the poller needs no other stack's parameters or outputs. A
+		// denied read counts as the stack being there, so a stack of another
+		// name keeps its region, and the poller roles, kept, which is the safe
+		// direction; an administrator's `lagotto teardown --plan` judges it.
+		// It is the one CloudFormation action granted, and it only reads. Its
+		// own statement, so a runtime policy from before lagotto#368 is
+		// reported as lacking this read alone.
+		{Effect: "Allow", Action: []string{"cloudformation:DescribeStacks"},
+			Resource: regional("cloudformation", "stack/lagotto*/*")},
 		// Every schedule in lagotto's group, the poller's own included, then the
 		// group itself.
 		{Effect: "Allow", Action: []string{"scheduler:DeleteSchedule"},

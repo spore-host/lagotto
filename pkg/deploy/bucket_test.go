@@ -37,6 +37,7 @@ type fakeS3 struct {
 	listErr   error
 	delOut    *s3.DeleteObjectsOutput
 	bucketsBy [][]string // ListBuckets pages of names
+	bucketErr error      // ListBuckets fails with it
 
 	calls      []string
 	owners     map[string][]string // op → ExpectedBucketOwner values seen
@@ -134,6 +135,9 @@ func (f *fakeS3) ListBuckets(_ context.Context, in *s3.ListBucketsInput, _ ...fu
 	f.rec("ListBuckets", nil)
 	cp := *in
 	f.listBucket = append(f.listBucket, &cp)
+	if f.bucketErr != nil {
+		return nil, f.bucketErr
+	}
 	i := len(f.listBucket) - 1
 	out := &s3.ListBucketsOutput{}
 	if i < len(f.bucketsBy) {

@@ -649,7 +649,11 @@ func TestEvaluate_LegacyStackWarns(t *testing.T) {
 		t.Error("a leftover stack must not fail the report — the poller works fine")
 	}
 	body := c.Summary + "\n" + strings.Join(c.Detail, "\n") + "\n" + strings.Join(c.Fix, "\n")
-	for _, want := range []string{"lagotto", "--migrate-from-cloudformation"} {
+	for _, want := range []string{"lagotto", "--migrate-from-cloudformation",
+		// lagotto#348: a template region is removed by deleting the stack.
+		"lagotto removes nothing in a region a CloudFormation stack deployed", "never removes the region",
+		"'lagotto deploy --teardown' and 'lagotto teardown' refuse the region",
+		"To remove the region, delete the stack", "list-stack-resources --stack-name lagotto", "and then run 'lagotto teardown'"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the finding does not mention %q:\n%s", want, body)
 		}

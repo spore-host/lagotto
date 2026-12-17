@@ -51,6 +51,14 @@ only logged a warning); 'lagotto deploy' never sets it. Until then, run this to
 remove them. The match history is deleted with them: keep it with 'lagotto
 history export' first.
 
+It deletes nothing in a region a CloudFormation stack owns (lagotto#348): one
+where any of lagotto's resources, the poller function, its topic or log group,
+the artifact bucket or a table, is tagged aws:cloudformation:stack-name by a
+stack that is not gone, or by one that cannot be read. The stack's poller uses
+these tables. Delete the stack, then run this. It also refuses when it cannot
+read a table's tags, or cannot resolve the AWS account or its partition, which
+name the topic, log group and bucket whose tags it reads.
+
 By default it refuses to delete tables that still hold records, so you don't lose
 match history or a pending scheduled launch; pass --force to delete regardless.
 The scheduled-launches table is deleted only if it carries lagotto's
@@ -153,6 +161,16 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 	cfg, err := awscfg.Load(ctx, "")
 	if err != nil {
 		return fmt.Errorf("load AWS config: %w", err)
+	}
+
+	// A region a CloudFormation stack owns keeps its tables and launch
+	// schedules too: the stack's poller uses them (lagotto#348).
+	rs, err := teardownRegionStack(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if err := refuseStackRegion(cfg.Region, rs, teardownDeletes()); err != nil {
+		return err
 	}
 
 	store := newTeardownStore(cfg)
@@ -372,6 +390,46 @@ func checkNoPollerAnywhere(ctx context.Context, cfg aws.Config) error {
 			"Remove it first:\n  %s", deploy.PollerFunctionName, strings.Join(regions, ", "), strings.Join(fixes, "\n  "))
 	}
 	return nil
+}
+
+// teardownRegionStack is deploy.Deployer.RegionStack in cfg's region, over
+// the CLI's tables, with the caller's account and the partition its ARNs are
+// in, as `deploy --teardown` resolves them (lagotto#347). Without either it
+// refuses (lagotto#368 review): the topic's, log group's and bucket's tags
+// are read by ARN, and they are what say a stack owns the region when no
+// table does.
+var teardownRegionStack = func(ctx context.Context, cfg aws.Config) (deploy.RegionStackRead, error) {
+	acct, err := setupCallerAccount(ctx, cfg)
+	if err == nil && acct == "" {
+		err = errors.New("STS reported none")
+	}
+	if err != nil {
+		return deploy.RegionStackRead{}, fmt.Errorf("not deleting anything in %s: could not resolve the AWS account (%v), "+
+			"which names the SNS topic, log group and artifact bucket whose tags tell whether a CloudFormation stack owns the region", cfg.Region, err)
+	}
+	partition, err := observedTeardownPartition(cfg.Region)
+	if err != nil {
+		return deploy.RegionStackRead{}, fmt.Errorf("not deleting anything in %s: %w", cfg.Region, err)
+	}
+	return teardownReadRegionStack(ctx, cfg, partition, acct), nil
+}
+
+// teardownReadRegionStack reads RegionStack in partition with accountID. A
+// seam for tests.
+var teardownReadRegionStack = func(ctx context.Context, cfg aws.Config, partition, accountID string) deploy.RegionStackRead {
+	d := deploy.New(cfg)
+	d.SetPartition(partition)
+	return d.RegionStack(ctx, cfg.Region, accountID, cliTables())
+}
+
+// teardownDeletes are the resources RegionStack reads that `lagotto
+// teardown` deletes: the CLI's tables.
+func teardownDeletes() []string {
+	var out []string
+	for _, t := range cliTables() {
+		out = append(out, deploy.TableResource(t))
+	}
+	return out
 }
 
 // teardownPollerExists reports whether the poller runs in cfg's region. A

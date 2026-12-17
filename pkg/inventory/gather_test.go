@@ -67,7 +67,11 @@ func (f *fakeRegionSource) Schedules(context.Context) ([]Schedule, error) {
 }
 func (f *fakeRegionSource) Holds(context.Context) ([]Item, error) { return f.r.Holds, f.err("Holds") }
 func (f *fakeRegionSource) Jobs(context.Context) ([]Item, error)  { return f.r.Jobs, f.err("Jobs") }
-func (f *fakeRegionSource) LegacyStack(context.Context, string) (*Item, error) {
+func (f *fakeRegionSource) LegacyStack(_ context.Context, name string) (*Item, error) {
+	if f.r.Stack == nil || (strings.HasPrefix(name, "arn:") && f.r.Stack.ARN != name) ||
+		(!strings.HasPrefix(name, "arn:") && f.r.Stack.Name != name) {
+		return nil, f.err("LegacyStack") // read by ID or name: not this one
+	}
 	return f.r.Stack, f.err("LegacyStack")
 }
 func (f *fakeRegionSource) BucketTags(context.Context, string, string) (map[string]string, error) {
@@ -300,5 +304,93 @@ func TestGatherRegionReadsOnlyPresentTables(t *testing.T) {
 	gatherRegion(context.Background(), rs, "us-east-1", Options{}.withDefaults())
 	if asked[0] != "unset" {
 		t.Errorf("Activity read in a region with no tables: %q", asked)
+	}
+}
+
+// TestGatherReadsRegionStacks (lagotto#348 review): the stack a region's
+// resources' tags name, of whatever name, is read in the region, by ID when
+// the tags carry one, else by name: there, gone (a stack recreated under the
+// name is another), or (unreadable) left out, with a warning. One read per
+// stack.
+func TestGatherReadsRegionStacks(t *testing.T) {
+	const id = "arn:aws:cloudformation:us-east-1:" + acct + ":stack/lagotto-prod/1"
+	for _, tc := range []struct {
+		name      string
+		byName    bool
+		stack     *Item
+		err       error
+		there, ok bool
+	}{
+		{"there", false, &Item{ARN: id, Name: "lagotto-prod"}, nil, true, true},
+		{"recreated under the name", false, &Item{ARN: "arn:aws:cloudformation:us-east-1:" + acct + ":stack/lagotto-prod/2", Name: "lagotto-prod"}, nil, false, true},
+		{"gone", false, nil, nil, false, true},
+		{"unreadable", false, nil, errors.New("AccessDenied"), false, false},
+		{"by name, there", true, &Item{ARN: id, Name: "lagotto-prod"}, nil, true, true},
+		{"by name, gone", true, nil, nil, false, true},
+	} {
+		src := realAccount()
+		east := src.regions["us-east-1"]
+		key := id
+		for _, it := range []*Item{east.Function, &east.Tables[0].Item} {
+			it.Tags = with(it.Tags, StackNameTag, "lagotto-prod")
+			if !tc.byName {
+				it.Tags[StackIDTag] = id
+			}
+		}
+		if tc.byName {
+			key = "lagotto-prod"
+		}
+		east.Stack = tc.stack
+		src.regions["us-east-1"] = east
+		src.errs = map[string]error{"us-east-1 LegacyStack": tc.err}
+		f, err := Gather(context.Background(), src, acct, Scope{Regions: []string{"us-east-1"}}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		there, ok := f.Regions[0].Stacks[key]
+		if there != tc.there || ok != tc.ok || len(f.Regions[0].Stacks) > 1 {
+			t.Errorf("%s: Stacks = %v; want [%s] %t, %t", tc.name, f.Regions[0].Stacks, key, tc.there, tc.ok)
+		}
+		if warned := strings.Contains(strings.Join(f.Warnings, "\n"), "could not read CloudFormation stack "+key); warned == tc.ok {
+			t.Errorf("%s: warnings %v", tc.name, f.Warnings)
+		}
+	}
+}
+
+// TestGatherReadsAccountWideStacksByID (lagotto#348 review): the stack an
+// account-wide resource's stack-id tag names is read in its own region, by
+// ID, even when Gather was not asked to read that region (a poller reads
+// only its own): there, gone, or (unreadable) left out, with a warning.
+func TestGatherReadsAccountWideStacksByID(t *testing.T) {
+	const id = "arn:aws:cloudformation:us-west-2:" + acct + ":stack/lagotto/1"
+	for _, tc := range []struct {
+		name      string
+		stack     *Item
+		err       error
+		there, ok bool
+	}{
+		{"there", &Item{ARN: id, Name: "lagotto"}, nil, true, true},
+		{"another stack of the name, recreated", &Item{ARN: "arn:aws:cloudformation:us-west-2:" + acct + ":stack/lagotto/2", Name: "lagotto"}, nil, false, true},
+		{"gone", nil, nil, false, true},
+		{"unreadable", nil, errors.New("AccessDenied"), false, false},
+	} {
+		src := realAccount()
+		src.account.Roles[0].Tags = with(src.account.Roles[0].Tags, StackNameTag, "lagotto")
+		src.account.Roles[0].Tags[StackIDTag] = id
+		west := src.regions["us-west-2"]
+		west.Stack = tc.stack
+		src.regions["us-west-2"] = west
+		src.errs = map[string]error{"us-west-2 LegacyStack": tc.err}
+		f, err := Gather(context.Background(), src, acct, Scope{Regions: []string{"us-east-1"}}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		there, ok := f.Account.Stacks[id]
+		if there != tc.there || ok != tc.ok {
+			t.Errorf("%s: Stacks[id] = %t, %t; want %t, %t", tc.name, there, ok, tc.there, tc.ok)
+		}
+		if warned := strings.Contains(strings.Join(f.Warnings, "\n"), "could not read CloudFormation stack "+id); warned == tc.ok {
+			t.Errorf("%s: warnings %v", tc.name, f.Warnings)
+		}
 	}
 }

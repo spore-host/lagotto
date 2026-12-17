@@ -57,7 +57,15 @@ in it, and then the default artifact bucket lagotto-lambda-&lt;account&gt;-&lt;r
 it. The bucket is deleted only when this account owns it and it carries the
 lagotto:managed=cli tag, which deploy writes when it creates the bucket and
 back-fills on an existing default-named bucket. A --lambda-bucket you supplied
-is never tagged or deleted.
+is never tagged or deleted. --teardown deletes nothing in a region a
+CloudFormation stack owns: one where any of lagotto's resources (the poller
+function, its topic or log group, the artifact bucket or a table) is tagged
+aws:cloudformation:stack-name by a stack that is not gone, or by one that cannot
+be read. Delete the stack, then run 'lagotto teardown' (lagotto#348). It also
+refuses when it cannot read the tags of the poller function, its log group or
+topic. A default bucket whose tags it cannot read is kept, with the reason, and
+the rest is deleted; one another account owns is not this account's to delete
+(lagotto#368).
 
 ```
 lagotto deploy [flags]
