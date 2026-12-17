@@ -761,6 +761,18 @@ func TestMarkActive(t *testing.T) {
 	if err := MarkActive(ctx, d, region, "x"); !errors.Is(err, ErrLeaseUnavailable) || !strings.Contains(LeaseWarning(err), "lagotto setup") {
 		t.Errorf("AccessDenied: %v", err)
 	}
+	// In reap mode a CLI creator refuses instead (lagotto#363), with the fix
+	// its caller is given, and the error still is ErrLeaseUnavailable.
+	_, err = Mark(ctx, d, region, "create watch w-3")
+	refusal := LeaseRefusal(err, "create watch w-3", LeaseFix)
+	if !errors.Is(refusal, ErrLeaseUnavailable) {
+		t.Errorf("the refusal is not ErrLeaseUnavailable: %v", refusal)
+	}
+	for _, want := range []string{"refusing to create watch w-3", "not accessible in us-east-1", "Nothing was created", "lagotto#363", LeaseFix, "Then run this again"} {
+		if !strings.Contains(refusal.Error(), want) {
+			t.Errorf("refusal lacks %q: %v", want, refusal)
+		}
+	}
 	// Anything else refuses.
 	broken := lifecycletest.New()
 	broken.Err = func(string, any) error { return errors.New("network down") }
