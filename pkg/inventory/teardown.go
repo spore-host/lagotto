@@ -45,17 +45,25 @@ type Deleters struct {
 }
 
 // ErrInUse is what the Deleter's re-check returns for a resource the fresh
-// footprint classes active. lagotto's teardown deletes nothing in use.
+// footprint classes active, wrapped in the *footprint.RefusalError that has
+// footprint.Execute record the step refused, not failed (libs#99): left for
+// now, and nothing it depends on deleted. lagotto's teardown deletes nothing
+// in use.
 var ErrInUse = errors.New("in use (class active)")
+
+// inUseSincePlan is the refusal's reason. The re-check reads only a step
+// planned as not in use (the executor refuses one planned active unread), so
+// what it finds active became so since the plan was made.
+const inUseSincePlan = fp.ReasonInUse + " since the plan was made"
 
 // NewDeleter returns lagotto's footprint.Deleter. Describe answers from live,
 // a footprint taken when the teardown starts: a resource it does not list is
-// gone (footprint.ErrNotFound), and its live tags, name, class and ownership
-// are what footprint.Execute re-applies the guard to. One it classes active
-// is refused with ErrInUse. Delete removes a resource with the deleter that
-// owns its type. The capacity reservations, training jobs and the legacy
-// stack have none, so a plan naming one fails on it and deletes nothing it
-// depends on.
+// gone (footprint.ErrNotFound), and its live tags, name, class, ownership
+// and StackReleased are what footprint.Execute re-applies the guard to. One
+// it classes active is refused (a *footprint.RefusalError wrapping
+// ErrInUse). Delete removes a resource with the deleter that owns its type.
+// The capacity reservations, training jobs and the legacy stack have none,
+// so a plan naming one fails on it and deletes nothing it depends on.
 func NewDeleter(live *fp.Report, d Deleters) fp.ByType {
 	byARN := map[string]fp.Resource{}
 	if live != nil {
@@ -166,9 +174,9 @@ func scheduleOf(arn string) (group, name string, ok bool) {
 // Recheck re-checks r against live, a footprint taken now, exactly as the
 // Deleter NewDeleter returns does before a delete: it returns the resource as
 // live lists it, an error wrapping footprint.ErrNotFound when live does not
-// list it, and one wrapping ErrInUse when live classes it active. It is that
-// Deleter's read half alone, for a caller that must never delete (the CLI's
-// last mile, libs#78).
+// list it, and a *footprint.RefusalError wrapping ErrInUse when live classes
+// it active. It is that Deleter's read half alone, for a caller that must
+// never delete (the CLI's last mile, libs#78).
 func Recheck(live *fp.Report, r fp.Resource) (fp.Resource, error) {
 	byARN := map[string]fp.Resource{}
 	if live != nil {
@@ -187,7 +195,7 @@ func (l liveDescriber) Describe(_ context.Context, r fp.Resource) (fp.Resource, 
 		return fp.Resource{}, fmt.Errorf("%s: %w", r.ARN, fp.ErrNotFound)
 	}
 	if cur.Class == fp.ClassActive {
-		return cur, fmt.Errorf("%s: %w", r.ARN, ErrInUse)
+		return cur, &fp.RefusalError{Reason: inUseSincePlan, Err: fmt.Errorf("%s: %w", r.ARN, ErrInUse)}
 	}
 	return cur, nil
 }
@@ -270,10 +278,18 @@ func PlanTeardown(planned, live *fp.Report, o Options) (*fp.Plan, []Kept, error)
 		switch {
 		case owned:
 			// Never planned: libs' executor re-judges each step with
-			// footprint.Deletable, which does not know the rule yet
-			// (libs#100).
+			// footprint.Deletable, which holds only what a stack's tags
+			// name (libs#100), not the rest of a region a stack owns (its
+			// schedule takes no tags).
 			kept = append(kept, Kept{Resource: r, Reason: why})
 		case !isKept:
+			if cur, ok := current[r.ARN]; ok {
+				// Whether its stack has let it go is as read now: the
+				// executor judges the step as planned, and a plan file's
+				// release is as of when it was made (one made before
+				// libs#100 has none, and would be held for good).
+				r.StackReleased = cur.StackReleased
+			}
 			remaining = append(remaining, r)
 		case by == "":
 			kept = append(kept, Kept{Resource: r, Reason: "active"})

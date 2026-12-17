@@ -904,16 +904,21 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 	if t.stop(ctx, &res, plan, err, "the self-removal check") {
 		return res
 	}
-	sr := SelfRemoval{Region: cfg.Region, AccountID: cfg.AccountID}
+	// A job only for what passed. The log group's also when there is none
+	// to judge (the footprint was read in full, or the region would be
+	// active) or it carries no tags at all: the function's last flush can
+	// create it, and Lambda's log delivery recreates a deleted one
+	// untagged (lagotto#326), so nothing but its name is lagotto's to go
+	// by. One the guard keeps for any tag (permanent, a stack's, another
+	// tool's) gets no job.
+	sr := SelfRemoval{Region: cfg.Region, AccountID: cfg.AccountID, LogGroup: here.LogGroup == nil}
 	for _, a := range plan.Self.Actions {
-		if a.Outcome != fp.OutcomeWouldDelete {
-			continue
-		}
 		switch a.Type {
 		case inventory.TypeFunction:
-			sr.Function = true
+			sr.Function = a.Outcome == fp.OutcomeWouldDelete
 		case inventory.TypeLogGroup:
-			sr.LogGroup = true
+			sr.LogGroup = a.Outcome == fp.OutcomeWouldDelete || a.Outcome == fp.OutcomeGone ||
+				(a.Outcome == fp.OutcomeKept && here.LogGroup != nil && len(here.LogGroup.Tags) == 0)
 		}
 	}
 	if cfg.Reap && here.Function != nil && !sr.Function {
@@ -940,6 +945,18 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 		t.summary(plan, &res, "released")
 		return res
 	}
+	if why := selfLeft(plan.Self); cfg.Reap && why != "" {
+		// Its log group is left for now (refused at the re-check, libs#99,
+		// or skipped). Committing would remove the poller and leave the log
+		// group with no job, and no poller to come back for it. Nothing is
+		// deleted; the next run plans again. One kept for good (its
+		// verdict holds on every run) does not stop the commit: it gets no
+		// job, and the rest of the region goes.
+		res.Outcome = OutcomeReleased
+		_ = release(ctx, cfg, lease, why+"; not committing the region's removal")
+		t.summary(plan, &res, "released")
+		return res
+	}
 	// 2. What the poller deletes directly.
 	plan.Direct, err = execute(ctx, plan.Phases[PhaseDirect], mode, deleter, lease)
 	t.logRow(string(PhaseDirect), plan.Phases[PhaseDirect], plan.Direct)
@@ -947,6 +964,16 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 		return t.unrun(ctx, &res, plan, err, "the direct deletes")
 	}
 	if t.stop(ctx, &res, plan, err, "the direct deletes") {
+		return res
+	}
+	if why := leftForNow(plan.Direct); cfg.Reap && why != "" {
+		// Something is left for now, not for good (refused: in use, changed
+		// since the plan, or refused by its deleter, libs#99): the region is
+		// not done, and committing would remove the poller whose next run
+		// removes it. Nothing is committed; the next run tries again.
+		res.Outcome = OutcomeReleased
+		_ = release(ctx, cfg, lease, why+"; not committing the region's removal")
+		t.summary(plan, &res, "released")
 		return res
 	}
 	now := cfg.Now()
@@ -1007,6 +1034,11 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 	// 4. Its own rate schedule and lagotto's group, last.
 	plan.Final, err = execute(ctx, plan.Phases[PhaseFinal], mode, deleter, lease)
 	t.logRow(string(PhaseFinal), plan.Phases[PhaseFinal], plan.Final)
+	if why := leftForNow(plan.Final); err == nil && why != "" {
+		// As a delete that failed: its lease is not finished while
+		// something it would remove is left for now.
+		err = errors.New(why)
+	}
 	if err != nil {
 		if count(plan.Final, fp.OutcomeDeleted) == 0 {
 			// Nothing of its own schedule is gone (a creator took the lease
@@ -1031,6 +1063,45 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 	res.Outcome = OutcomeReaped
 	t.summary(plan, &res, "finished")
 	return res
+}
+
+// leftForNow names what r refused (footprint.OutcomeRefused: in use, changed
+// since the plan, or refused by its deleter, libs#99): left for now, not for
+// good, so a later teardown removes it, and a region whose teardown left any
+// is not done. "" when r refused nothing.
+func leftForNow(r *fp.Result) string {
+	if r == nil {
+		return ""
+	}
+	var out []string
+	for _, a := range r.Actions {
+		if a.Outcome == fp.OutcomeRefused {
+			out = append(out, fmt.Sprintf("%s %s (%s)", a.Type, a.Name, a.Reason))
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return "left for now (refused): " + strings.Join(out, "; ")
+}
+
+// selfLeft names the self-removal rows left for now: refused (in use,
+// changed since the plan, or refused by its deleter, libs#99), or skipped
+// (something that depends on it was not removed). "" when there are none.
+func selfLeft(r *fp.Result) string {
+	if r == nil {
+		return ""
+	}
+	var out []string
+	for _, a := range r.Actions {
+		if a.Outcome == fp.OutcomeRefused || a.Outcome == fp.OutcomeSkipped {
+			out = append(out, fmt.Sprintf("%s %s (%s: %s)", a.Type, a.Name, a.Outcome, a.Reason))
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return "its own resources are left for now: " + strings.Join(out, "; ")
 }
 
 // gatherFacts is inventory.Gather. A seam for tests.

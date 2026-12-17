@@ -24,26 +24,27 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
+	fp "github.com/spore-host/libs/footprint"
 )
 
 // StackNameTag and StackIDTag are the tags CloudFormation puts on what a
 // stack creates: the stack's name and its ARN. Nobody else can set or remove
-// either.
+// either. They are the ones footprint.Deletable holds a resource for too
+// (libs#100).
 const (
-	StackNameTag = "aws:cloudformation:stack-name"
-	StackIDTag   = "aws:cloudformation:stack-id"
+	StackNameTag = fp.StackNameTag
+	StackIDTag   = fp.StackIDTag
 )
 
 // StackRef is the stack a resource's tags name.
 type StackRef struct{ Name, ID string }
 
-// TaggedStack is the stack tags name, if any.
+// TaggedStack is the stack tags name, if any, as footprint.TaggedStack reads
+// them (a stack-id tag alone names one too), so the stack lagotto reads is
+// the one the delete guard holds the resource for.
 func TaggedStack(tags map[string]string) (StackRef, bool) {
-	name := tags[StackNameTag]
-	if name == "" {
-		return StackRef{}, false
-	}
-	return StackRef{Name: name, ID: tags[StackIDTag]}, true
+	name, id, ok := fp.TaggedStack(fp.Resource{Tags: tags})
+	return StackRef{Name: name, ID: id}, ok
 }
 
 // Key is what the stack is read by, and its read recorded under (StackStates):

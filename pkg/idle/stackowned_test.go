@@ -2,6 +2,7 @@ package idle
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -98,5 +99,116 @@ func TestStackOwnedPollerBlocksTheLastMile(t *testing.T) {
 		if res.Outcome != AccountWideBlocked || len(res.Pending) != 0 || !strings.Contains(strings.Join(res.Blockers, "\n"), want) {
 			t.Errorf("%+v\n%s", res, w.log())
 		}
+	}
+}
+
+// migratedRegion makes r a region `lagotto deploy
+// --migrate-from-cloudformation` left: lagotto's own deployment, its every
+// resource still carrying the tags of the stack that made it, which was
+// deleted with them retained (r.Stack nil: the read finds it gone). Nothing
+// can remove those tags.
+func migratedRegion(r *inventory.Region) {
+	stackID := "arn:aws:cloudformation:" + r.Region + ":" + acct + ":stack/lagotto/1"
+	tag := func(it *inventory.Item) {
+		t := map[string]string{inventory.StackNameTag: "lagotto", inventory.StackIDTag: stackID}
+		for k, v := range it.Tags {
+			t[k] = v
+		}
+		it.Tags = t
+	}
+	for i := range r.Tables {
+		tag(&r.Tables[i].Item)
+	}
+	for _, it := range []*inventory.Item{r.Bucket, r.Topic, r.Function, r.LogGroup} {
+		tag(it)
+	}
+	for i := range r.Groups {
+		tag(&r.Groups[i])
+	}
+	r.Stack = nil
+}
+
+// TestMigratedRegionTearsDownFully (libs#100): the delete guard holds what a
+// stack's tags name, and a migrated region's resources keep theirs for good,
+// so the teardown releases them (StackReleased) once it reads the stack gone:
+// the poller removes the region exactly as one that never had a stack, and
+// commits its own removal. A stack it cannot read releases nothing, and
+// nothing in the region is deleted.
+func TestMigratedRegionTearsDownFully(t *testing.T) {
+	plain := newHarness(t)
+	want := plain.tickPastGrace(t, true)
+	if want.Outcome != OutcomeReaped {
+		t.Fatalf("the region without a stack: %+v\n%s", want, plain.log())
+	}
+
+	h := newHarness(t)
+	h.src.Update(region, migratedRegion)
+	got := h.tickPastGrace(t, true)
+	if got.Outcome != OutcomeReaped || got.Err != nil || !got.committed {
+		t.Fatalf("migrated: %+v\n%s", got, h.log())
+	}
+	if g, w := strings.Join(h.ev.list(), "\n"), strings.Join(plain.ev.list(), "\n"); g != w {
+		t.Errorf("migrated: deletes and jobs\n%s\nwant, as without the stack's tags,\n%s", g, w)
+	}
+	if strings.Contains(h.log(), "CloudFormation stack") {
+		t.Errorf("migrated: something was held for the gone stack:\n%s", h.log())
+	}
+	if _, ok, _ := h.client.Get(context.Background(), Tool, region); ok {
+		t.Error("migrated: the lease was not finished")
+	}
+
+	// The fake fails every stack read, the legacy stack's too, so the
+	// region's activity is unknown as well: either way, nothing goes.
+	unread := newHarness(t)
+	unread.src.Update(region, migratedRegion)
+	unread.src.Fail(region+" LegacyStack", errors.New("AccessDenied"))
+	r := unread.tickPastGrace(t, true)
+	if len(unread.ev.list()) != 0 || len(unread.sched.inputs) != 0 || r.committed || r.Outcome != OutcomeReleased ||
+		!strings.Contains(unread.log(), "could not read CloudFormation stack arn:aws:cloudformation:"+region) {
+		t.Errorf("unread stack: %+v, deletes %v, jobs %d\n%s", r, unread.ev.list(), len(unread.sched.inputs), unread.log())
+	}
+}
+
+// TestMigratedAccountWideResourcesGo (libs#100): the account-wide resources
+// a stack made keep its tags after the stack is deleted with them retained.
+// Read gone (by the stack ID, in its own region), it releases them, and the
+// account-wide teardown removes everything; there, it holds what it tags, and
+// the rest goes.
+func TestMigratedAccountWideResourcesGo(t *testing.T) {
+	stackID := "arn:aws:cloudformation:us-west-2:" + acct + ":stack/lagotto/1"
+	migrated := func() inventory.Account {
+		a := inventorytest.Account(acct)
+		for i := range a.Roles {
+			t := map[string]string{inventory.StackNameTag: "lagotto", inventory.StackIDTag: stackID}
+			for k, v := range a.Roles[i].Tags {
+				t[k] = v
+			}
+			a.Roles[i].Tags = t
+		}
+		return a
+	}
+
+	w := newAWWorld(t)
+	w.src.SetAccount(migrated())
+	r := w.run(true, 0)
+	if r.Outcome != AccountWideRemoved || r.Err != nil || len(r.Kept) != 0 {
+		t.Fatalf("gone: %+v\n%s", r, w.log())
+	}
+	w.deleted(t, allAccountWide...)
+
+	w = newAWWorld(t)
+	w.src.SetAccount(migrated())
+	w.src.Update("us-west-2", func(r *inventory.Region) { r.Stack = &inventory.Item{ARN: stackID, Name: "lagotto"} })
+	r = w.run(true, 0)
+	if r.Outcome != AccountWideRemoved || len(r.Kept) != 3 {
+		t.Fatalf("there: %+v\n%s", r, w.log())
+	}
+	for _, k := range r.Kept {
+		if k.Resource.Type != inventory.TypeRole || !strings.Contains(k.Reason, "not lagotto's to delete: owned by CloudFormation stack lagotto") {
+			t.Errorf("there: kept %s %s: %q", k.Resource.Type, k.Resource.Name, k.Reason)
+		}
+	}
+	if strings.Contains(strings.Join(w.ev.list(), "\n"), "delete global role") {
+		t.Errorf("there: deleted the stack's role: %v", w.ev.list())
 	}
 }

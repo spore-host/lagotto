@@ -760,13 +760,15 @@ func pollerIdle(lc *lifecycle.Client, fn *inventory.Item, c regionCheck, now tim
 }
 
 // unremovable reports whether the function arn, per live, is one lagotto
-// never deletes (not its own, or permanent), and why.
+// never deletes (not its own, permanent, or a stack's), and why. One the
+// delete guard refuses only because it is in use (an active region's
+// poller, libs#99) is not: it goes once its region is idle.
 func unremovable(live *fp.Report, arn string) (string, bool) {
 	for _, r := range live.Resources {
 		if r.ARN != arn {
 			continue
 		}
-		if !r.Deletable {
+		if !r.Deletable && !inventory.InUse(r) {
 			return r.Reason, true
 		}
 		return "", false
@@ -823,13 +825,15 @@ func accountWideResources(facts inventory.Facts, cfg AccountWideConfig) (planned
 		if r.Region != inventory.Global || (cfg.Only != nil && !cfg.Only[r.ARN]) {
 			continue
 		}
+		// The delete guard refuses what is in use too (libs#99): that is
+		// told apart first, as in use, not as never lagotto's.
 		switch {
+		case inventory.InUse(r) && r.Type == inventory.TypePolicy:
+			kept = append(kept, inventory.Kept{Resource: r, Reason: fmt.Sprintf("in use: attached to %d user(s), group(s) or role(s)", facts.Account.PolicyAttachments)})
+		case inventory.InUse(r):
+			kept = append(kept, inventory.Kept{Resource: r, Reason: "in use"})
 		case !r.Deletable:
 			kept = append(kept, inventory.Kept{Resource: r, Reason: "not lagotto's to delete: " + r.Reason})
-		case r.Class == fp.ClassActive && r.Type == inventory.TypePolicy:
-			kept = append(kept, inventory.Kept{Resource: r, Reason: fmt.Sprintf("in use: attached to %d user(s), group(s) or role(s)", facts.Account.PolicyAttachments)})
-		case r.Class == fp.ClassActive:
-			kept = append(kept, inventory.Kept{Resource: r, Reason: "in use"})
 		default:
 			planned = append(planned, r)
 		}

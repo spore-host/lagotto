@@ -69,9 +69,13 @@ func (o OneShot) Expression() string { return "at(" + o.At.UTC().Format("2006-01
 // SelfRemoval says which of the poller's own resources the plan removes.
 type SelfRemoval struct {
 	Region, AccountID string
-	// Function and LogGroup: the poller function and its log group pass the
-	// delete guard. The log group is removed whenever the function is, since
-	// the function's last flush can recreate it.
+	// Function and LogGroup: each gets a job only when set. Function: the
+	// poller function passed the delete guard. LogGroup: its log group
+	// passed it too, or there is nothing but its name to go by (none was
+	// found, or it has no tags): the function's last flush can create one,
+	// and Lambda recreates a deleted one untagged (lagotto#326). A log group
+	// the guard keeps for a tag (permanent, another tool's) or left for now
+	// gets no job, whatever the function's verdict.
 	Function, LogGroup bool
 }
 
@@ -93,7 +97,7 @@ func input(v map[string]string) string {
 func (s SelfRemoval) Plan(now time.Time) []OneShot {
 	at := func(o OneShot) OneShot { o.At = now.UTC().Add(o.Offset).Truncate(time.Second); return o }
 	var out []OneShot
-	if s.Function || s.LogGroup {
+	if s.LogGroup {
 		out = append(out, at(OneShot{
 			Name: "lagotto-teardown-log-group", Offset: LogGroupOffset,
 			Target:   sdkTarget(s.Region, "cloudwatchlogs", "deleteLogGroup"),

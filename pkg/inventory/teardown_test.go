@@ -332,7 +332,10 @@ func TestDescribeInUse(t *testing.T) {
 	r.ActiveWatches = 1
 	live := Classify(Facts{AccountID: acct, AllRegions: true, Regions: []Region{r}}, Options{}, now)
 	d := NewDeleter(live, (&fakeDeleters{}).deleters())
-	if _, err := d.Describe(context.Background(), live.Resources[0]); !errors.Is(err, ErrInUse) {
+	// Refused, not failed (libs#99): footprint.Execute records it so.
+	var refusal *fp.RefusalError
+	if _, err := d.Describe(context.Background(), live.Resources[0]); !errors.Is(err, ErrInUse) || !errors.As(err, &refusal) ||
+		refusal.Reason != "in use since the plan was made" || errors.Is(err, fp.ErrNotFound) {
 		t.Errorf("Describe of an active table: %v", err)
 	}
 	if _, err := d.Describe(context.Background(), fp.Resource{ARN: "arn:x", Type: TypeTable}); !errors.Is(err, fp.ErrNotFound) {

@@ -7,6 +7,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **lagotto is built on libs v0.60.0 (both modules), whose delete guard
+  refuses what is in use and what a CloudFormation stack owns** (libs#99,
+  libs#100). `lagotto footprint` now reports a resource in use (class
+  `active`) `deletable: false` with the reason `in use`. It said `deletable:
+  true` and left the refusal to the teardown's own checks, which still make
+  it. A resource whose `aws:cloudformation:stack-name` or `stack-id` tag names
+  a stack is `deletable: false` too, unless lagotto read that stack and found
+  it gone. Such a resource then carries `stack_released` in `lagotto
+  footprint -o json`: the stack's ID, or its name when the tags carry no ID.
+  What lagotto removes is unchanged:
+  - A region that `lagotto deploy --migrate-from-cloudformation` left is
+    still torn down, and so are the roles the stack made (lagotto#328). The
+    migration deletes the stack and retains its resources, which keep the
+    stack's `aws:cloudformation:*` tags for good, so the guard alone would
+    keep them for good too. lagotto already reads the stack for its region
+    rule (#348). When that read finds the stack gone, lagotto releases what
+    the stack tagged, and the region goes exactly as it would untagged. A
+    plan file made while the stack was there, or by lagotto 0.76.0 or
+    earlier (which writes no `stack_released`), takes the release from the
+    footprint `teardown --plan` reads now.
+  - A stack that is still there, or that could not be read, releases
+    nothing. lagotto keeps the whole region for it (#368, #369), which also
+    covers the Scheduler schedule, which takes no tags, and the poller's
+    roles while such a region is left.
+  - An active region's poller is still reported as a poller deployed in a
+    region in use, not as "a function lagotto does not remove", and
+    lagotto-cli-user with something attached as "in use: attached to N
+    user(s), group(s) or role(s)", not as "not lagotto's to delete".
+  - A `stack-id` tag with no `stack-name` tag now names a stack for
+    lagotto's region rule as well, as it does for the guard, so lagotto
+    reads that stack before it judges the region.
+  - Recording a scope idle, when that has to create the region's lifecycle
+    table, now waits for the new table to take writes, backing off up to the
+    client's wait timeout (libs#103). It gave up after three immediate
+    not-founds. So `lagotto teardown --plan --mode reap` in a region with no
+    table could fail to take the region's lease ("no table:
+    ResourceNotFoundException"), and so could the account-wide teardown
+    recording the global scope idle (lagotto#377).
+- **`lagotto teardown --plan` says `refused` for a step left for now, and
+  `kept` only for one left for good** (libs#99). An account-wide step that
+  the account-wide teardown left because something is in use was `kept`. That
+  covers a poller or a pending job somewhere, and lagotto-cli-user attached
+  since the plan. It is now `refused` ("the account-wide teardown left it for
+  now: ..."). `kept` now means the guard will never delete the resource: it
+  is not lagotto's, it is permanent, or a stack owns it. A resource found in
+  use at the re-check, after the plan was made, is `refused` ("at the
+  re-check: in use since the plan was made") instead of `failed`.
+
+### Fixed
+
+- **The poller's idle teardown no longer commits its region's removal while
+  a step is left for now** (libs#99, lagotto#328). This applies in reap
+  mode, which this release's poller does not enable. A direct delete could be
+  refused: in use, changed since the plan, or refused by its deleter. The
+  poller then still created its self-removal jobs and finished its lease, so
+  nothing would have come back for that resource. It now gives the lease back
+  without committing, and its next run tries again. The same goes for its
+  own log group refused at the self-removal check: the poller created the
+  log group's delete job anyway, and committed. A refusal among the final
+  deletes (its own schedule and group) rolls the jobs back, as a failed
+  delete does.
+- **The poller's self-removal no longer deletes a log group the guard
+  keeps** (libs#99). This applies in reap mode, which this release's poller
+  does not enable. The poller's log group got its delete job whenever the
+  function got one, so a log group tagged `spore-host:permanent=true`, or
+  carrying another tool's managed-by tag, would have been deleted after the
+  function. It now gets a job only when the guard passes it, or when there
+  is nothing but its name to go by: none was found (the function's last log
+  flush can create one), or it has no tags at all, as Lambda's log delivery
+  leaves one it recreates (#326). A log group kept for good does not hold
+  the region back: the rest of the region is removed, and the log group
+  stays.
+- **A `lagotto teardown --plan --mode reap` that gives up no longer leaves
+  the lifecycle table it made** (#377). To take a region's lease, the run
+  creates the region's `spore-host-lifecycle` table if it has none, and the
+  item it claims. When it then gave up, because a later region was in use or
+  a claim failed, it released its leases, which left an `ACTIVE` item in that
+  table. A claim that failed after it made the table left the table empty.
+  Nothing else would remove either. A run that gives up now finishes each
+  lease whose item it made, rather than releasing it, and removes the table
+  if no tool is left in it. It also removes the table a failed claim made,
+  whether the run gives up or, with `--i-understand-no-lease`, goes on
+  without a lease. A claim whose write applied but whose answer was lost
+  finishes the lease it finds in its own name, instead of giving it back, if
+  it made the item. A region whose item was there before the run is
+  released as before. A table the run may have made and cannot close is
+  named in a warning, with what holds it.
+
 ## [0.76.0] - 2026-12-17
 
 ### Fixed

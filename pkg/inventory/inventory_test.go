@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -512,6 +513,36 @@ func TestStackRegionIsKeptWhole(t *testing.T) {
 			if tc.stack == "" && (!p[r.Function.ARN] || !p[r.Tables[0].ARN]) {
 				t.Errorf("a stale tag kept the region out of the plan (%q, %q)", k[r.Function.ARN], k[r.Tables[0].ARN])
 			}
+			// The verdicts, not only the plan: footprint.Deletable refuses
+			// what a stack's tags name unless StackReleased says the stack
+			// let it go (libs#100), and the executor re-judges every step.
+			// A gone stack's tags change neither; a live or unread one's
+			// release nothing.
+			base := r
+			untagStacks(&base)
+			want, got := verdicts(t, Classify(facts(base), Options{}, now)), verdicts(t, rep)
+			for _, res := range rep.Resources {
+				if res.Region != region {
+					continue
+				}
+				_, _, tagged := fp.TaggedStack(res)
+				switch {
+				case tc.stack != "" && res.StackReleased != "":
+					t.Errorf("%s %s: released %q by a stack that is not gone", res.Type, res.Name, res.StackReleased)
+				case tc.stack == "" && tagged && res.StackReleased == "":
+					t.Errorf("%s %s: its stack is gone, but it is not released", res.Type, res.Name)
+				case tc.stack == "" && got[res.ARN] != want[res.ARN]:
+					t.Errorf("%s %s: a stale tag changed its verdict: %+v, untagged %+v", res.Type, res.Name, got[res.ARN], want[res.ARN])
+				}
+			}
+			if tc.stack == "" {
+				if v := got[r.Function.ARN]; !v.deletable {
+					t.Errorf("a stale tag: the function is not deletable: %+v", v)
+				}
+				if v := got[r.Tables[0].ARN]; !v.deletable {
+					t.Errorf("a stale tag: the table is not deletable: %+v", v)
+				}
+			}
 		})
 	}
 
@@ -539,12 +570,23 @@ func TestStackRegionIsKeptWhole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seen := map[string]bool{}
+	seen := map[string]fp.Resource{}
 	for _, st := range plan.Steps {
-		seen[st.Resource.ARN] = true
+		seen[st.Resource.ARN] = st.Resource
 	}
-	if !seen[migrated.Function.ARN] || !seen[migrated.Tables[0].ARN] {
-		t.Errorf("a plan file made before the stack was deleted: the live footprint did not judge it: %v", seen)
+	for _, arn := range []string{migrated.Function.ARN, migrated.Tables[0].ARN} {
+		st, ok := seen[arn]
+		if !ok {
+			t.Errorf("a plan file made before the stack was deleted: the live footprint did not judge it: %v", seen)
+			continue
+		}
+		// The file's resource carries no release (the stack was there when
+		// it was made): the executor judges the step as planned, so the
+		// plan takes the release from the live footprint.
+		_, _, tagged := fp.TaggedStack(st)
+		if ok, why := fp.Deletable(st, Tool, Patterns(Options{})); (tagged && st.StackReleased != id("lagotto")) || !ok {
+			t.Errorf("%s as planned: released %q, deletable %t (%s)", arn, st.StackReleased, ok, why)
+		}
 	}
 }
 
@@ -574,5 +616,193 @@ func TestStackOwnedAccountWideResource(t *testing.T) {
 		if owned := got.Reason == StackOwnedReason("lagotto") && !got.Deletable; owned != tc.owned {
 			t.Errorf("%s: deletable=%t reason=%q, want owned=%t", tc.name, got.Deletable, got.Reason, tc.owned)
 		}
+		// Not owned is deletable, not merely not the stack's: the guard
+		// (libs#100) refuses it unless it is released (StackReleased).
+		if !tc.owned && (!got.Deletable || got.StackReleased != id) {
+			t.Errorf("%s: deletable=%t reason=%q released=%q; want deletable, released by %s", tc.name, got.Deletable, got.Reason, got.StackReleased, id)
+		}
+		if tc.owned && got.StackReleased != "" {
+			t.Errorf("%s: released %q", tc.name, got.StackReleased)
+		}
+		v := verdicts(t, rep)[got.ARN]
+		if v.deletable == tc.owned || (tc.owned && v.outcome != "") || (!tc.owned && v.outcome != fp.OutcomeWouldDelete) {
+			t.Errorf("%s: %+v", tc.name, v)
+		}
+	}
+}
+
+// verdict is what the guard and the executor make of a resource: its
+// footprint verdict, and its step's outcome in a report-mode run of
+// PlanTeardown's plan ("" when the plan keeps it out).
+type verdict struct {
+	deletable bool
+	reason    string
+	outcome   fp.Outcome
+}
+
+// verdicts plans rep's teardown against itself and runs it in report mode,
+// as the poller's and the account-wide teardowns do.
+func verdicts(t *testing.T, rep *fp.Report) map[string]verdict {
+	t.Helper()
+	plan, _, err := PlanTeardown(rep, rep, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := fp.Execute(context.Background(), plan, fp.ModeReport, NewDeleter(rep, Deleters{}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]verdict{}
+	for _, r := range rep.Resources {
+		out[r.ARN] = verdict{deletable: r.Deletable, reason: r.Reason}
+	}
+	for _, a := range res.Actions {
+		v := out[a.ARN]
+		v.outcome = a.Outcome
+		out[a.ARN] = v
+	}
+	return out
+}
+
+// untagStacks removes the CloudFormation stack tags from everything in r,
+// and the stack reads.
+func untagStacks(r *Region) {
+	untag := func(it *Item) {
+		t := copyTags(it.Tags)
+		delete(t, StackNameTag)
+		delete(t, StackIDTag)
+		it.Tags = t
+	}
+	r.Tables = append([]Table(nil), r.Tables...)
+	for i := range r.Tables {
+		untag(&r.Tables[i].Item)
+	}
+	for _, p := range []**Item{&r.Bucket, &r.Topic, &r.Function, &r.LogGroup} {
+		if *p != nil {
+			it := **p
+			untag(&it)
+			*p = &it
+		}
+	}
+	for _, list := range []*[]Item{&r.Groups, &r.Holds, &r.Jobs} {
+		*list = append([]Item(nil), *list...)
+		for i := range *list {
+			untag(&(*list)[i])
+		}
+	}
+	r.Stack, r.Stacks = nil, nil
+}
+
+// TestStackGoneReleasesWhatItTagged (libs#100): a region lagotto deployed
+// whose every resource a CloudFormation stack also tags, as `lagotto deploy
+// --migrate-from-cloudformation` leaves one (the stack deleted, its
+// resources retained, its tags on them for good), and an account-wide role
+// the stack made too. Gone, the stack releases all of it (StackReleased, by
+// the key its tags are read by), and the plan deletes everything, exactly as
+// for the region untagged. There, or unread, the stack holds the whole region
+// and the poller's roles, and releases nothing.
+func TestStackGoneReleasesWhatItTagged(t *testing.T) {
+	const region = "us-east-1"
+	stackID := "arn:aws:cloudformation:" + region + ":" + acct + ":stack/lagotto/1"
+	facts := func(states deploy.StackStates) Facts {
+		r := deployed(region)
+		tag := func(it *Item) {
+			it.Tags = with(it.Tags, StackNameTag, "lagotto")
+			it.Tags[StackIDTag] = stackID
+		}
+		for i := range r.Tables {
+			tag(&r.Tables[i].Item)
+		}
+		for _, it := range []*Item{r.Bucket, r.Topic, r.Function, r.LogGroup, &r.Groups[0]} {
+			tag(it)
+		}
+		r.Stacks = states
+		a := account(0)
+		tag(&a.Roles[0]) // the poller role
+		a.Stacks = states
+		return Facts{AccountID: acct, AllRegions: true, Regions: []Region{r}, Account: a}
+	}
+	untagged := facts(nil)
+	untagStacks(&untagged.Regions[0])
+	untagged.Account = account(0)
+	want := verdicts(t, Classify(untagged, Options{}, now))
+
+	for _, tc := range []struct {
+		name   string
+		states deploy.StackStates
+		held   bool
+	}{
+		{"gone", deploy.StackStates{stackID: false}, false},
+		{"there", deploy.StackStates{stackID: true}, true},
+		{"could not be read", nil, true},
+		{"only another stack read, gone", deploy.StackStates{"arn:aws:cloudformation:" + region + ":" + acct + ":stack/lagotto/2": false}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := Classify(facts(tc.states), Options{}, now)
+			got := verdicts(t, rep)
+			n := 0
+			for _, res := range rep.Resources {
+				if _, _, tagged := fp.TaggedStack(res); !tagged {
+					continue
+				}
+				n++
+				v := got[res.ARN]
+				switch {
+				case tc.held && (res.StackReleased != "" || v.deletable || v.outcome != ""):
+					t.Errorf("%s %s: released %q, %+v; want held by the stack", res.Type, res.Name, res.StackReleased, v)
+				case !tc.held && res.StackReleased != stackID:
+					t.Errorf("%s %s: released %q, want %s", res.Type, res.Name, res.StackReleased, stackID)
+				case !tc.held && v != want[res.ARN]:
+					t.Errorf("%s %s: %+v; untagged %+v", res.Type, res.Name, v, want[res.ARN])
+				case !tc.held && (!v.deletable || v.outcome != fp.OutcomeWouldDelete):
+					t.Errorf("%s %s: %+v; want deletable, would-delete", res.Type, res.Name, v)
+				}
+			}
+			if n < 9 {
+				t.Errorf("only %d stack-tagged resources", n)
+			}
+			// The schedule takes no tags (it carries its group's): it goes
+			// with its region.
+			s := find(t, rep, TypeSchedule, region, deploy.PollerScheduleName)
+			if v := got[s.ARN]; tc.held == (v.outcome == fp.OutcomeWouldDelete) {
+				t.Errorf("the schedule: %+v", v)
+			}
+			// The JSON carries the release, and decodes with it.
+			var buf bytes.Buffer
+			if err := json.NewEncoder(&buf).Encode(rep); err != nil {
+				t.Fatal(err)
+			}
+			back, err := fp.Decode(&buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fn := find(t, back, TypeFunction, region, deploy.PollerFunctionName); (fn.StackReleased == stackID) == tc.held {
+				t.Errorf("decoded: released %q", fn.StackReleased)
+			}
+		})
+	}
+}
+
+// TestIsStackKeptTheGuardsReason: what the delete guard holds for a stack
+// (footprint.StackReason) is stack-kept like lagotto's own reasons, so no
+// teardown plans it; any other refusal is not.
+func TestIsStackKeptTheGuardsReason(t *testing.T) {
+	for _, tc := range []struct {
+		why  string
+		want bool
+	}{
+		{fp.StackReason("lagotto-prod"), true},
+		{StackOwnedReason("lagotto-prod"), true},
+		{StackRegionReason("lagotto-prod"), true},
+		{StackRolesReason("lagotto-prod", "us-east-1"), true},
+		{fp.ReasonInUse, false},
+		{"not tagged spore-host:managed-by=lagotto", false},
+	} {
+		if got := IsStackKept(fp.Resource{Reason: tc.why}); got != tc.want {
+			t.Errorf("%q: %t, want %t", tc.why, got, tc.want)
+		}
+	}
+	if IsStackKept(fp.Resource{Deletable: true, Reason: fp.StackReason("x")}) {
+		t.Error("a deletable resource is never stack-kept")
 	}
 }

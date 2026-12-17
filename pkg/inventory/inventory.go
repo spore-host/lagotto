@@ -616,8 +616,17 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 
 	rep.Resources = append(append(append(rep.Resources, regional...), global...), logGroups...)
 	patterns := Patterns(o)
+	stacks := map[string]deploy.StackStates{Global: f.Account.Stacks} // the stack reads, by Region
+	for i := range f.Regions {
+		stacks[f.Regions[i].Region] = f.Regions[i].Stacks
+	}
 	for i := range rep.Resources {
 		r := &rep.Resources[i]
+		// footprint.Deletable holds whatever a stack's tags name (libs#100),
+		// and nothing removes those tags: a stack deleted with its resources
+		// retained (`deploy --migrate-from-cloudformation`) leaves them for
+		// good. A read that found the stack gone releases them.
+		r.StackReleased = stackReleased(r.Tags, stacks[r.Region])
 		r.Deletable, r.Reason = fp.Deletable(*r, Tool, patterns)
 		if r.Region == Global {
 			if owner := deploy.OwningStack([]map[string]string{r.Tags}, f.Account.Stacks); owner.Owned() {
@@ -659,6 +668,22 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 	return rep
 }
 
+// stackReleased is the stack tags name, by its deploy.StackRef.Key (the ID
+// when they carry one, as footprint.OwningStack matches it), when states
+// says a read found it gone: footprint.Resource.StackReleased. It is "" when
+// they name no stack, or its read found it there, or failed (a stack that
+// could not be read holds what it tags, as deploy.OwningStack judges it).
+func stackReleased(tags map[string]string, states deploy.StackStates) string {
+	ref, ok := deploy.TaggedStack(tags)
+	if !ok {
+		return ""
+	}
+	if there, read := states[ref.Key()]; read && !there {
+		return ref.Key()
+	}
+	return ""
+}
+
 // StackNameTag is the tag CloudFormation puts on what a stack creates (and
 // StackIDTag the stack's ARN). Nobody but CloudFormation can set or remove
 // either.
@@ -669,8 +694,10 @@ const (
 
 // StackOwnedReason is why a resource a CloudFormation stack owns is not
 // deletable: lagotto removing it would leave the stack broken (lagotto#348,
-// now that the template's schedule runs the poller). libs#100 moves the rule
-// into footprint.Deletable.
+// now that the template's schedule runs the poller). footprint.Deletable
+// holds it too (libs#100), with footprint.StackReason, unless StackReleased
+// lets it go; Classify gives an account-wide one this reason instead, and a
+// regional one StackRegionReason.
 func StackOwnedReason(stack string) string {
 	return stackOwnedPrefix + stack + stackOwnedSuffix
 }
@@ -698,20 +725,29 @@ func StackRolesReason(stack, region string) string {
 const (
 	stackOwnedPrefix  = "owned by CloudFormation stack "
 	stackOwnedSuffix  = "; delete the stack to remove it"
+	guardStackSuffix  = "; delete or update the stack" // footprint.StackReason's
 	stackRegionPrefix = "region deployed by CloudFormation stack "
 	stackRolesPrefix  = "the poller CloudFormation stack "
 	stackThenTeardown = "; delete the stack, then run `lagotto teardown`"
 )
 
+// InUse reports whether the delete guard refuses r only because it is in use
+// (class active: footprint.ReasonInUse, libs#99): it goes once idle, unlike
+// what the guard refuses on a rule that holds whatever uses it (not
+// lagotto's, permanent, a stack's), which it keeps for good.
+func InUse(r fp.Resource) bool {
+	return !r.Deletable && r.Class == fp.ClassActive && r.Reason == fp.ReasonInUse
+}
+
 // IsStackKept reports whether r was kept for a CloudFormation stack
-// (StackOwnedReason, StackRegionReason or StackRolesReason): no teardown
-// plans it (PlanTeardown).
+// (StackOwnedReason, StackRegionReason or StackRolesReason, or the delete
+// guard's footprint.StackReason): no teardown plans it (PlanTeardown).
 func IsStackKept(r fp.Resource) bool {
 	if r.Deletable {
 		return false
 	}
 	why := r.Reason
-	return strings.HasPrefix(why, stackOwnedPrefix) && strings.HasSuffix(why, stackOwnedSuffix) ||
+	return strings.HasPrefix(why, stackOwnedPrefix) && (strings.HasSuffix(why, stackOwnedSuffix) || strings.HasSuffix(why, guardStackSuffix)) ||
 		(strings.HasPrefix(why, stackRegionPrefix) || strings.HasPrefix(why, stackRolesPrefix)) && strings.HasSuffix(why, stackThenTeardown)
 }
 

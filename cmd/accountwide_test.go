@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -409,24 +410,50 @@ func TestRunOwnerIsUnique(t *testing.T) {
 }
 
 // TestTeardownPlanReapKeptAccountWide: a plan's account-wide step the
-// account-wide teardown did not delete (the policy was attached since the
-// plan) is reported kept, with the reason.
+// account-wide teardown did not delete is reported with the reason: refused,
+// left for now, when the policy was attached since the plan (in use,
+// libs#99); kept, for good, when it lost lagotto's tag since.
 func TestTeardownPlanReapKeptAccountWide(t *testing.T) {
-	calls := 0
-	facts := func() inventory.Facts {
-		f := orphanFacts()
-		f.Regions = []inventory.Region{{Region: "us-east-1"}}
-		if calls++; calls > 2 {
-			f.Account.PolicyAttachments = 1
+	for _, tc := range []struct {
+		name    string
+		change  func(*inventory.Account)
+		outcome fp.Outcome
+		why     string
+	}{
+		{"attached since the plan", func(a *inventory.Account) { a.PolicyAttachments = 1 },
+			fp.OutcomeRefused, "the account-wide teardown left it for now: in use: attached to 1"},
+		{"untagged since the plan", func(a *inventory.Account) { a.Policy.Tags = nil },
+			fp.OutcomeKept, "the account-wide teardown kept it: not lagotto's to delete"},
+	} {
+		calls := 0
+		facts := func() inventory.Facts {
+			f := orphanFacts()
+			f.Regions = []inventory.Region{{Region: "us-east-1"}}
+			if calls++; calls > 2 {
+				tc.change(&f.Account)
+			}
+			return f
 		}
-		return f
-	}
-	_, rec, _ := stubPlanTeardown(t, facts)
-	installFakeLeases(t, lifecycletest.New())
-	teardownMode, teardownYes = "reap", true
-	out, err := runTeardownPlanForTest(t, "")
-	if err != nil || len(rec.calls) != 0 || !strings.Contains(out, "the account-wide teardown kept it") {
-		t.Errorf("%v %v\n%s", err, rec.calls, out)
+		_, rec, _ := stubPlanTeardown(t, facts)
+		installFakeLeases(t, lifecycletest.New())
+		teardownMode, teardownYes, outputFormat = "reap", true, "json"
+		out, err := runTeardownPlanForTest(t, "")
+		var rep teardownReport
+		if jerr := json.Unmarshal([]byte(out), &rep); err != nil || jerr != nil || len(rec.calls) != 0 {
+			t.Fatalf("%s: %v %v %v\n%s", tc.name, err, jerr, rec.calls, out)
+		}
+		found := false
+		for _, st := range rep.Steps {
+			if st.Type == inventory.TypePolicy {
+				found = true
+				if st.Outcome != string(tc.outcome) || !strings.HasPrefix(st.Reason, tc.why) {
+					t.Errorf("%s: %s %q, want %s %q", tc.name, st.Outcome, st.Reason, tc.outcome, tc.why)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: no policy step:\n%s", tc.name, out)
+		}
 	}
 }
 
