@@ -30,6 +30,12 @@ older CloudFormation-deployed stack, this command adopts its resources
 automatically (they all have fixed names) and tells you how to detach the stack
 with --migrate-from-cloudformation.
 
+Deploy refuses, before it changes anything, when the poller role's
+lagotto-runtime-policy does not grant the teardown lease (lagotto#363): this
+release's poller refuses every scheduled launch it cannot mark, and a one-shot
+that fired meanwhile would be lost. Run 'lagotto setup' as an administrator
+first. A first deploy, before any setup wrote that policy, goes ahead.
+
 Deploy also creates the poller's CloudWatch Logs log group
 /aws/lambda/lagotto-capacity-poller before the function, with a 30-day retention
 and the lagotto:managed=cli tag, so Lambda never creates an unowned one. A group

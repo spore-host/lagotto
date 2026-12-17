@@ -119,12 +119,17 @@ func NewClient(cfg aws.Config, owner string, opts ...func(*lifecycle.Options)) (
 	return lifecycle.New(o)
 }
 
-// ErrLeaseUnavailable is what [MarkActive] reports when it could not reach the
-// lease table because the caller's IAM predates it (an AccessDenied). The
-// caller warns and carries on, as a lagotto from before lagotto#326 did:
-// refusing would break every watch until an administrator re-ran `lagotto
-// setup`. lagotto#328, which turns on deletion, is where this becomes a
-// refusal.
+// ErrLeaseUnavailable is what [Mark] and [MarkActive] report when IAM refuses
+// the caller the lease table (an AccessDenied): its policy predates the table
+// (lagotto#326), or lacks the grant. Every creator refuses on it
+// ([LeaseRefusal], lagotto#363), the CLI's and the poller's, in every mode.
+// With no mark it is invisible to lagotto's teardowns: it restarts no grace,
+// and their re-check before each delete stops only on a mark. Those
+// teardowns delete in report mode too: `lagotto teardown --iam-roles` and
+// `lagotto teardown --plan ... --mode reap` remove account-wide resources at
+// once, with no grace, and the poller's idle teardown does once lagotto#328
+// turns reap on (which an older CLI cannot know). Any other failure to mark
+// refuses as well, after lifecycle's own retries.
 var ErrLeaseUnavailable = errors.New("the teardown lease table is not accessible")
 
 // TeardownInProgressError is [MarkActive]'s refusal: a lagotto teardown held
@@ -157,8 +162,9 @@ func (e *TeardownInProgressError) Unwrap() error { return e.Wait }
 //
 // It returns nil when the caller may create; a *TeardownInProgressError when a
 // teardown held the lease for the whole wait; an error wrapping
-// [ErrLeaseUnavailable] when the caller is not allowed to reach the table (it
-// should warn and carry on); and any other failure wrapped, which refuses.
+// [ErrLeaseUnavailable] when the caller is not allowed to reach the table
+// (which refuses too, with [LeaseRefusal]); and any other failure wrapped,
+// which refuses.
 //
 // It records activity with no end of its own (lifecycle MarkActive: in use
 // for CreatorMarkBound), for the poller, which is its region's backstop and
@@ -229,11 +235,25 @@ func markErr(err error, region, what string) error {
 	return fmt.Errorf("refusing to %s: could not mark lagotto active in the spore-host-lifecycle table in %s: %w. Nothing was created", what, region, err)
 }
 
-// LeaseWarning is what a creator prints when [MarkActive] reported
-// [ErrLeaseUnavailable].
-func LeaseWarning(err error) string {
-	return fmt.Sprintf("warning: %v.\n  Continuing without the teardown lease (lagotto#326). An administrator's 'lagotto setup' "+
-		"updates the lagotto-cli-user policy to grant it.", err)
+// LeaseFix is how a CLI creator's caller gains the lease: the
+// lagotto-cli-user policy `lagotto setup` writes grants it (lagotto#326), so
+// an administrator's re-run updates every caller it is attached to.
+const LeaseFix = "An administrator's 'lagotto setup' updates the lagotto-cli-user policy to grant it. Then run this again."
+
+// PollerLeaseFix is how the poller gains the lease: the lagotto-runtime-policy
+// `lagotto setup` writes on its role grants it. `lagotto deploy` creates the
+// role but never writes that policy (the #16 division), so a redeploy does
+// not.
+const PollerLeaseFix = "An administrator's 'lagotto setup' writes the poller role's lagotto-runtime-policy, which grants it " +
+	"('lagotto deploy' does not write that policy)."
+
+// LeaseRefusal is a creator's refusal when [Mark] or [MarkActive] reported
+// [ErrLeaseUnavailable] (lagotto#363): it creates nothing. fix says how the
+// caller gains the lease ([LeaseFix] for a CLI command but `lagotto setup`,
+// [PollerLeaseFix] for the poller's own launches).
+func LeaseRefusal(err error, what, fix string) error {
+	return fmt.Errorf("refusing to %s: %w. Nothing was created. A command without the teardown lease is invisible to "+
+		"lagotto's teardowns, which could delete what it makes (lagotto#363). %s", what, err, fix)
 }
 
 func isAccessDenied(err error) bool {

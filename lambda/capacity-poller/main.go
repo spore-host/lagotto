@@ -169,15 +169,17 @@ func accountFromARN(arn string) string {
 // markActive records, before the poller creates anything (a scheduled
 // launch's instance, its boundary-retry schedule), that lagotto is active in
 // this region, waiting out a teardown that holds the lease (lagotto#326). A
-// runtime policy that predates the lease table is a warning, not a refusal.
+// runtime policy IAM refuses the lease table (one that predates it) is a
+// refusal, logged with the fix (idle.PollerLeaseFix, lagotto#363): a launch
+// with no mark is invisible to lagotto's teardowns, which could delete it.
 func markActive(ctx context.Context, what string) error {
 	if leases == nil {
 		return nil
 	}
 	err := idle.MarkActive(ctx, leases, cfg.Region, what)
 	if errors.Is(err, idle.ErrLeaseUnavailable) {
-		log.Printf("%s", idle.LeaseWarning(err))
-		return nil
+		err = idle.LeaseRefusal(err, what, idle.PollerLeaseFix)
+		log.Printf("%v", err)
 	}
 	return err
 }
@@ -221,22 +223,61 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		log.Printf("scheduled launch %s not found (already cancelled/aged out) — nothing to do", id)
 		return nil
 	}
+	if sl.Status == watcher.ScheduledCancelled {
+		// `lagotto cancel` marked it cancelled (#279) and a schedule it raced
+		// with still fired: nothing to launch, mark or record (lagotto#363
+		// review).
+		log.Printf("Scheduled launch %s was cancelled — not launching", id)
+		return nil
+	}
+	if sl.CronExpr == "" {
+		// A one-shot fires once. A launched or failed one is settled, and
+		// this is a repeated delivery of its firing (Lambda retries an
+		// asynchronous invocation that returned an error): nothing to
+		// launch, mark or record, and its record keeps its outcome
+		// (lagotto#363 reviews). Launching a failed one now, once the cause
+		// is fixed, would make a second instance beside the one its owner
+		// re-arms.
+		switch sl.Status {
+		case watcher.ScheduledLaunched:
+			log.Printf("Scheduled launch %s already launched %s — a repeated delivery, nothing to do", id, sl.InstanceID)
+			return nil
+		case watcher.ScheduledFailed:
+			log.Printf("Scheduled launch %s already failed (%s) — a repeated delivery, nothing to do", id, sl.LastError)
+			return nil
+		}
+	}
 	if spawner == nil {
 		return fmt.Errorf("scheduled launch %s: spawner unavailable", id)
 	}
 	// The launch, and any boundary retry it re-arms below, create resources:
-	// mark lagotto active first (lagotto#326). Refused only while a teardown
+	// mark lagotto active first (lagotto#326). Refused while a teardown
 	// holds the lease, which needs the region idle, so never while this
-	// launch is armed.
+	// launch is armed, and when IAM refuses the poller the lease table
+	// (lagotto#363).
 	if err := markActive(ctx, "fire scheduled launch "+id); err != nil {
+		if errors.Is(err, idle.ErrLeaseUnavailable) {
+			// It stays refused until an administrator's setup: keep why on
+			// the record (#309), as for any launch refused at fire time,
+			// and how its owner gets it back.
+			settled := recordScheduledFailure(ctx, sl, err.Error()+" "+leaseRefusedNext(sl))
+			if settled && sl.CronExpr == "" {
+				// The one-shot's record says it failed and how to re-arm
+				// it: no error, so Lambda does not deliver it again, and a
+				// retry after the setup cannot launch it beside the one its
+				// owner re-arms (lagotto#363 review). An unwritten record
+				// returns the error, and a retry tries again.
+				return nil
+			}
+		}
 		return err
 	}
 
 	outcome, instanceID, lerr := spawner.RunScheduled(ctx, sl)
 	switch outcome {
 	case watcher.OutcomeLaunched:
-		if uerr := store.UpdateScheduledLaunchStatus(ctx, id, watcher.ScheduledLaunched, instanceID); uerr != nil {
-			log.Printf("warning: launched %s but could not record it on scheduled launch %s: %v", instanceID, id, uerr)
+		if uerr := store.UpdateScheduledLaunchStatus(ctx, sl.ScheduleID, watcher.ScheduledLaunched, instanceID); uerr != nil {
+			log.Printf("warning: launched %s but could not record it on scheduled launch %s: %v", instanceID, sl.ScheduleID, uerr)
 		}
 		log.Printf("Scheduled launch %s launched instance %s", id, instanceID)
 		return nil
@@ -254,12 +295,40 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		// The reason is kept on the record (#309), so the owner can read it with
 		// 'lagotto update'/'cancel' or an administrator with 'lagotto doctor',
 		// rather than only in this log. A scheduled launch has no notify channel.
-		reason := scheduledFailureReason(sl, lerr)
-		if uerr := store.FailScheduledLaunch(ctx, id, reason); uerr != nil {
-			log.Printf("warning: could not mark scheduled launch %s failed: %v", id, uerr)
-		}
+		recordScheduledFailure(ctx, sl, scheduledFailureReason(sl, lerr))
 		return fmt.Errorf("scheduled launch %s: %w", id, lerr)
 	}
+}
+
+// leaseRefusedNext is what the owner of a scheduled launch refused for the
+// lease does next (lagotto#363 review). A recurring one stays armed and its
+// next firing after the setup launches. A one-shot cannot be fired again:
+// its schedule removed itself when it fired, and re-arming one is a create
+// the lease is refused for, so its owner arms a new one.
+func leaseRefusedNext(sl *watcher.ScheduledLaunch) string {
+	if sl.CronExpr != "" {
+		return "This recurring launch stays armed: its next firing after that setup launches as usual."
+	}
+	return "This one-shot launch will not fire again (its schedule removed itself when it fired): once an administrator " +
+		"has run 'lagotto setup', arm it again with 'lagotto launch --spawn-config <file> --at <time>'."
+}
+
+// recordScheduledFailure keeps why a scheduled launch failed on its record
+// (#309). It writes the record GetScheduledLaunch read, sl.ScheduleID: a
+// legacy ID's record that `lagotto setup` moved is only a marker naming the
+// new one (lagotto#363 review). A launch cancelled, deleted or aged out
+// meanwhile is not written. settled is false when the write failed: the
+// record still says what it said before.
+func recordScheduledFailure(ctx context.Context, sl *watcher.ScheduledLaunch, reason string) (settled bool) {
+	recorded, err := store.FailScheduledLaunch(ctx, sl.ScheduleID, reason)
+	switch {
+	case err != nil:
+		log.Printf("warning: could not mark scheduled launch %s failed: %v", sl.ScheduleID, err)
+		return false
+	case !recorded:
+		log.Printf("Scheduled launch %s was cancelled or removed meanwhile — its failure is not recorded: %s", sl.ScheduleID, reason)
+	}
+	return true
 }
 
 // scheduledFailureReason is the last_error a failed scheduled launch records:

@@ -15,6 +15,7 @@ import (
 
 	"github.com/spore-host/lagotto/pkg/awscfg"
 	"github.com/spore-host/lagotto/pkg/cliiam"
+	"github.com/spore-host/lagotto/pkg/idle"
 	"github.com/spore-host/lagotto/pkg/inventory"
 )
 
@@ -57,19 +58,23 @@ func TestMarkActiveOwnerAndClientFailure(t *testing.T) {
 	}
 }
 
-// TestCreatorWarnsWithoutLeaseAccess: the warning a caller with old IAM gets.
-func TestCreatorWarnsWithoutLeaseAccess(t *testing.T) {
+// TestCreatorRefusesWithoutLeaseAccess: a caller with old IAM is refused,
+// warned of nothing, and its region mark is never written (lagotto#363).
+func TestCreatorRefusesWithoutLeaseAccess(t *testing.T) {
 	table := lifecycletest.New()
 	table.Err = func(string, any) error {
 		return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
 	}
 	installFakeLeases(t, table)
 	var out bytes.Buffer
-	if _, err := markCreating(context.Background(), aws.Config{}, "arn:aws:iam::1:user/a", "us-east-1", "x", creatorLocal, &out); err != nil {
-		t.Fatal(err)
+	done, err := markCreating(context.Background(), aws.Config{}, "arn:aws:iam::1:user/a", "us-east-1", "create watch w-1", creatorLocal, &out)
+	if !errors.Is(err, idle.ErrLeaseUnavailable) || !strings.Contains(err.Error(), "refusing to create watch w-1") ||
+		!strings.Contains(err.Error(), idle.LeaseFix) {
+		t.Fatalf("err = %v", err)
 	}
-	if !strings.Contains(out.String(), "Continuing without the teardown lease") || !strings.Contains(out.String(), "lagotto setup") {
-		t.Errorf("warning %q", out.String())
+	done()
+	if out.Len() != 0 {
+		t.Errorf("a refusal also warned: %q", out.String())
 	}
 }
 

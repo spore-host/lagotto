@@ -959,6 +959,120 @@ idle-teardown REPORT region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<
 
 Read them in the poller's log group, `/aws/lambda/lagotto-capacity-poller`.
 
+**A creator without the lease is refused (lagotto#363).** Before they create
+anything, the creating commands (`setup`, `deploy`, `watch`, `watch --local`
+and `launch`) mark their region and lagotto's global scope in
+`spore-host-lifecycle`. The poller marks its region before each scheduled
+launch it fires.
+
+A creator whose IAM refuses it that table is refused. That means an
+AccessDenied, from a `lagotto-cli-user` or `lagotto-runtime-policy` written
+before lagotto#326, or from a caller without the grant. The refusal holds in
+every mode, this release's report mode included: the creator exits non-zero
+having created nothing, and ends any region mark it made first.
+
+A creator with no mark is invisible to lagotto's teardowns. It restarts no
+grace, and their re-check before each delete stops only on a mark. Those
+teardowns delete today, report mode or not:
+
+- `lagotto teardown --iam-roles` and `lagotto teardown --plan <file> --mode
+  reap` remove account-wide resources at once, with no grace.
+- The poller's idle teardown will delete once lagotto#328 turns reap on, and an
+  older CLI has no way to know when that happens.
+
+Any other failure to mark (a throttle, a 5xx, the network) refuses as it did
+before, after the SDK's and lifecycle's own retries.
+
+**After upgrading an account whose policies predate lagotto#326, an
+administrator runs `lagotto setup`, then `lagotto deploy` in each region.**
+
+- `setup` rewrites the `lagotto-cli-user` policy, which grants the lease to
+  every caller it is attached to, and the poller role's
+  `lagotto-runtime-policy`, which grants it to the poller. `lagotto deploy`
+  writes neither.
+- `deploy` brings each region's poller up to this release. It refuses, before
+  it asks or changes anything, while the poller role's
+  `lagotto-runtime-policy` does not grant the poller the lease in the region
+  (`not deploying: the poller role's lagotto-runtime-policy does not grant the
+  teardown lease (...)`, ending `Run 'lagotto setup' as an administrator
+  first`). This release's poller refuses every scheduled launch it cannot
+  mark, and a one-shot's schedule removes itself when it fires, so a poller
+  deployed first would lose every one-shot that fired before the setup. It
+  refuses too when it cannot read that policy. A first deploy, before any
+  setup wrote the policy, goes ahead: setup follows it (see
+  [Deploy](#deploy)), and no poller there could have fired a launch.
+
+**`setup` needs the lease grant on its own credentials.** It marks before it
+changes anything, so that an account-wide teardown never runs while it writes
+IAM, which means it cannot grant the lease to its own caller first. The
+credentials it runs with need these actions on
+`arn:<partition>:dynamodb:*:<account-id>:table/spore-host-lifecycle`:
+
+- `dynamodb:ConditionCheckItem`
+- `dynamodb:CreateTable`
+- `dynamodb:DescribeTable`
+- `dynamodb:TagResource`
+- `dynamodb:UpdateItem`
+
+and `dynamodb:DeleteItem` on the same table for the closing sentinel's key
+(`table#closing`) only, which a mark deletes when a crashed teardown left it
+stale. In a policy that is this condition on the `DeleteItem` statement:
+
+```json
+"Condition": {
+  "ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["table#closing"]},
+  "Null": {"dynamodb:LeadingKeys": "false"}
+}
+```
+
+That is the lease grant `lagotto-cli-user` carries, in its `TeardownLease` and
+`TeardownLeaseSentinel` statements. A `DeleteItem` on the whole table is more
+than it needs. An administrator's
+usual credentials (`AdministratorAccess`) have it. A narrower setup role needs
+it added, which is an administrator's provisioning step, and setup's refusal
+names the actions, the account's ARN and the `DeleteItem` condition.
+
+**The poller's refusal.** A scheduled launch whose mark is refused launches
+nothing. The poller logs `refusing to fire scheduled launch <id>: ... An
+administrator's 'lagotto setup' writes the poller role's lagotto-runtime-policy,
+which grants it ('lagotto deploy' does not write that policy).` and keeps the
+same text on the launch's record (status `failed`), where its owner reads it.
+The record also says the way back. A recurring (`--cron`) launch stays
+armed, and its next firing after the setup launches as usual. A one-shot
+cannot fire again: its schedule removed itself when it fired, and the poller
+cannot re-arm it, since a new schedule is a create the lease is refused for.
+Its record says so, and its owner arms it anew once an administrator has run
+`lagotto setup`:
+
+```bash
+lagotto launch --spawn-config <file> --at <time>   # or --after; with --reservation-id / --at-reservation-start as before
+```
+
+(`lagotto update <id>` on the failed record names the same command.)
+
+A one-shot's refusal, once recorded, returns no error, so Lambda does not
+retry the invocation. A one-shot that is `launched` or `failed` and is
+delivered again anyway (Lambda retries an invocation that returned an error)
+is left as it is, not marked or launched: once the setup has run, launching
+a failed one would make a second instance beside the one its owner re-arms.
+The poller logs `Scheduled launch <id> already failed (<reason>) — a repeated
+delivery, nothing to do`. When the refusal could not be written to the
+record, the poller returns the error, and a retry writes it. A recurring
+launch is not settled by a firing: its refusal is an error, and it fires
+again when it is `failed`.
+
+The record is written unless the launch was cancelled, or is a one-shot that
+already launched: a recurring launch that already fired, `launched` or
+`failed` and still armed, records this firing's failure. A launch cancelled
+before it fires is left as it is, and is not even marked, and so is a
+one-shot that already launched or failed (a repeated delivery of its
+firing): it keeps that status. One cancelled between the poller's read and its write keeps its
+status, and the poller logs `Scheduled launch <id> was cancelled or removed
+meanwhile — its failure is not recorded: ...`. A record deleted or aged out
+is not recreated. A schedule armed before
+`lagotto setup` moved its record fires with the old ID, and the outcome is
+written to the moved record, never to the marker the old ID keeps.
+
 ### What stays
 
 The poller's teardown leaves, and logs as `phase=kept`:

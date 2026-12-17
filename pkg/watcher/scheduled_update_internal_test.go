@@ -51,7 +51,7 @@ func TestUpdateScheduledLaunchConfigIsConditional(t *testing.T) {
 	if err := s.UpdateScheduledLaunchConfig(context.Background(), sl, []byte(`{}`)); err == nil || errors.Is(err, ErrScheduledLaunchConfigChanged) {
 		t.Errorf("other failure = %v", err)
 	}
-	if err := s.FailScheduledLaunch(context.Background(), "o/sl-1", "why"); err == nil {
+	if _, err := s.FailScheduledLaunch(context.Background(), "o/sl-1", "why"); err == nil {
 		t.Error("FailScheduledLaunch swallowed an error")
 	}
 }

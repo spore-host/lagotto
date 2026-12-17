@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -317,4 +318,40 @@ func TestPolicyARN(t *testing.T) {
 	if got := PolicyARN("aws", testAccount); got != "arn:aws:iam::123456789012:policy/lagotto-cli-user" {
 		t.Errorf("PolicyARN = %s", got)
 	}
+}
+
+// TestLeaseSentinelConditionIsThePolicys (lagotto#363 review): the
+// DeleteItem condition setup's lease refusal names is the one the
+// TeardownLeaseSentinel statement carries, the closing sentinel's key alone.
+func TestLeaseSentinelConditionIsThePolicys(t *testing.T) {
+	doc, err := PolicyDocument("aws", "123456789012", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy struct {
+		Statement []struct {
+			Sid       string
+			Condition json.RawMessage
+		}
+	}
+	if err := json.Unmarshal([]byte(doc), &policy); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range policy.Statement {
+		if st.Sid != "TeardownLeaseSentinel" {
+			continue
+		}
+		var got, want any
+		if err := json.Unmarshal(st.Condition, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(LeaseSentinelCondition()), &want); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) || !strings.Contains(LeaseSentinelCondition(), `"dynamodb:LeadingKeys":["table#closing"]`) {
+			t.Errorf("LeaseSentinelCondition() = %s, the statement's %s", LeaseSentinelCondition(), st.Condition)
+		}
+		return
+	}
+	t.Fatal("no TeardownLeaseSentinel statement")
 }

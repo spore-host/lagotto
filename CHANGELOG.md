@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A creator that cannot take the teardown lease is now refused, in every
+  mode** (#363). `setup`, `deploy`, `watch` (and `watch --local`), `launch`
+  and the poller's scheduled launches mark their region (and, for the CLI's,
+  lagotto's global scope) in `spore-host-lifecycle` before they create
+  anything. One whose IAM predates that table, and so gets an AccessDenied
+  there, was warned (`Continuing without the teardown lease (lagotto#326)`)
+  and carried on. It now exits non-zero having created nothing (`refusing to
+  <what>: the teardown lease table is not accessible in <region>: ...
+  Nothing was created. ...`). With no mark it is invisible to lagotto's
+  teardowns, and `lagotto teardown --iam-roles` and `teardown --plan
+  --mode reap` already delete in this release. **An account whose policies
+  predate lagotto#326 needs an administrator's `lagotto setup`, then
+  `lagotto deploy` in each region.** `setup` rewrites the `lagotto-cli-user`
+  policy and the poller role's `lagotto-runtime-policy`, which grant the
+  lease; `lagotto deploy` writes neither. `setup` marks before it changes
+  anything, so its own credentials need the lease grant: its refusal names
+  the five `dynamodb:` actions on
+  `arn:<partition>:dynamodb:*:<account>:table/spore-host-lifecycle`, and
+  `dynamodb:DeleteItem` there for the closing sentinel's key only, with the
+  `dynamodb:LeadingKeys` condition `lagotto-cli-user` carries. `lagotto
+  deploy` refuses, before it asks or changes anything, when the poller
+  role's `lagotto-runtime-policy` does not grant the poller the lease in the
+  region (`not deploying: the poller role's lagotto-runtime-policy does not
+  grant the teardown lease (...). ... Run 'lagotto setup' as an
+  administrator first`): this release's poller refuses every scheduled
+  launch it cannot mark, and a one-shot's schedule removes itself when it
+  fires. A first deploy, before any setup wrote that policy, goes ahead. A
+  refused scheduled launch keeps the refusal on its record (`failed`), with
+  the way back: a recurring one's next firing after the setup launches, and
+  a one-shot, which cannot fire again, is armed anew with `lagotto launch
+  --spawn-config <file> --at <time>`. A one-shot's recorded refusal returns
+  no error, so Lambda does not deliver it again and launch it, after the
+  setup, beside the one its owner re-arms. A launch `lagotto cancel`
+  cancelled is no longer marked or written when its schedule still fires,
+  nor is a one-shot that already launched or failed (a repeated delivery),
+  and a scheduled
+  launch's failure is recorded unless it was cancelled meanwhile, or is a
+  one-shot that already launched: a cancelled launch keeps its status, a
+  launched one-shot stays launched, a record deleted or aged out is not
+  recreated, and the poller logs that it did not record the failure; a
+  recurring (`--cron`) launch that already fired is recorded, as before. A launch fired with the ID its record had before
+  `lagotto setup` moved it (a schedule armed before the move) now records
+  its failure, or its launch, on the moved record, not on the marker the
+  old ID keeps. Any other failure to mark refuses, as before, after
+  retries. DEPLOYMENT.md records the decision.
+
 ### Fixed
 
 - **The account-wide teardown no longer takes an older lagotto's creator for

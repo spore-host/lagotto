@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -46,6 +47,7 @@ var creators = map[string]func(t *testing.T, f *fakeAWS) error{
 	"deploy": func(t *testing.T, f *fakeAWS) error {
 		setFlagsForTest(t, deployCmd, map[string]string{"version": "0.70.0", "yes": "true"})
 		installFakeAWS(t, f)
+		stubPollerRuntimePolicy(t, currentRuntimePolicy(t), nil)
 		return runDeploy(deployCmd, nil)
 	},
 }
@@ -123,19 +125,62 @@ func TestCreatorsRefuseDuringTeardown(t *testing.T) {
 	}
 }
 
-// TestCreatorsWarnWithoutLeaseAccess: a caller whose policy predates the
-// lease table is warned and carries on (lagotto#328 makes it a refusal).
-func TestCreatorsWarnWithoutLeaseAccess(t *testing.T) {
-	f := &fakeAWS{}
-	f.leaseTable().Err = func(string, any) error {
-		return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
+// TestCreatorsRefuseWithoutLeaseAccess is lagotto#363: a creator whose
+// policy predates the lease table (an AccessDenied on the region's mark, or
+// on the global one after the region's) exits non-zero having created
+// nothing, in this release's mode (report: the poller deletes nothing, and
+// `lagotto teardown` deletes all the same), and says how to gain the lease:
+// an administrator's `lagotto setup`, no IAM work of the user's. A region
+// mark it made first is ended.
+func TestCreatorsRefuseWithoutLeaseAccess(t *testing.T) {
+	if lastMileAccountWideReap {
+		t.Fatal("the last mile reaps: this test is to show the refusal does not wait for reap mode")
 	}
-	if err := creators["watch"](t, f); err != nil {
-		t.Fatalf("watch without lease access: %v", err)
+	for _, scope := range []string{"region", "global"} {
+		for name, run := range creators {
+			t.Run(scope+"/"+name, func(t *testing.T) {
+				f := &fakeAWS{}
+				key := map[string]string{"region": "us-east-1", "global": lifecycle.ScopeGlobal}[scope]
+				f.leaseTable().Err = func(_ string, in any) error {
+					// Each scope's mark refused on its own: the other
+					// scope's, and the table's own calls, are allowed.
+					if !mentionsScope(in, key) {
+						return nil
+					}
+					return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
+				}
+				err := run(t, f)
+				if !errors.Is(err, idle.ErrLeaseUnavailable) {
+					t.Fatalf("%s: err = %v, want the lease refusal", name, err)
+				}
+				for _, want := range []string{"refusing to", "Nothing was created", "lagotto#363",
+					"An administrator's 'lagotto setup' updates the lagotto-cli-user policy to grant it", "Then run this again"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s: refusal lacks %q: %v", name, want, err)
+					}
+				}
+				assertCreatedNothing(t, name, f)
+				if scope == "global" {
+					c, _ := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return f.leaseTable(), nil }})
+					f.leaseTable().Err = nil
+					it, ok, err := c.Get(context.Background(), inventory.Tool, "us-east-1")
+					if !ok || err != nil || it.ActiveAt.IsZero() {
+						t.Fatalf("%s: the region was not marked before the global refusal: %+v %v %v", name, it, ok, err)
+					}
+					if len(it.Marks) != 0 {
+						t.Errorf("%s: the region's mark was left after the refusal: %+v", name, it.Marks)
+					}
+				}
+			})
+		}
 	}
-	if got := putStatuses(f); len(got) != 1 {
-		t.Errorf("the watch was not created: %v", got)
-	}
+}
+
+// mentionsScope reports whether a lease-table request addresses scope's item
+// (tool#lagotto#<scope>).
+func mentionsScope(in any, scope string) bool {
+	b, err := json.Marshal(in)
+	return err == nil && strings.Contains(string(b), "#"+scope+`"`)
 }
 
 // holdLease claims the teardown lease in us-east-1 as owner.
