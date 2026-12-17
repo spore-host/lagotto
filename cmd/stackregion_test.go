@@ -3,9 +3,19 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+
+	"github.com/spore-host/lagotto/pkg/awscfg"
 	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
 )
@@ -150,5 +160,164 @@ func TestDeployTeardownDeletes(t *testing.T) {
 	want := []string{deploy.FunctionResource, deploy.LogGroupResource, deploy.TopicResource}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("deletes %v, want %v", got, want)
+	}
+}
+
+// teardownRegionStackReal is teardownRegionStack as the command has it,
+// before any test stubs it.
+var teardownRegionStackReal = teardownRegionStack
+
+// TestTeardownRefusesWithoutTheAccount (lagotto#368 review): `lagotto
+// teardown` reads the topic's, log group's and bucket's tags by ARN, which
+// the account and partition name, and they are what say a stack owns the
+// region when no table does. When the account lookup fails it refuses, with
+// the tables untagged and readable, and reads nothing; when the partition is
+// unknown it refuses too. With both it reads in the caller's partition.
+func TestTeardownRefusesWithoutTheAccount(t *testing.T) {
+	// No caller partition observed yet: an earlier test's fake STS may have
+	// recorded one.
+	awscfg.ResetCallerAccountForTest(t)
+	type read struct{ partition, account string }
+	stub := func(t *testing.T) *[]read {
+		t.Helper()
+		reads := &[]read{}
+		prev := teardownReadRegionStack
+		t.Cleanup(func() { teardownReadRegionStack = prev })
+		teardownReadRegionStack = func(_ context.Context, _ aws.Config, partition, account string) deploy.RegionStackRead {
+			*reads = append(*reads, read{partition, account})
+			// As RegionStack reads: the tables untagged; with no account the
+			// topic, log group and bucket unread.
+			rs := deploy.RegionStackRead{Unread: map[string]error{}}
+			if account == "" {
+				for _, what := range []string{deploy.TopicResource, deploy.LogGroupResource, deploy.BucketResource} {
+					rs.Unread[what] = deploy.ErrAccountUnknown
+				}
+			}
+			return rs
+		}
+		return reads
+	}
+	for name, tc := range map[string]struct {
+		acctErr error
+		acct    string
+	}{
+		"STS fails":            {acctErr: errors.New("ExpiredToken: the security token included in the request is expired")},
+		"STS names no account": {acct: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tables := &fakeTables{empty: true}
+			stubTeardown(t, tables, &cmdRoleDeleter{exists: map[string]bool{}}, false, false)
+			prev := teardownRegionStack
+			t.Cleanup(func() { teardownRegionStack = prev })
+			teardownRegionStack = teardownRegionStackReal
+			setupCallerAccount = func(context.Context, aws.Config) (string, error) { return tc.acct, tc.acctErr }
+			reads := stub(t)
+			_, err := runTeardownForTest(t)
+			for _, want := range []string{"not deleting anything in us-west-2", "could not resolve the AWS account",
+				"whose tags tell whether a CloudFormation stack owns the region"} {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %v, want %q", err, want)
+				}
+			}
+			if tables.deleted || len(*reads) != 0 {
+				t.Errorf("tables deleted %t, reads %v", tables.deleted, *reads)
+			}
+		})
+	}
+
+	// The partition unknown (an ISO region, and no caller ARN observed).
+	tables := &fakeTables{empty: true}
+	stubTeardown(t, tables, &cmdRoleDeleter{exists: map[string]bool{}}, false, false)
+	awscfg.SetLoaderForTest(t, func(context.Context, ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {
+		return aws.Config{Region: "us-iso-east-1"}, nil
+	})
+	prev := teardownRegionStack
+	t.Cleanup(func() { teardownRegionStack = prev })
+	teardownRegionStack = teardownRegionStackReal
+	reads := stub(t)
+	if _, err := runTeardownForTest(t); err == nil || !strings.Contains(err.Error(), "not deleting anything in us-iso-east-1") ||
+		!strings.Contains(err.Error(), "partition") || tables.deleted || len(*reads) != 0 {
+		t.Errorf("the partition unknown: err %v, tables deleted %t, reads %v", err, tables.deleted, *reads)
+	}
+
+	// Both known: read with them, in the caller's partition, and the
+	// untagged tables go.
+	awscfg.SetCallerPartitionForTest(t, "aws-iso")
+	tables = &fakeTables{empty: true}
+	stubTeardown(t, tables, &cmdRoleDeleter{exists: map[string]bool{}}, false, false)
+	awscfg.SetLoaderForTest(t, func(context.Context, ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {
+		return aws.Config{Region: "us-iso-east-1"}, nil
+	})
+	teardownRegionStack = teardownRegionStackReal
+	reads = stub(t)
+	if _, err := runTeardownForTest(t); err != nil || !tables.deleted || len(*reads) != 1 || (*reads)[0] != (read{"aws-iso", "123456789012"}) {
+		t.Errorf("account and partition known: err %v, tables deleted %t, reads %v", err, tables.deleted, *reads)
+	}
+}
+
+// TestRefuseStackRegionWithoutTheAccount (lagotto#368 review): tags left
+// unread for want of the account refuse whatever the teardown deletes,
+// since the topic, log group and bucket are what say a stack owns the
+// region when no table does; unread for another reason, they do not.
+func TestRefuseStackRegionWithoutTheAccount(t *testing.T) {
+	noAccount := deploy.RegionStackRead{Unread: map[string]error{
+		deploy.TopicResource: deploy.ErrAccountUnknown, deploy.LogGroupResource: deploy.ErrAccountUnknown, deploy.BucketResource: deploy.ErrAccountUnknown,
+	}}
+	for name, deletes := range map[string][]string{"teardown": teardownDeletes(), "deploy --teardown": deployTeardownDeletes()} {
+		err := refuseStackRegion("us-east-1", noAccount, deletes)
+		if err == nil || !strings.Contains(err.Error(), "not deleting anything in us-east-1") || !errors.Is(err, deploy.ErrAccountUnknown) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	denied := deploy.RegionStackRead{Unread: map[string]error{deploy.TopicResource: errors.New("AccessDenied"), deploy.BucketResource: errors.New("AccessDenied")}}
+	if err := refuseStackRegion("us-east-1", denied, teardownDeletes()); err != nil {
+		t.Errorf("tags denied, not deleted: %v", err)
+	}
+}
+
+// TestTeardownReadsInTheCallersPartition (lagotto#368 review): the tags
+// `lagotto teardown` reads are those of the ARNs in the partition it was
+// given, not the one the region's name would give (none, for an ISO region).
+// The fake answers every call with an error; what it records is what was
+// asked for.
+func TestTeardownReadsInTheCallersPartition(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		decoded, err := url.QueryUnescape(string(body))
+		if err != nil {
+			decoded = string(body)
+		}
+		mu.Lock()
+		asked = append(asked, r.URL.Path+" "+decoded)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>denied</Message></Error><RequestId>r</RequestId></ErrorResponse>`)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := aws.Config{
+		Region:       "us-iso-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("fake", "fake", ""),
+		BaseEndpoint: aws.String(srv.URL),
+		HTTPClient:   srv.Client(),
+		Retryer:      func() aws.Retryer { return aws.NopRetryer{} },
+	}
+	teardownReadRegionStack(context.Background(), cfg, "aws-iso", "123456789012")
+	mu.Lock()
+	defer mu.Unlock()
+	topic := "arn:aws-iso:sns:us-iso-east-1:123456789012:"
+	var found bool
+	for _, a := range asked {
+		if strings.Contains(a, topic) {
+			found = true
+		}
+		if strings.Contains(a, "arn:aws:") {
+			t.Errorf("asked in the aws partition: %s", a)
+		}
+	}
+	if !found {
+		t.Errorf("never asked for the topic's tags by %s...; asked %q", topic, asked)
 	}
 }

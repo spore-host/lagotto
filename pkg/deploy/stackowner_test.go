@@ -3,7 +3,9 @@ package deploy
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -106,6 +108,9 @@ func TestRegionStack(t *testing.T) {
 		{"a table unreadable",
 			world{tableErr: denied},
 			acct, StackOwner{}, false, []string{TableResource("lagotto-watches")}, 0},
+		{"a re-run after a partial teardown: the function, topic and log group gone (review)",
+			world{},
+			acct, StackOwner{}, false, nil, 0},
 		{"no account: the topic, log group and bucket unread",
 			world{},
 			"", StackOwner{}, false, []string{TopicResource, LogGroupResource, BucketResource}, 0},
@@ -133,6 +138,11 @@ func TestRegionStack(t *testing.T) {
 			for _, what := range tc.unread {
 				if got.Unread[what] == nil {
 					t.Errorf("unread %v, want %s in it", got.Unread, what)
+				}
+				// Unread for want of the account says so: that refuses
+				// any teardown (lagotto#368 review).
+				if tc.acct == "" && !errors.Is(got.Unread[what], ErrAccountUnknown) {
+					t.Errorf("%s unread with %v, want ErrAccountUnknown", what, got.Unread[what])
 				}
 			}
 		})
@@ -196,6 +206,40 @@ func TestRegionStackBucketOfAnotherAccount(t *testing.T) {
 	}
 }
 
+// TestTopicTagsOfAMissingTopic (lagotto#368 review): SNS answers
+// ListTagsForResource on a topic that is not there with code
+// ResourceNotFound, which the SDK decodes as ResourceNotFoundException (not
+// the NotFoundException GetTopicAttributes and DeleteTopic answer with). It
+// is no topic, not a read that failed, so a `deploy --teardown` re-run after
+// the topic went proceeds. Through the real SNS client, from the wire.
+func TestTopicTagsOfAMissingTopic(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_ = r.ParseForm()
+		if r.Form.Get("Action") != "ListTagsForResource" {
+			t.Errorf("unexpected SNS call %q", r.Form.Get("Action"))
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `<ErrorResponse xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><Error><Type>Sender</Type>`+
+			`<Code>ResourceNotFound</Code><Message>Resource does not exist</Message></Error><RequestId>r-1</RequestId></ErrorResponse>`)
+	}))
+	t.Cleanup(srv.Close)
+	d := &Deployer{sns: sns.NewFromConfig(aws.Config{
+		Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(srv.URL),
+		HTTPClient: srv.Client(), Retryer: func() aws.Retryer { return aws.NopRetryer{} },
+	})}
+	tags, err := d.topicTagsIfAny(context.Background(), "us-east-1", "123456789012")
+	if err != nil || tags != nil || calls != 1 {
+		t.Errorf("a missing topic: tags %v, err %v (%d calls); want none, no error", tags, err, calls)
+	}
+	var rnf *snstypes.ResourceNotFoundException
+	if _, err := d.sns.ListTagsForResource(context.Background(), &sns.ListTagsForResourceInput{ResourceArn: aws.String("arn:aws:sns:us-east-1:123456789012:x")}); !errors.As(err, &rnf) {
+		t.Errorf("the SDK decodes it as %T (%v), not ResourceNotFoundException: the fakes would not match it", err, err)
+	}
+}
+
 // keyedCFN answers DescribeStacks by the stack it is asked for, by name or
 // ID, as CloudFormation does: a stack it has no record of "does not exist".
 type keyedCFN struct {
@@ -226,7 +270,9 @@ type tagSNS struct {
 
 func (f tagSNS) ListTagsForResource(context.Context, *sns.ListTagsForResourceInput, ...func(*sns.Options)) (*sns.ListTagsForResourceOutput, error) {
 	if f.tags == nil {
-		return nil, &snstypes.NotFoundException{Message: aws.String("Resource does not exist")}
+		// What the SDK gives for SNS's answer to ListTagsForResource on a
+		// missing topic: code ResourceNotFound (TestTopicTagsOfAMissingTopic).
+		return nil, &snstypes.ResourceNotFoundException{Message: aws.String("Resource does not exist")}
 	}
 	out := &sns.ListTagsForResourceOutput{}
 	for k, v := range f.tags {

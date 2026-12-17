@@ -24,7 +24,8 @@ where any of lagotto's resources, the poller function, its topic or log group,
 the artifact bucket or a table, is tagged aws:cloudformation:stack-name by a
 stack that is not gone, or by one that cannot be read. The stack's poller uses
 these tables. Delete the stack, then run this. It also refuses when it cannot
-read a table's tags.
+read a table's tags, or cannot resolve the AWS account or its partition, which
+name the topic, log group and bucket whose tags it reads.
 
 By default it refuses to delete tables that still hold records, so you don't lose
 match history or a pending scheduled launch; pass --force to delete regardless.

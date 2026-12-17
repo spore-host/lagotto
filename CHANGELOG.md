@@ -162,7 +162,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `lagotto teardown` refuse such a region, one whose tags name a stack
   they cannot read, and one where they cannot read the tags of what they
   delete, and delete nothing; a read they do not need (for `lagotto
-  teardown`, the poller function's) does not stop them. The default artifact
+  teardown`, the poller function's) does not stop them. `lagotto teardown`
+  also refuses, as `deploy --teardown` does, when it cannot resolve the AWS
+  account (an STS failure) or the region's partition, since the topic's, log
+  group's and bucket's tags are read by ARNs these name. A resource that is
+  gone stops nothing: a missing topic, which SNS answers with
+  `ResourceNotFound`, is no unread tag, so a re-run after a partial teardown
+  goes ahead. The default artifact
   bucket is the exception: a `lagotto-lambda-<account>-<region>` name another
   account owns is not this account's and stops nothing, and one whose tags
   cannot be read is kept alone by `deploy --teardown`, which says why in its

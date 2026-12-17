@@ -122,6 +122,12 @@ const (
 	BucketResource   = "the artifact bucket"
 )
 
+// ErrAccountUnknown is why RegionStack leaves the topic, log group and bucket
+// unread when it is given no account: their ARNs are named by it. Those are
+// what say a stack owns the region when no table does, so a caller refuses
+// on it whatever it deletes (lagotto#368 review).
+var ErrAccountUnknown = errors.New("the account ID is unknown, and the ARNs these tags are read by are named by it")
+
 // TableResource names table as RegionStackRead.Unread does.
 func TableResource(name string) string { return "table " + name }
 
@@ -144,7 +150,8 @@ type RegionStackRead struct {
 // whose tags cannot be read is in Unread, and the rest are still judged, so
 // a read the caller does not need (a throttle, or a permission it lacks)
 // does not stop it. accountID "" leaves the topic, log group and bucket
-// unread.
+// unread, with ErrAccountUnknown. d's partition (SetPartition) names their
+// ARNs; unset, it is the region's.
 func (d *Deployer) RegionStack(ctx context.Context, region, accountID string, tables []string) RegionStackRead {
 	read := RegionStackRead{Unread: map[string]error{}}
 	var tags []map[string]string
@@ -160,10 +167,9 @@ func (d *Deployer) RegionStack(ctx context.Context, region, accountID string, ta
 	info, err := d.InspectPoller(ctx)
 	add(FunctionResource, info.Tags, err)
 	if accountID == "" {
-		noAccount := errors.New("the account ID is unknown")
-		add(TopicResource, nil, noAccount)
-		add(LogGroupResource, nil, noAccount)
-		add(BucketResource, nil, noAccount)
+		add(TopicResource, nil, ErrAccountUnknown)
+		add(LogGroupResource, nil, ErrAccountUnknown)
+		add(BucketResource, nil, ErrAccountUnknown)
 	} else {
 		t, err := d.topicTagsIfAny(ctx, region, accountID)
 		add(TopicResource, t, err)

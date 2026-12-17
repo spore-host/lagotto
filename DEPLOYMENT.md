@@ -1217,7 +1217,13 @@ teardown judges a region by this one rule:
   would delete. A read they would not need does not stop them: `lagotto
   teardown`, which deletes only the tables, goes ahead when it cannot read
   the poller function's tags (throttled, or `lambda:GetFunction` denied) and
-  no table names a stack.
+  no table names a stack. A resource that is gone stops nothing either, so a
+  re-run after a partial teardown goes ahead.
+- Both resolve the AWS account and its partition first, and refuse without
+  them: the topic's, log group's and bucket's tags are read by ARNs these
+  name, and they are what say a stack owns a region where no table does. An
+  STS failure (expired credentials, say) refuses, and so does an ISO or
+  European Sovereign Cloud region when STS reported no caller ARN.
 - The default artifact bucket is the one exception (lagotto#368). A
   `lagotto-lambda-<account>-<region>` name that another account owns is not
   this account's, so it stops nothing, as before: no stack of this account's

@@ -406,7 +406,8 @@ func deployTeardownDeletes() []string {
 // deletes (deletes) could not be read: the stack's poller uses the whole
 // region, and deleting any of it outside CloudFormation leaves the stack
 // broken. A resource it does not delete whose tags could not be read does
-// not stop it.
+// not stop it, unless they went unread for want of the account
+// (deploy.ErrAccountUnknown, lagotto#368 review).
 func refuseStackRegion(region string, rs deploy.RegionStackRead, deletes []string) error {
 	o := rs.Owner
 	switch {
@@ -416,6 +417,20 @@ func refuseStackRegion(region string, rs deploy.RegionStackRead, deletes []strin
 	case o.Owned():
 		return fmt.Errorf("not deleting anything in %s: %s. Check what else the stack owns first: "+
 			"aws cloudformation list-stack-resources --stack-name %s --region %s", region, deploy.StackRegionReason(o.Name), o.Name, region)
+	}
+	// The topic, log group and bucket go unread with no account: they are
+	// what say a stack owns the region when no table does (lagotto#368
+	// review), so their loss refuses whatever this deletes.
+	unread := make([]string, 0, len(rs.Unread))
+	for what := range rs.Unread {
+		unread = append(unread, what)
+	}
+	sort.Strings(unread)
+	for _, what := range unread {
+		if errors.Is(rs.Unread[what], deploy.ErrAccountUnknown) {
+			return fmt.Errorf("not deleting anything in %s: could not read the tags of %s to tell whether a CloudFormation stack owns the region: %w",
+				region, what, rs.Unread[what])
+		}
 	}
 	for _, what := range deletes {
 		if err := rs.Unread[what]; err != nil {

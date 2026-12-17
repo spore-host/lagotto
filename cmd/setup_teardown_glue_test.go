@@ -670,6 +670,6 @@ func TestApplySetupRoles_RevokeLeavesAClaimedProfile(t *testing.T) {
 func stubRegionStack(t *testing.T, rs deploy.RegionStackRead) {
 	t.Helper()
 	prev := teardownRegionStack
-	teardownRegionStack = func(context.Context, aws.Config) deploy.RegionStackRead { return rs }
+	teardownRegionStack = func(context.Context, aws.Config) (deploy.RegionStackRead, error) { return rs, nil }
 	t.Cleanup(func() { teardownRegionStack = prev })
 }
