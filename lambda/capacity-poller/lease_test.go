@@ -145,6 +145,12 @@ func TestScheduledLaunchRefusedWithoutTheLease(t *testing.T) {
 	if len(f.updates) != 1 || !strings.Contains(f.updates[0], `"S":"failed"`) || !strings.Contains(f.updates[0], "lagotto-runtime-policy") {
 		t.Errorf("the refusal is not on the launch's record: %v", f.updates)
 	}
+	// A one-shot's record says how its owner gets it back: its schedule
+	// removed itself, so a new one.
+	if len(f.updates) == 1 && (!strings.Contains(f.updates[0], "will not fire again") ||
+		!strings.Contains(f.updates[0], "arm it again with 'lagotto launch --spawn-config <file> --at <time>'")) {
+		t.Errorf("the record does not say how to re-arm the one-shot: %v", f.updates)
+	}
 
 	// With the lease, the mark is made and nothing is refused.
 	f.denied = false
@@ -217,5 +223,37 @@ func TestScheduledFailureNotRecordedIsLogged(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "warning: could not mark scheduled launch o/sl-1 failed") || strings.Contains(logs.String(), "not recorded") {
 		t.Errorf("log: %s", logs.String())
+	}
+}
+
+// TestLaunchedOneShotIsLeftAlone (lagotto#363 review): a repeated delivery
+// of a one-shot's firing, after it launched, is neither marked, launched nor
+// recorded, even when the mark would be refused: the record keeps saying it
+// launched. A recurring launch that launched is still armed, so its firing
+// goes ahead, and a refusal is recorded with its next firing as the way back.
+func TestLaunchedOneShotIsLeftAlone(t *testing.T) {
+	f := &fakeDynamo{denied: true, records: map[string]string{
+		"o/sl-1": `{"schedule_id":{"S":"o/sl-1"},"status":{"S":"launched"},"region":{"S":"us-east-1"},"instance_id":{"S":"i-0123456789abcdef0"}}`,
+	}}
+	logs := installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if f.marks != 0 || len(f.updates) != 0 {
+		t.Errorf("a launched one-shot was marked (%d) or written (%v)", f.marks, f.updates)
+	}
+	if !strings.Contains(logs.String(), "Scheduled launch o/sl-1 already launched i-0123456789abcdef0 — a repeated delivery, nothing to do") {
+		t.Errorf("log: %s", logs.String())
+	}
+
+	f = &fakeDynamo{denied: true, records: map[string]string{
+		"o/sl-2": `{"schedule_id":{"S":"o/sl-2"},"status":{"S":"launched"},"region":{"S":"us-east-1"},"cron_expr":{"S":"cron(0 9 * * ? *)"}}`,
+	}}
+	installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-2"); !errors.Is(err, idle.ErrLeaseUnavailable) {
+		t.Fatalf("a recurring launch: err = %v, want the lease refusal", err)
+	}
+	if f.marks == 0 || len(f.updates) != 1 || !strings.Contains(f.updates[0], "stays armed") || strings.Contains(f.updates[0], "will not fire again") {
+		t.Errorf("a recurring launch: marks %d, updates %v", f.marks, f.updates)
 	}
 }

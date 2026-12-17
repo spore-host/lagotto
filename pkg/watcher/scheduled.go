@@ -157,23 +157,28 @@ func (s *Store) UpdateScheduledLaunchConfig(ctx context.Context, sl *ScheduledLa
 
 // FailScheduledLaunch marks a launch failed and records why (#309), unless
 // it was cancelled meanwhile: a cancelled launch keeps its status, and one
-// deleted or aged out is not recreated (lagotto#363 reviews). A launch that
-// already fired is recorded: a recurring (--cron) one is launched or failed
-// and still armed, and this firing's failure is the one its owner must see.
-// recorded is false, with no error, when it was not written: there was
-// nothing left to fail.
+// deleted or aged out is not recreated (lagotto#363 reviews). Nor is a
+// one-shot that already launched (no cron_expr) failed: it fires once, so a
+// failure written after its launch is a repeated delivery's, and the launch
+// stands. A recurring (--cron) launch that already fired is recorded: it is
+// launched or failed and still armed, and this firing's failure is the one
+// its owner must see. recorded is false, with no error, when it was not
+// written: there was nothing left to fail.
 func (s *Store) FailScheduledLaunch(ctx context.Context, id, reason string) (recorded bool, err error) {
 	_, err = s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                &s.scheduledTable,
-		Key:                      map[string]types.AttributeValue{"schedule_id": &types.AttributeValueMemberS{Value: id}},
-		UpdateExpression:         aws.String("SET #s = :s, updated_at = :u, last_error = :e"),
-		ConditionExpression:      aws.String("attribute_exists(#s) AND #s <> :cancelled"),
+		TableName:        &s.scheduledTable,
+		Key:              map[string]types.AttributeValue{"schedule_id": &types.AttributeValueMemberS{Value: id}},
+		UpdateExpression: aws.String("SET #s = :s, updated_at = :u, last_error = :e"),
+		ConditionExpression: aws.String("attribute_exists(#s) AND #s <> :cancelled AND " +
+			"NOT (#s = :launched AND (attribute_not_exists(cron_expr) OR cron_expr = :none))"),
 		ExpressionAttributeNames: map[string]string{"#s": "status"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":s":         &types.AttributeValueMemberS{Value: string(ScheduledFailed)},
 			":u":         &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)},
 			":e":         &types.AttributeValueMemberS{Value: reason},
 			":cancelled": &types.AttributeValueMemberS{Value: string(ScheduledCancelled)},
+			":launched":  &types.AttributeValueMemberS{Value: string(ScheduledLaunched)},
+			":none":      &types.AttributeValueMemberS{Value: ""},
 		},
 	})
 	var ccf *types.ConditionalCheckFailedException

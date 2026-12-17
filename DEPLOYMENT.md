@@ -990,7 +990,17 @@ administrator runs `lagotto setup`, then `lagotto deploy` in each region.**
   every caller it is attached to, and the poller role's
   `lagotto-runtime-policy`, which grants it to the poller. `lagotto deploy`
   writes neither.
-- `deploy` brings each region's poller up to this release.
+- `deploy` brings each region's poller up to this release. It refuses, before
+  it asks or changes anything, while the poller role's
+  `lagotto-runtime-policy` does not grant the poller the lease in the region
+  (`not deploying: the poller role's lagotto-runtime-policy does not grant the
+  teardown lease (...)`, ending `Run 'lagotto setup' as an administrator
+  first`). This release's poller refuses every scheduled launch it cannot
+  mark, and a one-shot's schedule removes itself when it fires, so a poller
+  deployed first would lose every one-shot that fired before the setup. It
+  refuses too when it cannot read that policy. A first deploy, before any
+  setup wrote the policy, goes ahead: setup follows it (see
+  [Deploy](#deploy)), and no poller there could have fired a launch.
 
 **`setup` needs the lease grant on its own credentials.** It marks before it
 changes anything, so that an account-wide teardown never runs while it writes
@@ -1027,13 +1037,28 @@ nothing. The poller logs `refusing to fire scheduled launch <id>: ... An
 administrator's 'lagotto setup' writes the poller role's lagotto-runtime-policy,
 which grants it ('lagotto deploy' does not write that policy).` and keeps the
 same text on the launch's record (status `failed`), where its owner reads it.
-The record is written unless the launch was cancelled: a recurring
-(`--cron`) launch that already fired, `launched` or `failed` and still
-armed, records this firing's failure. A launch cancelled before it fires is
-left as it is, and is not even marked; one cancelled between the poller's
-read and its write keeps its status, and the poller logs `Scheduled launch
-<id> was cancelled or removed meanwhile — its failure is not recorded: ...`.
-A record deleted or aged out is not recreated. A schedule armed before
+The record also says the way back. A recurring (`--cron`) launch stays
+armed, and its next firing after the setup launches as usual. A one-shot
+cannot fire again: its schedule removed itself when it fired, and the poller
+cannot re-arm it, since a new schedule is a create the lease is refused for.
+Its record says so, and its owner arms it anew once an administrator has run
+`lagotto setup`:
+
+```bash
+lagotto launch --spawn-config <file> --at <time>   # or --after; with --reservation-id / --at-reservation-start as before
+```
+
+(`lagotto update <id>` on the failed record names the same command.)
+
+The record is written unless the launch was cancelled, or is a one-shot that
+already launched: a recurring launch that already fired, `launched` or
+`failed` and still armed, records this firing's failure. A launch cancelled
+before it fires is left as it is, and is not even marked, and so is a
+one-shot that already launched (a repeated delivery of its firing): it stays
+`launched`. One cancelled between the poller's read and its write keeps its
+status, and the poller logs `Scheduled launch <id> was cancelled or removed
+meanwhile — its failure is not recorded: ...`. A record deleted or aged out
+is not recreated. A schedule armed before
 `lagotto setup` moved its record fires with the old ID, and the outcome is
 written to the moved record, never to the marker the old ID keeps.
 

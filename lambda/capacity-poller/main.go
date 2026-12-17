@@ -230,6 +230,13 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		log.Printf("Scheduled launch %s was cancelled — not launching", id)
 		return nil
 	}
+	if sl.Status == watcher.ScheduledLaunched && sl.CronExpr == "" {
+		// A one-shot fires once. This is a repeated delivery of the firing
+		// that launched it: nothing to launch, mark or record, and its
+		// record keeps saying it launched (lagotto#363 review).
+		log.Printf("Scheduled launch %s already launched %s — a repeated delivery, nothing to do", id, sl.InstanceID)
+		return nil
+	}
 	if spawner == nil {
 		return fmt.Errorf("scheduled launch %s: spawner unavailable", id)
 	}
@@ -241,8 +248,9 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 	if err := markActive(ctx, "fire scheduled launch "+id); err != nil {
 		if errors.Is(err, idle.ErrLeaseUnavailable) {
 			// It stays refused until an administrator's setup: keep why on
-			// the record (#309), as for any launch refused at fire time.
-			recordScheduledFailure(ctx, sl, err.Error())
+			// the record (#309), as for any launch refused at fire time,
+			// and how its owner gets it back.
+			recordScheduledFailure(ctx, sl, err.Error()+" "+leaseRefusedNext(sl))
 		}
 		return err
 	}
@@ -272,6 +280,19 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		recordScheduledFailure(ctx, sl, scheduledFailureReason(sl, lerr))
 		return fmt.Errorf("scheduled launch %s: %w", id, lerr)
 	}
+}
+
+// leaseRefusedNext is what the owner of a scheduled launch refused for the
+// lease does next (lagotto#363 review). A recurring one stays armed and its
+// next firing after the setup launches. A one-shot cannot be fired again:
+// its schedule removed itself when it fired, and re-arming one is a create
+// the lease is refused for, so its owner arms a new one.
+func leaseRefusedNext(sl *watcher.ScheduledLaunch) string {
+	if sl.CronExpr != "" {
+		return "This recurring launch stays armed: its next firing after that setup launches as usual."
+	}
+	return "This one-shot launch will not fire again (its schedule removed itself when it fired): once an administrator " +
+		"has run 'lagotto setup', arm it again with 'lagotto launch --spawn-config <file> --at <time>'."
 }
 
 // recordScheduledFailure keeps why a scheduled launch failed on its record

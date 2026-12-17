@@ -68,6 +68,12 @@ older CloudFormation-deployed stack, this command adopts its resources
 automatically (they all have fixed names) and tells you how to detach the stack
 with --migrate-from-cloudformation.
 
+Deploy refuses, before it changes anything, when the poller role's
+lagotto-runtime-policy does not grant the teardown lease (lagotto#363): this
+release's poller refuses every scheduled launch it cannot mark, and a one-shot
+that fired meanwhile would be lost. Run 'lagotto setup' as an administrator
+first. A first deploy, before any setup wrote that policy, goes ahead.
+
 Deploy also creates the poller's CloudWatch Logs log group
 /aws/lambda/lagotto-capacity-poller before the function, with a 30-day retention
 and the lagotto:managed=cli tag, so Lambda never creates an unowned one. A group
@@ -205,6 +211,15 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 
 	if deployVersion == "" || deployVersion == "dev" {
 		return fmt.Errorf("--version is required (a released version like 0.44.0); the dev build has no published poller artifact")
+	}
+
+	// This release's poller refuses every launch it cannot mark (lagotto#363),
+	// and a one-shot's schedule removes itself when it fires, so a poller
+	// deployed before its role is granted the lease loses every one-shot
+	// that fires meanwhile: refuse before anything is changed.
+	doc, rerr := readPollerRuntimePolicy(ctx, cfg)
+	if err := refuseUnleasedPoller(doc, rerr, awsarn.PartitionOrAWS(region), region, acctID); err != nil {
+		return err
 	}
 
 	if !confirm(fmt.Sprintf("Deploy the lagotto poller (v%s) into account %s / %s?", deployVersion, acctID, region)) {
@@ -424,6 +439,60 @@ Continue?`,
 		strings.Join(cliTables(), ", "),
 		runtimeiam.RoleName, runtimeiam.SchedulerInvokeRoleName,
 		retainedUser)
+}
+
+// readPollerRuntimePolicy reads the poller role's lagotto-runtime-policy
+// (runtimeiam.ReadRuntimePolicy). A seam for tests.
+var readPollerRuntimePolicy = func(ctx context.Context, cfg aws.Config) (string, error) {
+	return runtimeiam.ReadRuntimePolicy(ctx, iam.NewFromConfig(cfg))
+}
+
+// pollerLeaseActions are what the poller's mark on the spore-host-lifecycle
+// table needs, as a CLI creator's does (lagotto#326): cliiam.LeaseActions
+// and the closing sentinel's DeleteItem.
+func pollerLeaseActions() []string {
+	return append(append([]string(nil), cliiam.LeaseActions...), cliiam.LeaseSentinelAction)
+}
+
+// refuseUnleasedPoller refuses `lagotto deploy` when the poller role's
+// runtime policy (doc, read with readErr) does not grant the poller the
+// lease on region's spore-host-lifecycle table (lagotto#363 review). This
+// release's poller refuses every scheduled launch it cannot mark, and a
+// one-shot's schedule removes itself when it fires, so such a launch would be
+// lost until an administrator's `lagotto setup`, which writes that policy
+// (deploy never does: the #16 division). A role or policy that is not there
+// yet is a first deploy, which `lagotto setup` follows (DEPLOYMENT.md,
+// Deploy): no poller could have fired a launch. A policy that cannot be read
+// refuses too: every doubt holds.
+func refuseUnleasedPoller(doc string, readErr error, partition, region, acctID string) error {
+	fix := "Run 'lagotto setup' as an administrator first (it writes the poller role's " + runtimeiam.PolicyName +
+		"), then 'lagotto deploy' again. Nothing was changed"
+	switch {
+	case errors.Is(readErr, runtimeiam.ErrRoleNotFound), errors.Is(readErr, runtimeiam.ErrPolicyNotFound):
+		return nil
+	case readErr != nil:
+		return fmt.Errorf("not deploying: could not read the poller role's %s to check that it grants the teardown lease: %w. %s",
+			runtimeiam.PolicyName, readErr, fix)
+	}
+	grants, err := runtimeiam.ParsePolicy(doc)
+	if err != nil {
+		return fmt.Errorf("not deploying: could not parse the poller role's %s to check that it grants the teardown lease: %w. %s",
+			runtimeiam.PolicyName, err, fix)
+	}
+	table := fmt.Sprintf("arn:%s:dynamodb:%s:%s:table/%s", partition, region, acctID, runtimeiam.LifecycleTableName)
+	var missing []string
+	for _, a := range pollerLeaseActions() {
+		if !runtimeiam.Allows(grants, a, table) {
+			missing = append(missing, a)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("not deploying: the poller role's %s does not grant the teardown lease (%s on %s). "+
+		"This release's poller refuses every scheduled launch it cannot mark, and a one-shot's schedule removes itself when it fires, "+
+		"so a one-shot firing before the policy is updated would be lost (lagotto#363). %s",
+		runtimeiam.PolicyName, strings.Join(missing, ", "), table, fix)
 }
 
 // scheduleMoveHold says why `lagotto deploy` must keep the poller schedule in

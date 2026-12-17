@@ -28,14 +28,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the five `dynamodb:` actions on
   `arn:<partition>:dynamodb:*:<account>:table/spore-host-lifecycle`, and
   `dynamodb:DeleteItem` there for the closing sentinel's key only, with the
-  `dynamodb:LeadingKeys` condition `lagotto-cli-user` carries. A refused
-  scheduled launch keeps the refusal on its record (`failed`). A launch
-  `lagotto cancel` cancelled is no longer marked or written when its
-  schedule still fires, and a scheduled launch's failure is recorded unless
-  it was cancelled meanwhile: a cancelled launch keeps its status, a record
-  deleted or aged out is not recreated, and the poller logs that it did not
-  record the failure; a recurring (`--cron`) launch that already fired is
-  recorded, as before. A launch fired with the ID its record had before
+  `dynamodb:LeadingKeys` condition `lagotto-cli-user` carries. `lagotto
+  deploy` refuses, before it asks or changes anything, when the poller
+  role's `lagotto-runtime-policy` does not grant the poller the lease in the
+  region (`not deploying: the poller role's lagotto-runtime-policy does not
+  grant the teardown lease (...). ... Run 'lagotto setup' as an
+  administrator first`): this release's poller refuses every scheduled
+  launch it cannot mark, and a one-shot's schedule removes itself when it
+  fires. A first deploy, before any setup wrote that policy, goes ahead. A
+  refused scheduled launch keeps the refusal on its record (`failed`), with
+  the way back: a recurring one's next firing after the setup launches, and
+  a one-shot, which cannot fire again, is armed anew with `lagotto launch
+  --spawn-config <file> --at <time>`. A launch `lagotto cancel` cancelled is
+  no longer marked or written when its schedule still fires, nor is a
+  one-shot that already launched (a repeated delivery), and a scheduled
+  launch's failure is recorded unless it was cancelled meanwhile, or is a
+  one-shot that already launched: a cancelled launch keeps its status, a
+  launched one-shot stays launched, a record deleted or aged out is not
+  recreated, and the poller logs that it did not record the failure; a
+  recurring (`--cron`) launch that already fired is recorded, as before. A launch fired with the ID its record had before
   `lagotto setup` moved it (a schedule armed before the move) now records
   its failure, or its launch, on the moved record, not on the marker the
   old ID keeps. Any other failure to mark refuses, as before, after

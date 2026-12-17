@@ -47,6 +47,7 @@ var creators = map[string]func(t *testing.T, f *fakeAWS) error{
 	"deploy": func(t *testing.T, f *fakeAWS) error {
 		setFlagsForTest(t, deployCmd, map[string]string{"version": "0.70.0", "yes": "true"})
 		installFakeAWS(t, f)
+		stubPollerRuntimePolicy(t, currentRuntimePolicy(t), nil)
 		return runDeploy(deployCmd, nil)
 	},
 }
