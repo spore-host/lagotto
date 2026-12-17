@@ -430,12 +430,15 @@ func handlePoll(ctx context.Context) error {
 
 	s, err := pollAll(ctx)
 	if err != nil {
-		// The idle tick still runs (lagotto#373). It reads the region's
-		// activity itself, and a read that fails counts as active, so a poll
-		// that failed cannot make it tear anything down. Without it, a
-		// teardown that deleted the tables and then stopped left a poller
-		// whose every poll failed on the missing table and which never ran
-		// the tick that would finish the region.
+		// The idle tick still runs (lagotto#373). Without it, a teardown that
+		// deleted the tables and then stopped left a poller whose every poll
+		// failed on the missing table and which never ran the tick that would
+		// finish the region. A failed poll acted on nothing: PollAll's only
+		// error is its first read, of the active watches, before it does
+		// anything. The tick then reads the region's activity itself (an
+		// absent table is no activity, any other failed read is activity),
+		// and claims the region only through the lease, which a live
+		// creator's mark refuses.
 		idleTick(ctx)
 		return fmt.Errorf("poll: %w", err)
 	}
@@ -527,7 +530,6 @@ func reconcileCadence(ctx context.Context, sched pollcadence.ScheduleAPI, name s
 	return res, err
 }
 
-// runIdleCheck runs one idle-teardown tick when it is configured.
 // pollAll and idleTick are handlePoll's two halves, variables so a test can
 // replace them.
 var (
@@ -535,6 +537,7 @@ var (
 	idleTick = runIdleCheck
 )
 
+// runIdleCheck runs one idle-teardown tick when it is configured.
 func runIdleCheck(ctx context.Context) {
 	if idleDeps == nil {
 		return

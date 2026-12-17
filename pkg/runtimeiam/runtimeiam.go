@@ -858,10 +858,17 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 		// reported as lacking this read alone.
 		{Effect: "Allow", Action: []string{"cloudformation:DescribeStacks"},
 			Resource: regional("cloudformation", "stack/lagotto*/*")},
-		// Every schedule in lagotto's group, the poller's own included, then the
-		// group itself.
+		// Every schedule in lagotto's group, the poller's own included, and its
+		// own in the default group, where a poller deployed before #324, or
+		// whose schedule `lagotto deploy` left there, has it; then the group.
+		// The default group's launch schedules are launchSchedARNs above.
+		// Without the default group's, a reap of such a region failed on its
+		// last step and rolled its jobs back (lagotto#372).
 		{Effect: "Allow", Action: []string{"scheduler:DeleteSchedule"},
-			Resource: regional("scheduler", "schedule/"+schedgroup.Name+"/*")},
+			Resource: []string{
+				regional("scheduler", "schedule/"+schedgroup.Name+"/*"),
+				regional("scheduler", "schedule/"+schedgroup.Default+"/lagotto-capacity-poller"),
+			}},
 		{Effect: "Allow", Action: []string{"scheduler:DeleteScheduleGroup"},
 			Resource: regional("scheduler", "schedule-group/"+schedgroup.Name)},
 		// The one-shot teardown jobs (#326) that remove what the poller cannot

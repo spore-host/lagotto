@@ -16,11 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lagotto-lambda-<account>-*`. In reap mode the delete failed with a 403,
   and the region's teardown stopped before the poller's self-removal.
   Report mode never calls a delete, so no report showed this; the dev
-  account's live check (#364) did. Run `lagotto setup` to rewrite the
-  policy. A new test gate checks every action reachable from each of the
-  idle teardown's deleters against the resource it deletes. The old gate
-  (#242) checked actions only, so it passed `s3:ListBucket` because the
-  policy granted it on `lagotto-fsx-*`.
+  account's live check (#364) did. The poller also could not delete its own
+  schedule from the default group, where a poller deployed before #324 has
+  it (or one whose schedule `lagotto deploy` left there). That reap failed
+  on its last step and rolled its one-shot jobs back. It is now granted
+  `scheduler:DeleteSchedule` on `schedule/default/lagotto-capacity-poller`
+  only. Run `lagotto setup` to rewrite the policy.
+
+  A new test gate lists, for every action reachable from each step of the
+  idle teardown, each resource that action acts on. It requires the policy
+  to allow the action on every one of them. The old gate (#242) checked
+  actions only, so it passed `s3:ListBucket` because the policy granted it
+  on `lagotto-fsx-*`.
 - **A failed poll no longer skips the idle check** (#373). If a teardown
   deleted the region's tables and then stopped, every later poll failed on
   the missing `lagotto-watches` table. The poller returned before its idle

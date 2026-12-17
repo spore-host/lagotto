@@ -18,127 +18,201 @@ import (
 // a 403 (dev account, 2026-12-17, lagotto#364). Report mode never calls the
 // deleters, so no report showed it.
 //
-// This gate takes each deleter the poller's idle teardown runs and every
-// action reachable from it, and requires the runtime policy to allow that
-// action on the resource the deleter works on. A deleter that reaches a
-// service with no resource listed below fails, so a new call is placed, not
-// passed.
+// This gate takes each step of the poller's idle teardown that calls AWS and
+// lists, for every action reachable from it, each resource that action acts
+// on. The runtime policy must allow the action on every one of them. A
+// reachable action with no entry fails (place the new call), and so does an
+// entry for an action no longer reachable (remove it).
 
-// teardownDeleter is one deleter and the resources, by IAM service prefix,
-// its calls must be allowed on. An action passes when the policy allows it on
-// at least one of its service's resources: S3's bucket actions are allowed on
-// the bucket and its object actions on the objects, and neither on the other.
-type teardownDeleter struct {
-	fn        string
-	resources map[string][]string
+// teardownStep is one entry point of the idle teardown and, by action, the
+// resources its calls act on.
+type teardownStep struct {
+	fn      string
+	actions map[string][]string
 }
 
-func teardownDeleters() []teardownDeleter {
-	const region = "us-east-1"
+func teardownSteps() []teardownStep {
 	regional := func(service, resource string) string { return RegionalARN("aws", service, tdAccount, resource) }
-	bucket := "arn:aws:s3:::lagotto-lambda-" + tdAccount + "-" + region
-	sched := func(r string) []string {
-		return []string{regional("scheduler", r)}
+	const idlePkg = "github.com/spore-host/lagotto/pkg/idle"
+	region := func(method string) string { return "(" + idlePkg + ".pollerRegion)." + method }
+
+	tables := []string{
+		regional("dynamodb", "table/lagotto-watches"),
+		regional("dynamodb", "table/lagotto-match-history"),
+		regional("dynamodb", "table/lagotto-scheduled-launches"),
 	}
-	return []teardownDeleter{
-		{"(*github.com/spore-host/lagotto/pkg/deploy.Deployer).DeleteArtifactBucket",
-			map[string][]string{"s3": {bucket, bucket + "/capacity-poller_lambda_linux_arm64.zip"}}},
-		{"(*github.com/spore-host/lagotto/pkg/deploy.Deployer).DeleteAlertsTopic",
-			map[string][]string{"sns": {regional("sns", "lagotto-capacity-alerts")}}},
-		{"(*github.com/spore-host/lagotto/pkg/watcher.Store).DeleteTable",
-			map[string][]string{"dynamodb": {
-				regional("dynamodb", "table/lagotto-watches"),
-				regional("dynamodb", "table/lagotto-match-history"),
-				regional("dynamodb", "table/lagotto-scheduled-launches"),
-			}}},
-		{"(*github.com/spore-host/lagotto/pkg/deploy.Deployer).DeleteSchedule",
-			map[string][]string{"scheduler": append(sched("schedule/lagotto/lagotto-capacity-poller"),
-				sched("schedule/lagotto-teardown/lagotto-teardown-function")...)}},
-		{"(*github.com/spore-host/lagotto/pkg/deploy.Deployer).DeleteScheduleGroup",
-			map[string][]string{"scheduler": sched("schedule-group/lagotto")}},
-		{"github.com/spore-host/lagotto/pkg/idle.CreateOneShots",
-			map[string][]string{
-				"scheduler": append(sched("schedule-group/lagotto-teardown"),
-					sched("schedule/lagotto-teardown/lagotto-teardown-function")...),
-				"iam": {SchedulerInvokeRoleARN("aws", tdAccount)},
-				// The lease heartbeat it runs before each job (its before).
-				"dynamodb": {regional("dynamodb", "table/"+LifecycleTableName)},
-			}},
+	lease := []string{regional("dynamodb", "table/"+LifecycleTableName)}
+	bucket := []string{"arn:aws:s3:::lagotto-lambda-" + tdAccount + "-us-east-1"}
+	objects := []string{bucket[0] + "/capacity-poller_lambda_linux_arm64.zip"}
+	jobs := []string{
+		regional("scheduler", "schedule/"+TeardownScheduleGroup+"/lagotto-teardown-function"),
+		regional("scheduler", "schedule/"+TeardownScheduleGroup+"/lagotto-teardown-log-group"),
+	}
+	// ListSchedules has no resource-level permission.
+	any := []string{"*"}
+	leaseOps := func(extra map[string][]string) map[string][]string {
+		m := map[string][]string{}
+		for _, a := range []string{
+			"dynamodb:ConditionCheckItem", "dynamodb:CreateTable", "dynamodb:DeleteItem", "dynamodb:DescribeTable",
+			"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:TagResource", "dynamodb:UpdateItem",
+		} {
+			m[a] = lease
+		}
+		for a, rs := range extra {
+			m[a] = rs
+		}
+		return m
+	}
+
+	return []teardownStep{
+		{region("DeleteTable"), map[string][]string{
+			"dynamodb:DeleteTable":        tables,
+			"dynamodb:DescribeTable":      tables,
+			"dynamodb:ListTagsOfResource": tables,
+		}},
+		{region("DeleteArtifactBucket"), map[string][]string{
+			"s3:ListBucket":          bucket, // HeadBucket
+			"s3:GetBucketTagging":    bucket,
+			"s3:ListBucketVersions":  bucket,
+			"s3:DeleteBucket":        bucket,
+			"s3:DeleteObject":        objects,
+			"s3:DeleteObjectVersion": objects,
+		}},
+		{region("DeleteAlertsTopic"), map[string][]string{
+			"sns:GetTopicAttributes": {regional("sns", "lagotto-capacity-alerts")},
+			"sns:DeleteTopic":        {regional("sns", "lagotto-capacity-alerts")},
+		}},
+		// Every schedule the footprint lists for the direct and final phases
+		// (inventory's Schedules: lagotto's groups, and lagotto-* in the
+		// default one, where everything from before #324 is).
+		{region("DeleteSchedule"), map[string][]string{
+			"scheduler:DeleteSchedule": {
+				regional("scheduler", "schedule/lagotto/lagotto-capacity-poller"),
+				regional("scheduler", "schedule/lagotto/lagotto-launch-sl-1"),
+				regional("scheduler", "schedule/default/lagotto-capacity-poller"),
+				regional("scheduler", "schedule/default/lagotto-launch-sl-1"),
+			},
+		}},
+		{region("DeleteScheduleGroup"), map[string][]string{
+			"scheduler:DeleteScheduleGroup": {regional("scheduler", "schedule-group/lagotto")},
+			"scheduler:ListSchedules":       any,
+		}},
+		// The one-shot jobs, and the lease heartbeat run before each.
+		{idlePkg + ".CreateOneShots", map[string][]string{
+			"scheduler:CreateScheduleGroup": {regional("scheduler", "schedule-group/"+TeardownScheduleGroup)},
+			"scheduler:CreateSchedule":      jobs,
+			"scheduler:DeleteSchedule":      jobs,
+			"iam:PassRole":                  {SchedulerInvokeRoleARN("aws", tdAccount)},
+			"dynamodb:UpdateItem":           lease,
+			"dynamodb:DeleteItem":           lease,
+		}},
+		{"(*" + idlePkg + ".run).rollback", leaseOps(map[string][]string{"scheduler:DeleteSchedule": jobs})},
+		{idlePkg + ".cancelUncommittedJobs", leaseOps(map[string][]string{
+			"scheduler:DeleteSchedule": jobs,
+			"scheduler:ListSchedules":  any,
+		})},
+		// A torn-down region's lifecycle item, and its table once empty.
+		{idlePkg + ".finishTornDown", leaseOps(map[string][]string{
+			"dynamodb:Scan":            lease,
+			"dynamodb:DeleteTable":     lease,
+			"scheduler:DeleteSchedule": jobs,
+		})},
 	}
 }
 
-// teardownResourceProblems is the gate's decision for one deleter, separated
+// teardownResourceProblems is the gate's decision for one step, separated
 // from the loading so it is tested on its own.
-func teardownResourceProblems(fn string, actions []string, resources map[string][]string, grants []Grant) []string {
+func teardownResourceProblems(fn string, reached []string, actions map[string][]string, grants []Grant) []string {
 	var problems []string
-	for _, action := range actions {
-		service, _, _ := strings.Cut(action, ":")
-		rs, ok := resources[service]
+	seen := map[string]bool{}
+	for _, action := range reached {
+		seen[action] = true
+		rs, ok := actions[action]
 		if !ok {
-			problems = append(problems, fmt.Sprintf("%s calls %s, and this gate lists no %s resource for it: "+
-				"add the resource it acts on to teardownDeleters", fn, action, service))
+			problems = append(problems, fmt.Sprintf("%s calls %s, and this gate lists no resource for it: "+
+				"add the resources it acts on to teardownSteps", fn, action))
 			continue
 		}
-		allowed := false
 		for _, r := range rs {
-			allowed = allowed || Allows(grants, action, r)
-		}
-		if !allowed {
-			problems = append(problems, fmt.Sprintf("%s calls %s, which the runtime policy does not allow on %v: "+
-				"grant it there, or the poller's reap fails on it (lagotto#372)", fn, action, rs))
+			if !Allows(grants, action, r) {
+				problems = append(problems, fmt.Sprintf("%s calls %s on %s, which the runtime policy does not allow: "+
+					"grant it there, or the poller's reap fails on it (lagotto#372)", fn, action, r))
+			}
 		}
 	}
+	for action := range actions {
+		if !seen[action] {
+			problems = append(problems, fmt.Sprintf("%s no longer calls %s: remove the stale entry", fn, action))
+		}
+	}
+	sort.Strings(problems)
 	return problems
 }
 
-func TestPollerTeardownDeletersAreGrantedOnTheirResources(t *testing.T) {
+func TestPollerTeardownStepsAreGrantedOnTheirResources(t *testing.T) {
 	prog := loadPollerProgram(t)
 	doc, err := PolicyDocument("aws", tdAccount, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	grants := mustGrants(t, doc)
-	for _, d := range teardownDeleters() {
-		fn, err := prog.Func(d.fn)
+	for _, s := range teardownSteps() {
+		fn, err := prog.Func(s.fn)
 		if err != nil {
 			t.Errorf("%v", err)
 			continue
 		}
 		inv := prog.Calls([]*ssa.Function{fn}, nil)
 		for _, u := range inv.Unmapped {
-			t.Errorf("%s makes an AWS call that cannot be mapped to an IAM action: %s", d.fn, u)
+			t.Errorf("%s makes an AWS call that cannot be mapped to an IAM action: %s", s.fn, u)
 		}
-		actions := inv.Sorted()
-		if len(actions) == 0 {
-			t.Errorf("%s reaches no AWS action; the discovery is broken", d.fn)
-		}
-		for _, p := range teardownResourceProblems(d.fn, actions, d.resources, grants) {
+		for _, p := range teardownResourceProblems(s.fn, inv.Sorted(), s.actions, grants) {
 			t.Error(p)
 		}
 	}
 }
 
 // TestTeardownResourceProblemsDecision pins the rule, including the
-// lagotto#372 case: an action granted on another resource does not pass.
+// lagotto#372 case and the two a looser rule passed: an action granted on
+// another resource, or on only some of the resources it acts on.
 func TestTeardownResourceProblemsDecision(t *testing.T) {
 	bucket := "arn:aws:s3:::lagotto-lambda-" + tdAccount + "-us-east-1"
+	lagottoSched := RegionalARN("aws", "scheduler", tdAccount, "schedule/lagotto/lagotto-capacity-poller")
+	defaultSched := RegionalARN("aws", "scheduler", tdAccount, "schedule/default/lagotto-capacity-poller")
 	grants := []Grant{
 		{Effect: "Allow", Action: "s3:ListBucket", Resource: "arn:aws:s3:::lagotto-fsx-*"},
+		{Effect: "Allow", Action: "s3:GetBucketTagging", Resource: "arn:aws:s3:::lagotto-lambda-" + tdAccount + "-*/*"},
 		{Effect: "Allow", Action: "s3:DeleteBucket", Resource: "arn:aws:s3:::lagotto-lambda-" + tdAccount + "-*"},
 		{Effect: "Allow", Action: "s3:DeleteObject", Resource: "arn:aws:s3:::lagotto-lambda-" + tdAccount + "-*/*"},
+		{Effect: "Allow", Action: "scheduler:DeleteSchedule", Resource: RegionalARN("aws", "scheduler", tdAccount, "schedule/lagotto/*")},
 	}
-	res := map[string][]string{"s3": {bucket, bucket + "/k"}}
-
-	if p := teardownResourceProblems("f", []string{"s3:DeleteBucket", "s3:DeleteObject"}, res, grants); len(p) != 0 {
+	actions := map[string][]string{
+		"s3:DeleteBucket": {bucket},
+		"s3:DeleteObject": {bucket + "/k"},
+	}
+	if p := teardownResourceProblems("f", []string{"s3:DeleteBucket", "s3:DeleteObject"}, actions, grants); len(p) != 0 {
 		t.Errorf("granted actions reported problems: %v", p)
 	}
-	p := teardownResourceProblems("f", []string{"s3:ListBucket"}, res, grants)
-	if len(p) != 1 || !strings.Contains(p[0], "s3:ListBucket") {
-		t.Errorf("s3:ListBucket granted only on lagotto-fsx-* passed for the artifact bucket: %v", p)
+
+	cases := []struct {
+		name    string
+		reached []string
+		actions map[string][]string
+		want    string
+	}{
+		{"granted on another bucket only (#372)", []string{"s3:ListBucket"},
+			map[string][]string{"s3:ListBucket": {bucket}}, "s3:ListBucket on " + bucket},
+		{"granted on the objects, called on the bucket", []string{"s3:GetBucketTagging"},
+			map[string][]string{"s3:GetBucketTagging": {bucket}}, "s3:GetBucketTagging on " + bucket},
+		{"granted on one of the resources it acts on", []string{"scheduler:DeleteSchedule"},
+			map[string][]string{"scheduler:DeleteSchedule": {lagottoSched, defaultSched}}, "scheduler:DeleteSchedule on " + defaultSched},
+		{"reached with no entry", []string{"sns:DeleteTopic"}, map[string][]string{}, "lists no resource"},
+		{"an entry no longer reached", nil, map[string][]string{"s3:DeleteBucket": {bucket}}, "stale entry"},
 	}
-	p = teardownResourceProblems("f", []string{"sns:DeleteTopic"}, res, grants)
-	if len(p) != 1 || !strings.Contains(p[0], "lists no sns resource") {
-		t.Errorf("an action of an unlisted service passed: %v", p)
+	for _, c := range cases {
+		p := teardownResourceProblems("f", c.reached, c.actions, grants)
+		if len(p) != 1 || !strings.Contains(p[0], c.want) {
+			t.Errorf("%s: got %v, want one problem naming %q", c.name, p, c.want)
+		}
 	}
-	sort.Strings(p)
 }
