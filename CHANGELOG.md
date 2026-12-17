@@ -65,9 +65,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused: in use, changed since the plan, or refused by its deleter. The
   poller then still created its self-removal jobs and finished its lease, so
   nothing would have come back for that resource. It now gives the lease back
-  without committing, and its next run tries again. A refusal among the
-  final deletes (its own schedule and group) rolls the jobs back, as a failed
+  without committing, and its next run tries again. The same goes for its
+  own log group refused at the self-removal check: the poller created the
+  log group's delete job anyway, and committed. A refusal among the final
+  deletes (its own schedule and group) rolls the jobs back, as a failed
   delete does.
+- **The poller's self-removal no longer deletes a log group the guard
+  keeps** (libs#99). This applies in reap mode, which this release's poller
+  does not enable. The poller's log group got its delete job whenever the
+  function got one, so a log group tagged `spore-host:permanent=true`, or
+  carrying another tool's managed-by tag, would have been deleted after the
+  function. It now gets a job only when the guard passes it, or when there
+  is nothing but its name to go by: none was found (the function's last log
+  flush can create one), or it has no tags at all, as Lambda's log delivery
+  leaves one it recreates (#326). A log group kept for good does not hold
+  the region back: the rest of the region is removed, and the log group
+  stays.
 - **A `lagotto teardown --plan --mode reap` that gives up no longer leaves
   the lifecycle table it made** (#377). To take a region's lease, the run
   creates the region's `spore-host-lifecycle` table if it has none, and the
@@ -78,8 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lease whose item it made, rather than releasing it, and removes the table
   if no tool is left in it. It also removes the table a failed claim made,
   whether the run gives up or, with `--i-understand-no-lease`, goes on
-  without a lease. A region whose item was there before the run is released
-  as before.
+  without a lease. A claim whose write applied but whose answer was lost
+  finishes the lease it finds in its own name, instead of giving it back, if
+  it made the item. A region whose item was there before the run is
+  released as before. A table the run may have made and cannot close is
+  named in a warning, with what holds it.
 
 ## [0.76.0] - 2026-12-17
 

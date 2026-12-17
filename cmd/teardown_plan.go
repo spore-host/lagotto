@@ -283,11 +283,17 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 	}
 	var leases []regionLease
 	// closeTable closes region's lifecycle table if no tool is left in it.
-	closeTable := func(region string) {
+	// made: the run's claim there found no item, so it may have made the
+	// table too; one it then leaves is said, with what holds it.
+	closeTable := func(region string, made bool) {
 		rctx, cancel := freshCtx(ctx)
 		defer cancel()
-		if _, err := c.CloseTableIfEmpty(rctx, region); err != nil {
+		gone, err := c.CloseTableIfEmpty(rctx, region)
+		switch {
+		case err != nil:
 			_, _ = fmt.Fprintf(errOut, "warning: could not remove the empty %s table in %s: %v\n", lifecycle.TableName, region, err)
+		case !gone && made:
+			_, _ = fmt.Fprintf(errOut, "warning: the %s table in %s, which this run may have made, is left: %s\n", lifecycle.TableName, region, tableHolds(rctx, c, region))
 		}
 	}
 	// giveBack ends every lease taken, and failed is the region whose claim
@@ -296,7 +302,7 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 		for _, l := range leases {
 			if !l.real {
 				if l.fresh {
-					closeTable(l.region)
+					closeTable(l.region, true)
 				}
 				continue
 			}
@@ -306,13 +312,18 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 			}
 			cancel()
 			if l.fresh {
-				closeTable(l.region)
+				closeTable(l.region, true)
 			}
 		}
 		if failedFresh {
-			closeTable(failed)
+			closeTable(failed, true)
 		}
 	}
+	// A claim may wait up to idle.CreatorWait (22 min) for a table it made
+	// to take writes (libs#103), past the 20 min an earlier region's lease,
+	// not heartbeated meanwhile, takes to go stale. A creator that takes it
+	// over fails the heartbeat before that region's first delete
+	// (ErrLeaseLost), and nothing there is deleted: no handling of its own.
 	for _, region := range regions {
 		l, fresh, err := claimRegion(ctx, c, region, active[region])
 		if err != nil {
@@ -359,7 +370,7 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 	for _, l := range leases {
 		if !l.real {
 			if l.fresh {
-				closeTable(l.region) // the table the failed claim may have made
+				closeTable(l.region, true) // the table the failed claim may have made
 			}
 			continue
 		}
@@ -368,7 +379,7 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 				errs = append(errs, err)
 				continue
 			}
-			closeTable(l.region)
+			closeTable(l.region, l.fresh)
 			continue
 		}
 		rctx, cancel := freshCtx(ctx)
@@ -484,6 +495,26 @@ func claimRegion(ctx context.Context, c *lifecycle.Client, region string, active
 		return nil, false, fmt.Errorf("something of lagotto's in %s is in use", region)
 	}
 	return idle.ClaimJudgedFresh(ctx, c, region, true)
+}
+
+// tableHolds says what keeps region's lifecycle table from being closed:
+// the items left in it, or, with none, that another caller is closing it
+// or it is not ACTIVE (lifecycle CloseTableIfEmpty reports false for both).
+func tableHolds(ctx context.Context, c *lifecycle.Client, region string) string {
+	items, exists, err := c.ListItems(ctx, region)
+	switch {
+	case err != nil:
+		return "it could not be listed: " + err.Error()
+	case !exists:
+		return "it is not ACTIVE (being created or deleted)"
+	case len(items) == 0:
+		return "it holds no item, but another caller is closing it"
+	}
+	held := make([]string, len(items))
+	for i, it := range items {
+		held[i] = string(it.Tool) + "#" + it.Scope
+	}
+	return "it holds " + strings.Join(held, ", ")
 }
 
 // regionCleared reports whether every resource of lagotto's in region, per

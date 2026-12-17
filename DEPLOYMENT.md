@@ -706,7 +706,14 @@ and reads no other region.
    tagged as lagotto's, or permanent) would never be removed by a job: the
    poller gives the lease back, deletes nothing and commits nothing, and says
    why; the account-wide teardown names that function as what keeps the
-   account-wide resources.
+   account-wide resources. Its log group gets a job only when it passes the
+   guard, or when there is nothing but its name to go by: none was found
+   (the function's last log flush can create one), or it has no tags at all
+   (Lambda recreates a deleted one untagged). One the guard keeps for good
+   (`spore-host:permanent=true`, another tool's) gets no job and stays, and
+   the rest of the region still goes. One left for now (refused at the
+   re-check) commits nothing: the poller gives the lease back, and its next
+   run tries again.
 5. **Direct deletes**, by the poller, in dependency order: the per-launch
    `lagotto-launch-sl-*` schedules, then the three tables
    (`lagotto-watches`, **`lagotto-match-history`**, `lagotto-scheduled-launches`,
@@ -723,7 +730,7 @@ and reads no other region.
 
    | Job | At | Deletes |
    |---|---|---|
-   | `lagotto-teardown-log-group` | +1 h 47 min | the log group `/aws/lambda/lagotto-capacity-poller` |
+   | `lagotto-teardown-log-group` | +1 h 47 min | the log group `/aws/lambda/lagotto-capacity-poller`, when it gets a job (step 4) |
    | `lagotto-teardown-function` | +1 h 32 min | the poller function `lagotto-capacity-poller` |
 
    The function's job, created last, commits the poller's removal. Both are due

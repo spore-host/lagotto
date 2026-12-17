@@ -731,8 +731,10 @@ func TestSelfRemovalPlanOffsets(t *testing.T) {
 	if e := jobs[1].Expression(); e != "at(2026-11-16T13:32:00)" {
 		t.Errorf("expression %s", e)
 	}
-	// The log group goes whenever the function does.
-	if j := (SelfRemoval{Region: region, AccountID: acct, Function: true}).Plan(t0); len(j) != 2 || j[0].Name != "lagotto-teardown-log-group" {
+	// Each gets a job only when set: a log group the guard keeps gets none
+	// with the function's (the caller sets LogGroup for one with nothing
+	// to judge, or none at all).
+	if j := (SelfRemoval{Region: region, AccountID: acct, Function: true}).Plan(t0); len(j) != 1 || j[0].Name != FunctionJobName {
 		t.Errorf("function only: %+v", j)
 	}
 	if j := (SelfRemoval{Region: region, AccountID: acct, LogGroup: true}).Plan(t0); len(j) != 1 || j[0].Name != "lagotto-teardown-log-group" {
@@ -746,7 +748,7 @@ func TestSelfRemovalPlanOffsets(t *testing.T) {
 func TestCreateOneShotsIdempotent(t *testing.T) {
 	ev := &events{}
 	f := &fakeScheduler{e: ev, conflict: map[string]bool{"group": true, FunctionJobName: true}}
-	jobs := SelfRemoval{Region: region, AccountID: acct, Function: true}.Plan(t0)
+	jobs := SelfRemoval{Region: region, AccountID: acct, Function: true, LogGroup: true}.Plan(t0)
 	var steps []string
 	created, err := CreateOneShots(context.Background(), f, region, acct, t0, jobs, func(_ context.Context, s string) error {
 		steps = append(steps, s)

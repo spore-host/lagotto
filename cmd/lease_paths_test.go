@@ -12,6 +12,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
+	"github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/lagotto/pkg/awscfg"
 	"github.com/spore-host/lagotto/pkg/cliiam"
@@ -171,10 +172,13 @@ func TestTeardownPlanReapSecondRegionRefused(t *testing.T) {
 // TestTeardownPlanReapGiveUpClosesItsTables (lagotto#377): a run that gives
 // up closes a lifecycle table it made in a region that had none, once its
 // own item there is gone: one made by a claim that was taken (and then given
-// back when a later region refused), and one made by a claim that failed
-// after making it (its idle write refused). A table it did not make, holding
-// another run's lease, is left as it was. With --i-understand-no-lease the
-// run goes on, and closes the failed claim's table after its deletes.
+// back when a later region refused), one made by a claim that failed after
+// making it (its idle write refused), and one whose claim applied but whose
+// answer was lost (the lease, adopted in the run's own name, is finished,
+// not given back, which would leave the item ACTIVE). A table it did not
+// make, holding another run's lease, is left as it was. With
+// --i-understand-no-lease the run goes on, and closes the failed claim's
+// table after its deletes.
 func TestTeardownPlanReapGiveUpClosesItsTables(t *testing.T) {
 	ctx := context.Background()
 	// failWrites fails the idle write once the claim has made the table, as
@@ -187,18 +191,34 @@ func TestTeardownPlanReapGiveUpClosesItsTables(t *testing.T) {
 			return nil
 		}
 	}
+	// loseAnswer applies the claim's write and loses its answer: the lease
+	// it took, in the run's own name, is adopted and finished.
+	loseAnswer := func(tb *lifecycletest.Fake) func(string, any) error {
+		return func(op string, in any) error {
+			if op != "UpdateItem" {
+				return nil
+			}
+			tb.Err = nil
+			if _, err := tb.UpdateItem(ctx, in.(*dynamodb.UpdateItemInput)); err != nil {
+				t.Error(err)
+			}
+			return errors.New("connection reset by peer")
+		}
+	}
 	for _, tc := range []struct {
 		name    string
-		failed  string // the region whose idle write fails ("" for none)
+		failed  string // the region whose claim fails ("" for none)
+		fail    func(*lifecycletest.Fake) func(string, any) error
 		noLease bool
 	}{
-		{"a later region refused", "", false},
-		{"the claim failed after making the table", "ap-southeast-2", false},
-		{"no lease: the run goes on", "ap-southeast-2", true},
+		{"a later region refused", "", nil, false},
+		{"the claim failed after making the table", "ap-southeast-2", failWrites, false},
+		{"the claim's answer was lost", "ap-southeast-2", loseAnswer, false},
+		{"no lease: the run goes on", "ap-southeast-2", failWrites, true},
 	} {
 		tables := map[string]*lifecycletest.Fake{"ap-southeast-2": lifecycletest.New(), "eu-west-1": lifecycletest.New()}
 		if tc.failed != "" {
-			tables[tc.failed].Err = failWrites(tables[tc.failed])
+			tables[tc.failed].Err = tc.fail(tables[tc.failed])
 		}
 		holder, _ := lifecycle.New(lifecycle.Options{DynamoDB: func(r string) (lifecycle.API, error) { return tables[r], nil }, Owner: "bob"})
 		if tc.failed == "" {
@@ -238,6 +258,54 @@ func TestTeardownPlanReapGiveUpClosesItsTables(t *testing.T) {
 				t.Errorf("%s: eu-west-1: the other teardown's lease: %+v", tc.name, it)
 			}
 		}
+	}
+}
+
+// TestTeardownPlanReapGiveUpSaysWhatHoldsATable: a run that gives up, in a
+// region where its claim found no lagotto item, finishes that item, and a
+// table it then cannot close is never left silently: the warning names the
+// table, the region, and what holds it (here another tool's item, which
+// stays).
+func TestTeardownPlanReapGiveUpSaysWhatHoldsATable(t *testing.T) {
+	ctx := context.Background()
+	tables := map[string]*lifecycletest.Fake{"ap-southeast-2": lifecycletest.New(), "eu-west-1": lifecycletest.New()}
+	opts := func(owner string) lifecycle.Options {
+		return lifecycle.Options{DynamoDB: func(r string) (lifecycle.API, error) { return tables[r], nil }, Owner: owner}
+	}
+	spawn, _ := lifecycle.New(opts("spawn launch"))
+	if err := spawn.MarkActive(ctx, tags.ToolSpawn, "ap-southeast-2"); err != nil {
+		t.Fatal(err)
+	}
+	bob, _ := lifecycle.New(opts("bob"))
+	if _, _, err := bob.Observe(ctx, inventory.Tool, "eu-west-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.Claim(ctx, inventory.Tool, "eu-west-1", 0); err != nil {
+		t.Fatal(err)
+	}
+	_, rec, _ := stubPlanTeardown(t, orphanFacts)
+	installFakeLeases(t, nil, func(o *lifecycle.Options) {
+		o.DynamoDB = func(r string) (lifecycle.API, error) {
+			if tb, ok := tables[r]; ok {
+				return tb, nil
+			}
+			return lifecycletest.New(), nil
+		}
+	})
+	teardownMode, teardownYes = "reap", true
+	var err error
+	stderr := captureStderr(t, func() { _, err = runTeardownPlanForTest(t, "") })
+	if err == nil || len(rec.calls) != 0 {
+		t.Fatalf("err %v, deleted %v", err, rec.calls)
+	}
+	if _, ok := leaseItem(t, tables["ap-southeast-2"], "ap-southeast-2"); ok {
+		t.Error("ap-southeast-2: the item the run made is left")
+	}
+	if it, ok, err := spawn.Get(ctx, tags.ToolSpawn, "ap-southeast-2"); err != nil || !ok || it.State != lifecycle.StateActive {
+		t.Errorf("ap-southeast-2: spawn's item: %v %+v %v", ok, it, err)
+	}
+	if want := "warning: the " + lifecycle.TableName + " table in ap-southeast-2, which this run may have made, is left: it holds spawn#ap-southeast-2"; !strings.Contains(stderr, want) {
+		t.Errorf("stderr lacks %q:\n%s", want, stderr)
 	}
 }
 

@@ -117,7 +117,7 @@ func claimJudged(ctx context.Context, lc *lifecycle.Client, scope string, accept
 	if err != nil {
 		return nil, !ok, err
 	}
-	l, err := claimAsJudged(ctx, lc, scope, e, sleep)
+	l, err := claimAsJudged(ctx, lc, scope, e, !ok, sleep)
 	return l, !ok, err
 }
 
@@ -168,7 +168,7 @@ func finishAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e l
 	if err != nil {
 		return err
 	}
-	l, err := claimAsJudged(ctx, lc, scope, expect, sleep)
+	l, err := claimAsJudged(ctx, lc, scope, expect, false, sleep)
 	if err != nil {
 		return err
 	}
@@ -184,17 +184,55 @@ func finishAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e l
 // claimAsJudged claims scope exactly as e (with no grace: the judgement was
 // the grace). A failure other than a refusal may have applied all the same
 // (an answer lost): a live lease this very Client took is then given back
-// (giveBackOwn), so it leaves nothing for a creator to wait for.
-func claimAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e lifecycle.Expect, sleep func(context.Context, time.Duration) error) (*lifecycle.Lease, error) {
+// (giveBackOwn), so it leaves nothing for a creator to wait for. When fresh
+// (the item was absent when judged, so idleAsJudged made the one claimed)
+// it is finished instead (finishOwn), as a caller that gives up on a fresh
+// claim does: given back, it would be left ACTIVE (lagotto#377).
+func claimAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e lifecycle.Expect, fresh bool, sleep func(context.Context, time.Duration) error) (*lifecycle.Lease, error) {
 	l, err := lc.ClaimIfUnchanged(ctx, Tool, scope, 0, e)
 	if err != nil && !errors.Is(err, lifecycle.ErrNotClaimable) {
 		fctx, cancel := freshContext(ctx)
 		defer cancel()
 		if _, aerr := lc.AdoptLease(fctx, Tool, scope); aerr == nil {
-			err = fmt.Errorf("%w (%s)", err, giveBackOwn(fctx, lc, scope, sleep))
+			end := giveBackOwn
+			if fresh {
+				end = finishOwn
+			}
+			err = fmt.Errorf("%w (%s)", err, end(fctx, lc, scope, sleep))
 		}
 	}
 	return l, err
+}
+
+// finishOwn is giveBackOwn for a lease on an item the claimant made itself
+// (a fresh claim): the lease is adopted and finished, which removes the
+// item, rather than given back. Finish is fenced by the lease's token, as
+// Release is, and a creator's mark or hold removes the lease, so a creator
+// that marked the scope since refuses it (ErrLeaseLost) and its mark stays.
+// A finish that fails gives the lease back.
+func finishOwn(ctx context.Context, c *lifecycle.Client, scope string, sleep func(context.Context, time.Duration) error) string {
+	var l *lifecycle.Lease
+	err := retryOp(ctx, Config{Sleep: sleep}, func() error {
+		var err error
+		if l, err = c.AdoptLease(ctx, Tool, scope); errors.Is(err, lifecycle.ErrLeaseLost) {
+			return &final{err}
+		}
+		return err
+	})
+	if err == nil {
+		if err = finishLease(ctx, sleep, c, scope, l); err == nil {
+			return ownLeaseNote + "; it was finished, since this claim made its item"
+		}
+	}
+	if errors.Is(err, lifecycle.ErrLeaseLost) {
+		return ownLeaseNote + "; it was gone already"
+	}
+	if l != nil {
+		if rerr := releaseLease(ctx, sleep, l); rerr == nil {
+			return ownLeaseNote + "; it could not be finished (" + err.Error() + "), and was given back"
+		}
+	}
+	return ownLeaseNote + "; it could not be finished or given back (" + err.Error() + "), and goes stale in 20 min"
 }
 
 // finishLease finishes l (lifecycle Finish), tried again on failure. A
