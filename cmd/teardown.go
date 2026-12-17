@@ -51,6 +51,13 @@ only logged a warning); 'lagotto deploy' never sets it. Until then, run this to
 remove them. The match history is deleted with them: keep it with 'lagotto
 history export' first.
 
+It deletes nothing in a region a CloudFormation stack owns (lagotto#348): one
+where any of lagotto's resources, the poller function, its topic or log group,
+the artifact bucket or a table, is tagged aws:cloudformation:stack-name by a
+stack that is not gone, or by one that cannot be read. The stack's poller uses
+these tables. Delete the stack, then run this. It also refuses when it cannot
+read a table's tags.
+
 By default it refuses to delete tables that still hold records, so you don't lose
 match history or a pending scheduled launch; pass --force to delete regardless.
 The scheduled-launches table is deleted only if it carries lagotto's
@@ -153,6 +160,12 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 	cfg, err := awscfg.Load(ctx, "")
 	if err != nil {
 		return fmt.Errorf("load AWS config: %w", err)
+	}
+
+	// A region a CloudFormation stack owns keeps its tables and launch
+	// schedules too: the stack's poller uses them (lagotto#348).
+	if err := refuseStackRegion(cfg.Region, teardownRegionStack(ctx, cfg), teardownDeletes()); err != nil {
+		return err
 	}
 
 	store := newTeardownStore(cfg)
@@ -372,6 +385,26 @@ func checkNoPollerAnywhere(ctx context.Context, cfg aws.Config) error {
 			"Remove it first:\n  %s", deploy.PollerFunctionName, strings.Join(regions, ", "), strings.Join(fixes, "\n  "))
 	}
 	return nil
+}
+
+// teardownRegionStack is deploy.Deployer.RegionStack in cfg's region, over
+// the CLI's tables. A seam for tests.
+var teardownRegionStack = func(ctx context.Context, cfg aws.Config) deploy.RegionStackRead {
+	acct, err := setupCallerAccount(ctx, cfg)
+	if err != nil {
+		acct = "" // the topic, log group and bucket go unread; teardown deletes none of them
+	}
+	return deploy.New(cfg).RegionStack(ctx, cfg.Region, acct, cliTables())
+}
+
+// teardownDeletes are the resources RegionStack reads that `lagotto
+// teardown` deletes: the CLI's tables.
+func teardownDeletes() []string {
+	var out []string
+	for _, t := range cliTables() {
+		out = append(out, deploy.TableResource(t))
+	}
+	return out
 }
 
 // teardownPollerExists reports whether the poller runs in cfg's region. A

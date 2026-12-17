@@ -210,6 +210,10 @@ func (w *world) DescribeTable(_ context.Context, in *dynamodb.DescribeTableInput
 	return nil, &dynamodbtypes.ResourceNotFoundException{Message: aws.String("table not found")}
 }
 
+func (w *world) ListTagsOfResource(context.Context, *dynamodb.ListTagsOfResourceInput, ...func(*dynamodb.Options)) (*dynamodb.ListTagsOfResourceOutput, error) {
+	return &dynamodb.ListTagsOfResourceOutput{}, nil
+}
+
 // resourcesOf is a stack's ListStackResources view, from (logicalID, type,
 // physicalID) triples.
 func resourcesOf(triples ...string) []cfntypes.StackResourceSummary {

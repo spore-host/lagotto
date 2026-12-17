@@ -228,6 +228,34 @@ type Region struct {
 	Holds []Item
 	Jobs  []Item
 	Stack *Item
+	// Stacks are the CloudFormation stacks the region's resources'
+	// StackNameTag names, read in the region (Gather): whether each is still
+	// there, by deploy.StackRef.Key. A stack missing could not be read.
+	Stacks deploy.StackStates
+}
+
+// taggedResources are the tags of every resource read in the region that
+// carries tags: what deploy.OwningStack judges the region by (lagotto#348).
+func (r *Region) taggedResources() []map[string]string {
+	var out []map[string]string
+	add := func(it *Item) {
+		if it != nil {
+			out = append(out, it.Tags)
+		}
+	}
+	for i := range r.Tables {
+		add(&r.Tables[i].Item)
+	}
+	add(r.Bucket)
+	add(r.Topic)
+	add(r.Function)
+	add(r.LogGroup)
+	for _, list := range [][]Item{r.Groups, r.Holds, r.Jobs} {
+		for i := range list {
+			add(&list[i])
+		}
+	}
+	return out
 }
 
 // Active reports whether anything lagotto manages in the region is in use: an
@@ -282,6 +310,10 @@ type Account struct {
 	// Policy is lagotto-cli-user, attached to PolicyAttachments principals.
 	Policy            *Item
 	PolicyAttachments int32
+	// Stacks are the CloudFormation stacks the account-wide resources'
+	// StackIDTag names, read in each stack's own region: whether each is
+	// still there, by ID. A stack missing could not be read.
+	Stacks deploy.StackStates
 }
 
 // Facts are what Gather read.
@@ -585,9 +617,102 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 	rep.Resources = append(append(append(rep.Resources, regional...), global...), logGroups...)
 	patterns := Patterns(o)
 	for i := range rep.Resources {
-		rep.Resources[i].Deletable, rep.Resources[i].Reason = fp.Deletable(rep.Resources[i], Tool, patterns)
+		r := &rep.Resources[i]
+		r.Deletable, r.Reason = fp.Deletable(*r, Tool, patterns)
+		if r.Region == Global {
+			if owner := deploy.OwningStack([]map[string]string{r.Tags}, f.Account.Stacks); owner.Owned() {
+				r.Deletable, r.Reason = false, StackOwnedReason(owner.Name)
+			}
+		}
+	}
+	// The regions a CloudFormation stack owns: any of lagotto's resources
+	// there tagged by a stack that is not gone (deploy.OwningStack, the rule
+	// `lagotto teardown` and `deploy --teardown` keep too).
+	stackRegion := map[string]string{} // region -> the stack that owns it
+	for i := range f.Regions {
+		rf := &f.Regions[i]
+		if owner := deploy.OwningStack(rf.taggedResources(), rf.Stacks); owner.Owned() {
+			stackRegion[rf.Region] = owner.Name
+		}
+	}
+	// A region a stack owns is kept whole (lagotto#348): the stack's poller
+	// runs, hourly, against the region's tables, bucket and log group too,
+	// and its schedule, which carries no tags, fires it. So are the roles it
+	// runs as and its schedule assumes, while any such region is left.
+	var first string
+	for reg := range stackRegion {
+		if first == "" || reg < first {
+			first = reg
+		}
+	}
+	for i := range rep.Resources {
+		r := &rep.Resources[i]
+		if stack, ok := stackRegion[r.Region]; ok {
+			r.Deletable, r.Reason = false, StackRegionReason(stack)
+			continue
+		}
+		if first != "" && r.Region == Global && r.Type == TypeRole && !IsStackKept(*r) &&
+			(r.Name == runtimeiam.RoleName || r.Name == runtimeiam.SchedulerInvokeRoleName) {
+			r.Deletable, r.Reason = false, StackRolesReason(stackRegion[first], first)
+		}
 	}
 	return rep
+}
+
+// StackNameTag is the tag CloudFormation puts on what a stack creates (and
+// StackIDTag the stack's ARN). Nobody but CloudFormation can set or remove
+// either.
+const (
+	StackNameTag = deploy.StackNameTag
+	StackIDTag   = deploy.StackIDTag
+)
+
+// StackOwnedReason is why a resource a CloudFormation stack owns is not
+// deletable: lagotto removing it would leave the stack broken (lagotto#348,
+// now that the template's schedule runs the poller). libs#100 moves the rule
+// into footprint.Deletable.
+func StackOwnedReason(stack string) string {
+	return stackOwnedPrefix + stack + stackOwnedSuffix
+}
+
+// StackRegionReason is why everything in a region a stack owns is kept
+// (lagotto#348): the stack's poller uses it all.
+func StackRegionReason(stack string) string { return deploy.StackRegionReason(stack) }
+
+// StackOfRegionReason is the stack why, a reason a resource is kept, names
+// when it is a StackRegionReason.
+func StackOfRegionReason(why string) (string, bool) {
+	if !strings.HasPrefix(why, stackRegionPrefix) || !strings.HasSuffix(why, stackThenTeardown) {
+		return "", false
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(why, stackRegionPrefix), stackThenTeardown), true
+}
+
+// StackRolesReason is why the poller's two roles are kept while a stack's
+// poller (in region) is left: it runs as one, and its schedule assumes the
+// other.
+func StackRolesReason(stack, region string) string {
+	return stackRolesPrefix + stack + " deployed in " + region + " uses it" + stackThenTeardown
+}
+
+const (
+	stackOwnedPrefix  = "owned by CloudFormation stack "
+	stackOwnedSuffix  = "; delete the stack to remove it"
+	stackRegionPrefix = "region deployed by CloudFormation stack "
+	stackRolesPrefix  = "the poller CloudFormation stack "
+	stackThenTeardown = "; delete the stack, then run `lagotto teardown`"
+)
+
+// IsStackKept reports whether r was kept for a CloudFormation stack
+// (StackOwnedReason, StackRegionReason or StackRolesReason): no teardown
+// plans it (PlanTeardown).
+func IsStackKept(r fp.Resource) bool {
+	if r.Deletable {
+		return false
+	}
+	why := r.Reason
+	return strings.HasPrefix(why, stackOwnedPrefix) && strings.HasSuffix(why, stackOwnedSuffix) ||
+		(strings.HasPrefix(why, stackRegionPrefix) || strings.HasPrefix(why, stackRolesPrefix)) && strings.HasSuffix(why, stackThenTeardown)
 }
 
 func roleARNs(partition, acct string, names []string) []string {

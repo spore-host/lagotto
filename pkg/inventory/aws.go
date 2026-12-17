@@ -9,7 +9,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
-	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -532,7 +531,7 @@ func (r *awsRegion) LegacyStack(ctx context.Context, name string) (*Item, error)
 		return nil, err
 	}
 	for _, st := range out.Stacks {
-		if st.StackStatus == cfntypes.StackStatusDeleteComplete {
+		if deploy.StackGone(st.StackStatus) {
 			continue
 		}
 		t := map[string]string{}

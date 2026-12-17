@@ -36,6 +36,8 @@ type iamRoleAPI interface {
 // tables with.
 type dynamoTableAPI interface {
 	DescribeTable(ctx context.Context, in *dynamodb.DescribeTableInput, optFns ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error)
+	// ListTagsOfResource is RegionStack's (lagotto#348).
+	ListTagsOfResource(ctx context.Context, in *dynamodb.ListTagsOfResourceInput, optFns ...func(*dynamodb.Options)) (*dynamodb.ListTagsOfResourceOutput, error)
 }
 
 // Resource types the migration can verify. Every lagotto stack template ever

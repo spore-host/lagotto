@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/spore-host/lagotto/pkg/awsarn"
@@ -145,8 +146,83 @@ func Gather(ctx context.Context, src Source, accountID string, scope Scope, o Op
 		r.Bucket = &Item{ARN: BucketARN(awsarn.PartitionOrAWS(b.Region), b.Name), Name: b.Name, Tags: b.Tags}
 	}
 
+	for i := range f.Regions {
+		r := &f.Regions[i]
+		var w []string
+		r.Stacks, w = gatherRegionStacks(ctx, src.Region(r.Region), r)
+		f.Warnings = append(f.Warnings, w...)
+	}
+
 	f.Account, f.AccountIncomplete, f.Warnings = gatherAccount(ctx, src.Account(), f.Warnings)
+	f.Account.Stacks, f.Warnings = gatherStacks(ctx, src, f.Account, f.Warnings)
 	return f, nil
+}
+
+// gatherRegionStacks reads each CloudFormation stack r's resources'
+// StackNameTag names, in r's region, whatever its name (lagotto#348): one
+// DescribeStacks each, by ID when the tags carry one. A stack that cannot be
+// read is left out, so the region stays its (deploy.OwningStack).
+func gatherRegionStacks(ctx context.Context, rs RegionSource, r *Region) (deploy.StackStates, []string) {
+	var stacks deploy.StackStates
+	var warnings []string
+	tried := map[string]bool{}
+	for _, t := range r.taggedResources() {
+		ref, ok := deploy.TaggedStack(t)
+		if !ok || tried[ref.Key()] {
+			continue
+		}
+		tried[ref.Key()] = true
+		st, err := rs.LegacyStack(ctx, ref.Key())
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: could not read CloudFormation stack %s, whose tags lagotto's resources there carry: %v", r.Region, ref.Key(), err))
+			continue
+		}
+		if stacks == nil {
+			stacks = deploy.StackStates{}
+		}
+		stacks[ref.Key()] = st != nil
+	}
+	return stacks, warnings
+}
+
+// gatherStacks reads each CloudFormation stack an account-wide resource's
+// StackIDTag names, in the stack's own region, whether or not Gather read
+// that region (lagotto#348): one DescribeStacks by ID each. A stack that
+// cannot be read is left out, so what it tags stays its
+// (deploy.OwningStack).
+func gatherStacks(ctx context.Context, src Source, a Account, warnings []string) (deploy.StackStates, []string) {
+	items := append(append([]Item(nil), a.Roles...), a.AuthorizedRoles...)
+	for _, p := range append(append([]Profile(nil), a.InstanceProfiles...), a.AuthorizedProfiles...) {
+		items = append(items, p.Item)
+	}
+	if a.Policy != nil {
+		items = append(items, *a.Policy)
+	}
+	var stacks deploy.StackStates
+	tried := map[string]bool{}
+	for _, it := range items {
+		ref, ok := deploy.TaggedStack(it.Tags)
+		id := ref.ID
+		if !ok || id == "" || tried[id] {
+			continue // with no stack ID, no region to read it in: it stays the stack's
+		}
+		tried[id] = true
+		parts := strings.Split(id, ":")
+		if len(parts) < 6 || parts[3] == "" {
+			warnings = append(warnings, fmt.Sprintf("global: %s's %s tag %q names no region", it.Name, StackIDTag, id))
+			continue
+		}
+		st, err := src.Region(parts[3]).LegacyStack(ctx, id)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("global: could not read CloudFormation stack %s (%s's %s): %v", id, it.Name, StackIDTag, err))
+			continue
+		}
+		if stacks == nil {
+			stacks = deploy.StackStates{}
+		}
+		stacks[id] = st != nil
+	}
+	return stacks, warnings
 }
 
 // gatherRegion reads one region. Any failure makes the region's activity

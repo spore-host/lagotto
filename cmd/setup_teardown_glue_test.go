@@ -327,6 +327,7 @@ func stubTeardown(t *testing.T, tables *fakeTables, roles runtimeiam.RoleDeleteA
 	oldPoller := teardownPollerExists
 	teardownPollerExists = func(context.Context, aws.Config) (bool, error) { return false, nil }
 	t.Cleanup(func() { teardownPollerExists = oldPoller })
+	stubRegionStack(t, deploy.RegionStackRead{})
 	installFakeLeases(t, lifecycletest.New())
 	teardownIAMRoles, teardownForce = iamRoles, force
 	t.Cleanup(func() {
@@ -662,4 +663,13 @@ func TestApplySetupRoles_RevokeLeavesAClaimedProfile(t *testing.T) {
 	if strings.Contains(f.inline[runtimeiam.RoleName+"/"+runtimeiam.PolicyName], ":role/aws-realign-gpu-instance") {
 		t.Error("the revoked role is still passable")
 	}
+}
+
+// stubRegionStack makes teardown's stack check (teardownRegionStack,
+// lagotto#348) answer rs for t.
+func stubRegionStack(t *testing.T, rs deploy.RegionStackRead) {
+	t.Helper()
+	prev := teardownRegionStack
+	teardownRegionStack = func(context.Context, aws.Config) deploy.RegionStackRead { return rs }
+	t.Cleanup(func() { teardownRegionStack = prev })
 }

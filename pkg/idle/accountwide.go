@@ -678,8 +678,15 @@ func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		if r.Function != nil {
 			if why, ok := unremovable(live, r.Function.ARN); ok {
 				// Its poller never removes it, so it never goes by itself.
-				b = append(b, inUse(fmt.Sprintf("%s: a function named %s is there that lagotto does not remove (%s); "+
-					"remove it, or tag it as lagotto's, and run 'lagotto teardown --region %s'", r.Region, r.Function.Name, why, r.Region)))
+				if stack, ok := inventory.StackOfRegionReason(why); ok {
+					// A region a stack owns (lagotto#348): its poller runs
+					// and reports, but lagotto removes nothing there.
+					b = append(b, inUse(fmt.Sprintf("%s: CloudFormation stack %s owns lagotto's resources there, and lagotto removes nothing in the region; "+
+						"delete the stack, then run `lagotto teardown`", r.Region, stack)))
+				} else {
+					b = append(b, inUse(fmt.Sprintf("%s: a function named %s is there that lagotto does not remove (%s); "+
+						"remove it, or tag it as lagotto's, and run 'lagotto teardown --region %s'", r.Region, r.Function.Name, why, r.Region)))
+				}
 			} else if !hasPollerSchedule(r) && !hasTeardownJob(r) {
 				// Nothing will remove it, or invoke it: a deploy (or a
 				// deploy --teardown) that did not finish.

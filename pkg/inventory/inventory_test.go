@@ -403,3 +403,176 @@ func TestClassifyAuthorizedProfileClaimedByAnotherTool(t *testing.T) {
 		t.Errorf("setup's own profile: ownership %s", r.Ownership)
 	}
 }
+
+// TestStackRegionIsKeptWhole (lagotto#348 reviews): a region a
+// CloudFormation stack owns (any of lagotto's resources there tagged
+// aws:cloudformation:stack-name by a stack not found gone, deploy.OwningStack)
+// is kept whole, not only what the stack owns: its tables, bucket, log group
+// and schedule too, which the stack's poller uses, and so are the
+// account-wide poller and invoke roles it runs as, while any such region is
+// left. None of it is planned: libs' executor re-judges with
+// footprint.Deletable, which does not know the rule. A lagotto-deployed
+// region beside it is judged as ever. The tag is stale, and the normal rules
+// apply, when a read of the stack it names, of whatever name, found it gone.
+func TestStackRegionIsKeptWhole(t *testing.T) {
+	const region, other = "us-east-1", "eu-west-1"
+	id := func(stack string) string {
+		return "arn:aws:cloudformation:" + region + ":" + acct + ":stack/" + stack + "/1"
+	}
+	tag := func(it *Item, stack string) {
+		it.Tags = with(it.Tags, StackNameTag, stack)
+		it.Tags[StackIDTag] = id(stack)
+	}
+	stackTagged := func(r *Region, stack string) {
+		for _, it := range []*Item{r.Function, r.Topic} {
+			tag(it, stack)
+		}
+		// The template's schedule: in the default group, so untagged.
+		r.Groups = nil
+		r.Schedules = []Schedule{{Group: schedgroup.Default, Name: deploy.PollerScheduleName, State: "ENABLED", TargetARN: r.Function.ARN}}
+	}
+	facts := func(r Region) Facts {
+		return Facts{AccountID: acct, AllRegions: true, Regions: []Region{r, deployed(other)}, Account: account(0)}
+	}
+	pollerRoles := map[string]bool{runtimeiam.RoleName: true, runtimeiam.SchedulerInvokeRoleName: true}
+	planned := func(t *testing.T, rep *fp.Report) (map[string]bool, map[string]string) {
+		t.Helper()
+		plan, kept, err := PlanTeardown(rep, rep, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, k := map[string]bool{}, map[string]string{}
+		for _, st := range plan.Steps {
+			p[st.Resource.ARN] = true
+		}
+		for _, kk := range kept {
+			k[kk.Resource.ARN] = kk.Reason
+		}
+		return p, k
+	}
+	for _, tc := range []struct {
+		name  string
+		set   func(r *Region)
+		stack string // "" when the region is not the stack's
+	}{
+		{"the stack is there", func(r *Region) {
+			stackTagged(r, "lagotto")
+			r.Stack = &Item{ARN: id("lagotto"), Name: "lagotto"}
+			r.Stacks = deploy.StackStates{id("lagotto"): true}
+		}, "lagotto"},
+		{"a stack of another name is there", func(r *Region) {
+			stackTagged(r, "lagotto-prod")
+			r.Stacks = deploy.StackStates{id("lagotto-prod"): true}
+		}, "lagotto-prod"},
+		{"the stack could not be read", func(r *Region) { stackTagged(r, "lagotto-prod") }, "lagotto-prod"},
+		{"only a table the stack's, the poller lagotto's own", func(r *Region) {
+			tag(&r.Tables[0].Item, "lagotto-prod")
+			r.Stacks = deploy.StackStates{id("lagotto-prod"): true}
+		}, "lagotto-prod"},
+		{"the stack is gone (its resources retained): a stale tag", func(r *Region) {
+			stackTagged(r, "lagotto")
+			r.Stacks = deploy.StackStates{id("lagotto"): false}
+		}, ""},
+		{"a stack of another name is gone: a stale tag", func(r *Region) {
+			stackTagged(r, "lagotto-prod")
+			tag(&r.Tables[0].Item, "lagotto-prod")
+			r.Stacks = deploy.StackStates{id("lagotto-prod"): false}
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := deployed(region)
+			tc.set(&r)
+			rep := Classify(facts(r), Options{}, now)
+			p, k := planned(t, rep)
+			n := 0
+			for _, res := range rep.Resources {
+				switch {
+				case res.Region == region && tc.stack != "":
+					n++
+					if res.Deletable || res.Reason != StackRegionReason(tc.stack) || p[res.ARN] || k[res.ARN] != StackRegionReason(tc.stack) {
+						t.Errorf("%s %s: deletable=%t reason=%q planned=%t kept=%q; want the whole region kept", res.Type, res.Name, res.Deletable, res.Reason, p[res.ARN], k[res.ARN])
+					}
+				case res.Region == Global && res.Type == TypeRole && pollerRoles[res.Name] && tc.stack != "":
+					n++
+					if want := StackRolesReason(tc.stack, region); res.Deletable || res.Reason != want || p[res.ARN] {
+						t.Errorf("%s: deletable=%t reason=%q planned=%t; want kept: %q", res.Name, res.Deletable, res.Reason, p[res.ARN], want)
+					}
+				case IsStackKept(res):
+					t.Errorf("%s %s in %s taken for the stack's: %q", res.Type, res.Name, res.Region, res.Reason)
+				}
+			}
+			if tc.stack != "" && n < 10 {
+				t.Errorf("only %d resources checked", n)
+			}
+			// The lagotto-deployed region beside it is planned as ever.
+			if tb := find(t, rep, TypeTable, other, "lagotto-watches"); !p[tb.ARN] {
+				t.Errorf("%s's table was not planned: %+v", other, tb)
+			}
+			// A stale tag: the region is planned as ever.
+			if tc.stack == "" && (!p[r.Function.ARN] || !p[r.Tables[0].ARN]) {
+				t.Errorf("a stale tag kept the region out of the plan (%q, %q)", k[r.Function.ARN], k[r.Tables[0].ARN])
+			}
+		})
+	}
+
+	// A plan file (`lagotto teardown --plan`): the live footprint is the
+	// judge where it has the resource; without one, the file's own tags, or
+	// its own verdict (the schedule has no tags).
+	withStack := deployed(region)
+	stackTagged(&withStack, "lagotto")
+	withStack.Stack = &Item{ARN: id("lagotto"), Name: "lagotto"}
+	withStack.Stacks = deploy.StackStates{id("lagotto"): true}
+	file := Classify(facts(withStack), Options{}, now)
+	plan, _, err := PlanTeardown(file, nil, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range plan.Steps {
+		if st.Resource.Region == region || pollerRoles[st.Resource.Name] {
+			t.Errorf("a plan file alone plans %s %s", st.Resource.Type, st.Resource.Name)
+		}
+	}
+	migrated := deployed(region)
+	stackTagged(&migrated, "lagotto")
+	migrated.Stacks = deploy.StackStates{id("lagotto"): false}
+	plan, _, err = PlanTeardown(file, Classify(facts(migrated), Options{}, now), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, st := range plan.Steps {
+		seen[st.Resource.ARN] = true
+	}
+	if !seen[migrated.Function.ARN] || !seen[migrated.Tables[0].ARN] {
+		t.Errorf("a plan file made before the stack was deleted: the live footprint did not judge it: %v", seen)
+	}
+}
+
+// TestStackOwnedAccountWideResource (lagotto#348 reviews): an account-wide
+// resource an older stack made is judged by its stack, read by the
+// stack-id tag in the stack's own region (Account.Stacks), whether or not
+// that region was read: gone, the tag is stale; there, or unread, it is the
+// stack's.
+func TestStackOwnedAccountWideResource(t *testing.T) {
+	const id = "arn:aws:cloudformation:us-west-2:" + acct + ":stack/lagotto/1"
+	a := account(0)
+	a.Roles[2].Tags = with(a.Roles[2].Tags, StackNameTag, "lagotto")
+	a.Roles[2].Tags[StackIDTag] = id
+	for _, tc := range []struct {
+		name   string
+		stacks map[string]bool
+		owned  bool
+	}{
+		{"the stack is gone", map[string]bool{id: false}, false},
+		{"the stack is there", map[string]bool{id: true}, true},
+		{"the stack could not be read", nil, true},
+	} {
+		a.Stacks = tc.stacks
+		// Only eu-west-1 is read: the stack's region, us-west-2, is not.
+		rep := Classify(Facts{AccountID: acct, AllRegions: true, Regions: []Region{tablesOnly("eu-west-1")}, Account: a}, Options{}, now)
+		got := find(t, rep, TypeRole, Global, runtimeiam.InstanceRoleName)
+		if owned := got.Reason == StackOwnedReason("lagotto") && !got.Deletable; owned != tc.owned {
+			t.Errorf("%s: deletable=%t reason=%q, want owned=%t", tc.name, got.Deletable, got.Reason, tc.owned)
+		}
+	}
+}

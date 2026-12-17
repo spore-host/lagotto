@@ -95,7 +95,12 @@ in it, and then the default artifact bucket lagotto-lambda-<account>-<region> wi
 it. The bucket is deleted only when this account owns it and it carries the
 lagotto:managed=cli tag, which deploy writes when it creates the bucket and
 back-fills on an existing default-named bucket. A --lambda-bucket you supplied
-is never tagged or deleted.`,
+is never tagged or deleted. --teardown deletes nothing in a region a
+CloudFormation stack owns: one where any of lagotto's resources (the poller
+function, its topic or log group, the artifact bucket or a table) is tagged
+aws:cloudformation:stack-name by a stack that is not gone, or by one that cannot
+be read. Delete the stack, then run 'lagotto teardown' (lagotto#348). It also
+refuses when it cannot read the tags of what it deletes.`,
 	RunE: runDeploy,
 }
 
@@ -122,7 +127,8 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 	if deployTeardown && deployMigrate {
 		return fmt.Errorf("--teardown and --migrate-from-cloudformation are contradictory: " +
 			"migration exists to keep the poller alive while detaching the stack, and teardown deletes the poller. " +
-			"If you want both gone, run the teardown and then 'aws cloudformation delete-stack'")
+			"If you want both gone, delete the stack ('aws cloudformation delete-stack', after " +
+			"'aws cloudformation list-stack-resources' shows what it owns), then run 'lagotto teardown'")
 	}
 
 	// --region wins; otherwise the shared config's region (then ambient).
@@ -176,6 +182,11 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("not deleting anything: %w", perr)
 		}
 		d.SetPartition(partition)
+		// A region a CloudFormation stack owns is the stack's to remove
+		// (lagotto#348), before anything is asked or deleted.
+		if err := refuseStackRegion(region, deployRegionStack(ctx, d, region, acctID), deployTeardownDeletes(acctID, region, deployBucket)); err != nil {
+			return err
+		}
 		// Say exactly what survives. Each of these has burned somebody: the tables
 		// hold the watches, the IAM roles are shared with per-launch schedules
 		// (#146) and with the poller in every OTHER region of the account (#218 —
@@ -365,6 +376,49 @@ func printLegacyStackNote(ctx context.Context, out io.Writer, d *deploy.Deployer
 		return
 	}
 	_, _ = fmt.Fprintf(out, "\n%s\n", note)
+}
+
+// deployRegionStack is deploy.Deployer.RegionStack over the CLI's tables.
+// A seam for tests.
+var deployRegionStack = func(ctx context.Context, d *deploy.Deployer, region, acctID string) deploy.RegionStackRead {
+	return d.RegionStack(ctx, region, acctID, cliTables())
+}
+
+// deployTeardownDeletes are the resources `lagotto deploy --teardown` deletes
+// that RegionStack reads: the poller function, its log group and topic, and
+// the default artifact bucket unless --lambda-bucket names it.
+func deployTeardownDeletes(acctID, region, userBucket string) []string {
+	out := []string{deploy.FunctionResource, deploy.LogGroupResource, deploy.TopicResource}
+	if userBucket != deploy.DefaultBucketName(acctID, region) {
+		out = append(out, deploy.BucketResource)
+	}
+	return out
+}
+
+// refuseStackRegion refuses a teardown of region when a CloudFormation stack
+// owns lagotto's resources there (lagotto#348, deploy.OwningStack), when one
+// is tagged as a stack's that could not be read, or when the tags of one it
+// deletes (deletes) could not be read: the stack's poller uses the whole
+// region, and deleting any of it outside CloudFormation leaves the stack
+// broken. A resource it does not delete whose tags could not be read does
+// not stop it.
+func refuseStackRegion(region string, rs deploy.RegionStackRead, deletes []string) error {
+	o := rs.Owner
+	switch {
+	case o.Owned() && o.Unread:
+		return fmt.Errorf("not deleting anything in %s: lagotto's resources there are tagged as CloudFormation stack %s's, "+
+			"and the stack could not be read (%v). If it is there, the %s", region, o.Name, rs.StackErr, deploy.StackRegionReason(o.Name))
+	case o.Owned():
+		return fmt.Errorf("not deleting anything in %s: %s. Check what else the stack owns first: "+
+			"aws cloudformation list-stack-resources --stack-name %s --region %s", region, deploy.StackRegionReason(o.Name), o.Name, region)
+	}
+	for _, what := range deletes {
+		if err := rs.Unread[what]; err != nil {
+			return fmt.Errorf("not deleting anything in %s: could not read the tags of %s, which this deletes, "+
+				"to tell whether a CloudFormation stack owns it: %w", region, what, err)
+		}
+	}
+	return nil
 }
 
 // cliTables names the three DynamoDB tables `lagotto deploy` creates and

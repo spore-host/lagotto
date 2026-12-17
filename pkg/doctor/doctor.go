@@ -1120,7 +1120,9 @@ func evalScheduleState(st State) (Check, bool) {
 // watch commands, which re-enable the schedule at once, are the fix, and
 // the stack's update waits until no watch is active (the template's rate(1
 // hour) would slow them). A deploy and a deploy --teardown are not offered:
-// they would change or delete the stack's resources outside CloudFormation.
+// they would change or delete the stack's resources outside CloudFormation,
+// and lagotto removes nothing in a stack's region (`deploy --teardown` and
+// `teardown` refuse it).
 //
 // Nil when no stack was found (or none looked for), and when the schedule
 // is not in the default group, the one the template declares it in: a
@@ -1153,11 +1155,26 @@ func evalLegacyStack(st State) (Check, bool) {
 		Name:    CheckLegacyStack,
 		Status:  StatusWarn,
 		Summary: fmt.Sprintf("a legacy CloudFormation stack %q still exists (%s)", st.LegacyStackName, st.LegacyStackStatus),
-		Detail: strings.Split(
+		Detail: append(strings.Split(
 			deploy.LegacyStackAdoptionWarning(st.LegacyStackName, st.AccountID, st.Region), "\n"),
+			stackRemovalDetail(st.LegacyStackName)...),
 		Fix: []string{"lagotto deploy --migrate-from-cloudformation"},
 	}
 	return c, true
+}
+
+// stackRemovalDetail says how a region a CloudFormation stack deployed is
+// removed (lagotto#348): lagotto removes nothing in it, so its poller reports
+// the region's idle verdict but never removes it.
+func stackRemovalDetail(stack string) []string {
+	return []string{
+		"lagotto removes nothing in a region a CloudFormation stack deployed: while the stack is there, this",
+		"region's poller reports its idle verdict but never removes the region, the last mile counts its",
+		"poller as deployed, and 'lagotto deploy --teardown' and 'lagotto teardown' refuse the region.",
+		"To remove the region, delete the stack, after checking what else it owns:",
+		"    aws cloudformation list-stack-resources --stack-name " + stack,
+		"and then run 'lagotto teardown'.",
+	}
 }
 
 // --- version comparison -----------------------------------------------------

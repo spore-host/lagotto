@@ -6,6 +6,7 @@ package inventorytest
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 
 	"github.com/spore-host/lagotto/pkg/awsarn"
@@ -183,9 +184,13 @@ func (f *regionSource) Jobs(context.Context) ([]inventory.Item, error) {
 	return f.r().Jobs, err
 }
 
-func (f *regionSource) LegacyStack(context.Context, string) (*inventory.Item, error) {
+func (f *regionSource) LegacyStack(_ context.Context, name string) (*inventory.Item, error) {
 	err := f.err("LegacyStack")
-	return f.r().Stack, err
+	st := f.r().Stack
+	if st == nil || (strings.HasPrefix(name, "arn:") && st.ARN != name) || (!strings.HasPrefix(name, "arn:") && st.Name != name) {
+		return nil, err // read by ID or name: not this one
+	}
+	return st, err
 }
 
 func (f *regionSource) BucketTags(context.Context, string, string) (map[string]string, error) {
