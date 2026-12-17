@@ -1050,12 +1050,23 @@ lagotto launch --spawn-config <file> --at <time>   # or --after; with --reservat
 
 (`lagotto update <id>` on the failed record names the same command.)
 
+A one-shot's refusal, once recorded, returns no error, so Lambda does not
+retry the invocation. A one-shot that is `launched` or `failed` and is
+delivered again anyway (Lambda retries an invocation that returned an error)
+is left as it is, not marked or launched: once the setup has run, launching
+a failed one would make a second instance beside the one its owner re-arms.
+The poller logs `Scheduled launch <id> already failed (<reason>) — a repeated
+delivery, nothing to do`. When the refusal could not be written to the
+record, the poller returns the error, and a retry writes it. A recurring
+launch is not settled by a firing: its refusal is an error, and it fires
+again when it is `failed`.
+
 The record is written unless the launch was cancelled, or is a one-shot that
 already launched: a recurring launch that already fired, `launched` or
 `failed` and still armed, records this firing's failure. A launch cancelled
 before it fires is left as it is, and is not even marked, and so is a
-one-shot that already launched (a repeated delivery of its firing): it stays
-`launched`. One cancelled between the poller's read and its write keeps its
+one-shot that already launched or failed (a repeated delivery of its
+firing): it keeps that status. One cancelled between the poller's read and its write keeps its
 status, and the poller logs `Scheduled launch <id> was cancelled or removed
 meanwhile — its failure is not recorded: ...`. A record deleted or aged out
 is not recreated. A schedule armed before

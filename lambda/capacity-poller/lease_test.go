@@ -130,13 +130,14 @@ func TestScheduledLaunchRefusedWithoutTheLease(t *testing.T) {
 	}
 	f := &fakeDynamo{denied: true}
 	logs := installPoller(t, f)
-	err := handleScheduledLaunch(context.Background(), "o/sl-1")
-	if !errors.Is(err, idle.ErrLeaseUnavailable) {
-		t.Fatalf("err = %v, want the lease refusal", err)
+	// A one-shot's refusal, once recorded, returns no error, so Lambda does
+	// not deliver it again (TestRefusedOneShotIsNotDeliveredAgain).
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); err != nil {
+		t.Fatalf("err = %v, want none once the refusal is recorded", err)
 	}
 	for _, want := range []string{"refusing to fire scheduled launch o/sl-1", "Nothing was created", "lagotto#363", idle.PollerLeaseFix} {
-		if !strings.Contains(err.Error(), want) || !strings.Contains(logs.String(), want) {
-			t.Errorf("the refusal or its log lacks %q:\nerr: %v\nlog: %s", want, err, logs.String())
+		if !strings.Contains(logs.String(), want) || (len(f.updates) == 1 && !strings.Contains(f.updates[0], want)) {
+			t.Errorf("the refusal's log or record lacks %q:\nlog: %s\nrecord: %v", want, logs.String(), f.updates)
 		}
 	}
 	if f.marks == 0 {
@@ -190,8 +191,10 @@ func TestScheduledLaunchFailureIsOnTheMovedRecord(t *testing.T) {
 	for _, denied := range []bool{true, false} {
 		f := &fakeDynamo{denied: denied, records: records}
 		installPoller(t, f)
+		// Refused, the one-shot's recorded refusal returns no error; failed
+		// at launch, it returns the launch's.
 		err := handleScheduledLaunch(context.Background(), "sl-1")
-		if err == nil || errors.Is(err, idle.ErrLeaseUnavailable) != denied {
+		if (err == nil) != denied {
 			t.Errorf("denied=%t: err = %v", denied, err)
 		}
 		if len(f.updates) != 1 || !strings.Contains(f.updates[0], `"schedule_id":{"S":"o/sl-1"}`) || !strings.Contains(f.updates[0], `"S":"failed"`) {
@@ -207,7 +210,7 @@ func TestScheduledLaunchFailureIsOnTheMovedRecord(t *testing.T) {
 func TestScheduledFailureNotRecordedIsLogged(t *testing.T) {
 	f := &fakeDynamo{denied: true, cancelledMeanwhile: true}
 	logs := installPoller(t, f)
-	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); !errors.Is(err, idle.ErrLeaseUnavailable) {
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); err != nil {
 		t.Fatalf("err = %v", err)
 	}
 	if !strings.Contains(logs.String(), "Scheduled launch o/sl-1 was cancelled or removed meanwhile — its failure is not recorded: refusing to fire") ||
@@ -215,7 +218,8 @@ func TestScheduledFailureNotRecordedIsLogged(t *testing.T) {
 		t.Errorf("log: %s", logs.String())
 	}
 
-	// A write that fails is a warning, not a skip.
+	// A write that fails is a warning, not a skip, and returns the refusal,
+	// so a retry tries the record again.
 	f = &fakeDynamo{denied: true, updateFails: true}
 	logs = installPoller(t, f)
 	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); !errors.Is(err, idle.ErrLeaseUnavailable) {
@@ -255,5 +259,61 @@ func TestLaunchedOneShotIsLeftAlone(t *testing.T) {
 	}
 	if f.marks == 0 || len(f.updates) != 1 || !strings.Contains(f.updates[0], "stays armed") || strings.Contains(f.updates[0], "will not fire again") {
 		t.Errorf("a recurring launch: marks %d, updates %v", f.marks, f.updates)
+	}
+}
+
+// TestRefusedOneShotIsNotDeliveredAgain (lagotto#363 review): a one-shot's
+// lease refusal, once recorded, returns no error, so Lambda's asynchronous
+// retries do not deliver it again; and a failed one-shot that is delivered
+// again anyway, after the setup, is left alone: launching it would make a
+// second instance beside the one its owner re-arms. A record the refusal
+// could not be written to returns the refusal, so a retry writes it. A
+// recurring launch keeps its behaviour: its refusal is an error, and a
+// failed one still fires.
+func TestRefusedOneShotIsNotDeliveredAgain(t *testing.T) {
+	f := &fakeDynamo{denied: true}
+	installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); err != nil {
+		t.Fatalf("a recorded refusal: err = %v", err)
+	}
+	if len(f.updates) != 1 || !strings.Contains(f.updates[0], `"S":"failed"`) {
+		t.Fatalf("the refusal is not on the record: %v", f.updates)
+	}
+
+	// Delivered again once the setup has run: the record says failed.
+	f = &fakeDynamo{records: map[string]string{
+		"o/sl-1": `{"schedule_id":{"S":"o/sl-1"},"status":{"S":"failed"},"region":{"S":"us-east-1"},"last_error":{"S":"refusing to fire"}}`,
+	}}
+	logs := installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); err != nil {
+		t.Fatalf("a failed one-shot delivered again: err = %v", err)
+	}
+	if f.marks != 0 || len(f.updates) != 0 {
+		t.Errorf("a failed one-shot was marked (%d) or written (%v)", f.marks, f.updates)
+	}
+	if !strings.Contains(logs.String(), "Scheduled launch o/sl-1 already failed (refusing to fire) — a repeated delivery, nothing to do") {
+		t.Errorf("log: %s", logs.String())
+	}
+
+	// The refusal could not be written: an error, for a retry.
+	f = &fakeDynamo{denied: true, updateFails: true}
+	installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); !errors.Is(err, idle.ErrLeaseUnavailable) {
+		t.Errorf("an unwritten refusal: err = %v, want the refusal", err)
+	}
+
+	// A recurring launch: its refusal is an error, and a failed one fires.
+	recurring := func(status string) map[string]string {
+		return map[string]string{"o/sl-2": `{"schedule_id":{"S":"o/sl-2"},"status":{"S":"` + status + `"},"region":{"S":"us-east-1"},"cron_expr":{"S":"cron(0 9 * * ? *)"}}`}
+	}
+	f = &fakeDynamo{denied: true, records: recurring("pending")}
+	installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-2"); !errors.Is(err, idle.ErrLeaseUnavailable) {
+		t.Errorf("a recurring launch refused: err = %v, want the refusal", err)
+	}
+	f = &fakeDynamo{denied: true, records: recurring("failed")}
+	installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-2"); !errors.Is(err, idle.ErrLeaseUnavailable) || f.marks == 0 {
+		t.Errorf("a failed recurring launch: err = %v, marks %d; want it to fire, and be refused", err, f.marks)
 	}
 }

@@ -39,9 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused scheduled launch keeps the refusal on its record (`failed`), with
   the way back: a recurring one's next firing after the setup launches, and
   a one-shot, which cannot fire again, is armed anew with `lagotto launch
-  --spawn-config <file> --at <time>`. A launch `lagotto cancel` cancelled is
-  no longer marked or written when its schedule still fires, nor is a
-  one-shot that already launched (a repeated delivery), and a scheduled
+  --spawn-config <file> --at <time>`. A one-shot's recorded refusal returns
+  no error, so Lambda does not deliver it again and launch it, after the
+  setup, beside the one its owner re-arms. A launch `lagotto cancel`
+  cancelled is no longer marked or written when its schedule still fires,
+  nor is a one-shot that already launched or failed (a repeated delivery),
+  and a scheduled
   launch's failure is recorded unless it was cancelled meanwhile, or is a
   one-shot that already launched: a cancelled launch keeps its status, a
   launched one-shot stays launched, a record deleted or aged out is not
