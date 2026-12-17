@@ -68,6 +68,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minutes) now takes it as passed, for the verdict and for the lease claim
   alike, and the poller's idle `idle-verdict` lines end with `slack=6m0s`.
   Once lagotto#328 turns deletion on, the same goes for the teardown.
+- **A region deployed and never watched now has its idle backstop** (#348).
+  `lagotto deploy` created the poller's schedule DISABLED, and only a watch
+  enabled it, so in a region where nothing was ever watched the poller never
+  ran: nothing judged the region idle, and its tables, bucket, topic,
+  function, log group and schedule stayed until someone ran `lagotto
+  teardown`, as did the account-wide IAM the poller needs. Now `deploy`
+  creates the schedule ENABLED at the idle cadence, `rate(1 hour)` (about 720
+  invocations a month); the first watch sets it to every 5 minutes, as
+  before. A re-deploy switches on a schedule it finds DISABLED and says so
+  (`schedule lagotto-capacity-poller: enabled (it was DISABLED, ...)`).
+  Deploy never writes DISABLED any more, so a deploy whose read of the
+  schedule a concurrent watch made stale can no longer switch that watch's
+  poller off. A schedule already ENABLED, hunting or idle, with nothing else
+  to converge, is left as it is, with no call. When deploy does write the
+  schedule (to switch it on, correct its target, or move it into lagotto's
+  schedule group), it now writes `rate(5 minutes)`, whatever cadence it read;
+  before, it kept that cadence. The read may predate a watch armed while the
+  deploy ran, and keeping an hourly cadence read before the arming polled
+  that watch hourly until the poller's next run. An idle poller's next run slows it to hourly
+  again. The CloudFormation template now declares the schedule as `deploy`
+  creates it, ENABLED at `rate(1 hour)` (it declared it DISABLED at
+  `rate(5 minutes)`), still in the `default` schedule group. `lagotto doctor`
+  now warns about a DISABLED schedule with no active watches (it passed it
+  before), with `lagotto deploy` as the fix, and, where it finds the
+  CloudFormation stack, an update of the stack with this release's template
+  first. No IAM changes: deploy already passes the invoke role to the
+  schedule.
 
 ### Security
 

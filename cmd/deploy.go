@@ -47,13 +47,20 @@ It downloads the published capacity-poller Lambda artifact for the given
 --version, uploads it to a bucket in your account, and then creates or converges
 the three poller resources with direct AWS API calls (#154): the SNS alerts
 topic, the poller Lambda and its EventBridge schedule. Re-runs are incremental —
-a --version bump is a fast code-only update — and a deploy never changes the
-schedule's on/off state, so it can't switch off a running poller.
+a --version bump is a fast code-only update — and a deploy never switches the
+schedule off, so it can't stop a running poller.
 
-The poller schedule is created DISABLED; the first 'lagotto watch' enables it,
-every 5 minutes. When no active watches or pending scheduled launches remain,
-the poller slows it to once an hour (about 720 invocations a month) rather than
-disabling it, and arming a watch sets it back to every 5 minutes (lagotto#323).
+The poller schedule is created ENABLED at the idle cadence, once an hour (about
+720 invocations a month): the poller is also the region's idle backstop, which
+judges the region idle and, after the grace, removes lagotto there (lagotto#348;
+in this release it only reports that). The first 'lagotto watch' sets it to every 5 minutes. When no
+active watches or pending scheduled launches remain, the poller slows it back to
+once an hour rather than disabling it, and arming a watch sets it back to every
+5 minutes (lagotto#323). A schedule an older lagotto left DISABLED (deployed,
+never watched) is switched on. A deploy that has to write the schedule (to
+switch it on, update its target or move it) writes it every 5 minutes, whatever
+cadence it read, so it never slows a watch armed while it ran; the poller's
+next run slows it to hourly if nothing is watched.
 
 CloudFormation is no longer used. The template is still shipped as an optional
 declarative path for IaC/enterprise consumers — see DEPLOYMENT.md. If you have an

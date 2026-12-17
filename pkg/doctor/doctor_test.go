@@ -496,7 +496,8 @@ func TestEvaluate_ScheduleStateMatrix(t *testing.T) {
 		{"idle cadence with no watches", "ENABLED", 0, StatusPass, false, "rate(1 hour)"},
 		{"idle cadence with active watches", "ENABLED", 1, StatusWarn, true, "rate(1 hour)"},
 		{"DISABLED with active watches (silent death)", "DISABLED", 2, StatusFail, true, "rate(5 minutes)"},
-		{"disabled with no watches", "DISABLED", 0, StatusPass, false, "rate(5 minutes)"},
+		// lagotto#348: no poller runs, so the region has no idle backstop.
+		{"disabled with no watches", "DISABLED", 0, StatusWarn, true, "rate(5 minutes)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := healthyState(t)
@@ -531,6 +532,34 @@ func TestEvaluate_ScheduleStateSilentDeathSaysWhatIsHappening(t *testing.T) {
 	for _, want := range []string{"DISABLED", "nothing is polling"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the finding does not mention %q:\n%s", want, body)
+		}
+	}
+}
+
+// TestEvaluate_ScheduleStateDisabledByAStack (lagotto#348): a stack created
+// or updated from a template older than lagotto#348 declares the schedule
+// DISABLED. With the stack found, the first fix is to update it with this
+// release's template, which declares it ENABLED; either way the detail says
+// so, for a stack doctor was not told the name of.
+func TestEvaluate_ScheduleStateDisabledByAStack(t *testing.T) {
+	for _, active := range []int{0, 2} {
+		for _, stack := range []bool{true, false} {
+			st := healthyState(t)
+			st.Schedule.State = "DISABLED"
+			st.ActiveWatches = active
+			st.LegacyStack, st.LegacyStackStatus = stack, "UPDATE_COMPLETE"
+			c := find(t, Evaluate(st), CheckScheduleState)
+			if len(c.Fix) == 0 {
+				t.Fatalf("active=%d stack=%t: no fix", active, stack)
+			}
+			update := strings.Contains(c.Fix[0], "aws cloudformation deploy --stack-name lagotto") &&
+				strings.Contains(c.Fix[0], "declares the schedule ENABLED")
+			if update != stack {
+				t.Errorf("active=%d stack=%t: first fix %q", active, stack, c.Fix[0])
+			}
+			if body := strings.Join(c.Detail, "\n"); !strings.Contains(body, "CloudFormation template older than lagotto#348 declares") {
+				t.Errorf("active=%d stack=%t: the detail does not name the old template:\n%s", active, stack, body)
+			}
 		}
 	}
 }

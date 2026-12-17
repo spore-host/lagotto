@@ -112,7 +112,24 @@ Resources:
         Application: lagotto
         Component: capacity-poller
 
-  # EventBridge Schedule — starts DISABLED; CLI enables on first watch
+  # EventBridge Schedule — ENABLED, hourly, as `lagotto deploy` creates it
+  # (lagotto#348). The poller is also the region's idle backstop: only a poller
+  # that runs judges its region idle and, after the grace, removes it, so a
+  # schedule declared DISABLED (as before lagotto#348) left a stack that was
+  # never watched with a poller that never ran. Nothing is watched yet, so it
+  # starts at the idle cadence; the first `lagotto watch` sets it to every 5
+  # minutes, and the poller slows it back to hourly when it has nothing to
+  # poll. The cadence and state those set are drift CloudFormation leaves
+  # alone. A stack update that changes this resource writes these values
+  # again: an active watch is then polled within the hour, and its poller
+  # sets 5 minutes back (`lagotto extend` does at once).
+  #
+  # The schedule stays in the `default` schedule group. `lagotto deploy` keeps
+  # its own in a `lagotto` group it creates, tags and deletes again (`lagotto
+  # deploy --teardown`), so a stack that owned that group would share it with
+  # a deploy in the same region, and moving an existing stack's schedule there
+  # would replace a named resource. Every lagotto command finds the schedule
+  # in either group.
 
   CapacityPollerSchedule:
     Type: AWS::Scheduler::Schedule
@@ -120,7 +137,7 @@ Resources:
     Properties:
       Name: lagotto-capacity-poller
       Description: Polls for EC2 capacity matching active lagotto watches
-      ScheduleExpression: rate(5 minutes)
+      ScheduleExpression: rate(1 hour)
       FlexibleTimeWindow:
         Mode: 'OFF'
       Target:
@@ -129,7 +146,7 @@ Resources:
         # stack resource — so the stack never tries to create an already-existing
         # named role (#145). See CapacityPollerFunction.Role above.
         RoleArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/lagotto-capacity-poller-scheduler-invoke'
-      State: DISABLED
+      State: ENABLED
 
 Outputs:
   WatchesTableName:

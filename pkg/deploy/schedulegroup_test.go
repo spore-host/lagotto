@@ -13,6 +13,8 @@ import (
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
 	sporetags "github.com/spore-host/libs/tags"
+
+	"github.com/spore-host/lagotto/pkg/pollcadence"
 )
 
 // preGroupSchedule is the poller schedule a pre-#324 deploy left in the
@@ -33,8 +35,10 @@ func preGroupSchedule() *scheduler.GetScheduleOutput {
 }
 
 // The move creates the new schedule BEFORE deleting the old one, so the poller
-// is never without a schedule; keeps its state, cadence and settings; and a
-// re-run leaves the single schedule alone.
+// is never without a schedule; keeps its settings (ENABLED, as it was; a
+// DISABLED one is switched on, below), at the normal cadence (an idle poller
+// slows it again: lagotto#348); and a re-run leaves the single schedule
+// alone.
 func TestEnsurePollerSchedule_MovesCreateThenDelete(t *testing.T) {
 	log := &callLog{}
 	sc := &fakeScheduler{log: log, schedules: map[string]*scheduler.GetScheduleOutput{"default": preGroupSchedule()}}
@@ -54,8 +58,8 @@ func TestEnsurePollerSchedule_MovesCreateThenDelete(t *testing.T) {
 	if moved == nil || sc.schedules["default"] != nil {
 		t.Fatalf("after the move: %v", sc.schedules)
 	}
-	if moved.State != schedulertypes.ScheduleStateEnabled || aws.ToString(moved.ScheduleExpression) != "rate(1 hour)" {
-		t.Errorf("moved schedule %s at %s: state and cadence must be kept", moved.State, aws.ToString(moved.ScheduleExpression))
+	if moved.State != schedulertypes.ScheduleStateEnabled || aws.ToString(moved.ScheduleExpression) != pollcadence.NormalExpression {
+		t.Errorf("moved schedule %s at %s: want ENABLED at the normal cadence", moved.State, aws.ToString(moved.ScheduleExpression))
 	}
 	if moved.Target == nil || moved.Target.RetryPolicy == nil || aws.ToInt32(moved.Target.RetryPolicy.MaximumRetryAttempts) != 3 {
 		t.Errorf("the target's retry policy was dropped: %+v", moved.Target)
@@ -66,6 +70,28 @@ func TestEnsurePollerSchedule_MovesCreateThenDelete(t *testing.T) {
 	action, err = d.EnsurePollerSchedule(context.Background(), testFnARN, testRoleARN)
 	if err != nil || action != ActionUnchanged || len(log.calls) != 0 {
 		t.Errorf("re-run = %q, %v, calls %v; want unchanged with no calls", action, err, log.calls)
+	}
+}
+
+// A DISABLED schedule in the default group (a pre-#324 deploy never
+// watched) is moved ENABLED, at the normal cadence (lagotto#348), and the
+// action says it was switched on.
+func TestEnsurePollerSchedule_MoveSwitchesOnADisabledSchedule(t *testing.T) {
+	old := preGroupSchedule()
+	old.State, old.ScheduleExpression = schedulertypes.ScheduleStateDisabled, aws.String(pollcadence.IdleExpression)
+	sc := &fakeScheduler{schedules: map[string]*scheduler.GetScheduleOutput{"default": old}}
+	d, _ := testDeployer(nil, nil, sc)
+
+	action, err := d.EnsurePollerSchedule(context.Background(), testFnARN, testRoleARN)
+	if err != nil {
+		t.Fatalf("EnsurePollerSchedule: %v", err)
+	}
+	if !strings.Contains(action, "moved from schedule group default to lagotto (DISABLED), "+actionEnabled) {
+		t.Errorf("action = %q", action)
+	}
+	moved := sc.schedules["lagotto"]
+	if moved == nil || moved.State != schedulertypes.ScheduleStateEnabled || aws.ToString(moved.ScheduleExpression) != pollerScheduleExpression {
+		t.Fatalf("moved schedule %+v: want ENABLED at the normal cadence %s", moved, pollerScheduleExpression)
 	}
 }
 
@@ -143,8 +169,8 @@ func TestEnsurePollerSchedule_CreatesInLagottosGroup(t *testing.T) {
 	if action, err := d.EnsurePollerSchedule(context.Background(), testFnARN, testRoleARN); err != nil || action != ActionCreated {
 		t.Fatalf("action %q err %v", action, err)
 	}
-	if aws.ToString(sc.createCalls[0].GroupName) != ScheduleGroupName || sc.createCalls[0].State != schedulertypes.ScheduleStateDisabled {
-		t.Errorf("created %+v, want DISABLED in %s", sc.createCalls[0], ScheduleGroupName)
+	if aws.ToString(sc.createCalls[0].GroupName) != ScheduleGroupName || sc.createCalls[0].State != schedulertypes.ScheduleStateEnabled {
+		t.Errorf("created %+v, want ENABLED (lagotto#348) in %s", sc.createCalls[0], ScheduleGroupName)
 	}
 }
 

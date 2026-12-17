@@ -1031,6 +1031,11 @@ func (st State) scheduleGroup() string {
 //     error is produced anywhere, ever — the watches simply expire unserviced.
 //     A poller from #323 on never disables the schedule; an older one, or a
 //     re-created schedule, still can.
+//   - DISABLED with no active watches → WARN (lagotto#348). Nothing is lost,
+//     but no poller runs, so nothing judges the region idle or removes
+//     lagotto from it: a deploy older than #348 created the schedule so, as
+//     does a CloudFormation template older than #348 (stackScheduleFix), and
+//     `lagotto deploy` now switches it on.
 //
 // ok is false when there's no schedule to reason about (evalSchedule covers that)
 // or the active-watch count is unknown.
@@ -1073,17 +1078,39 @@ func evalScheduleState(st State) (Check, bool) {
 		c.Summary = fmt.Sprintf("%d watch(es) are ACTIVE but the schedule is DISABLED — nothing is polling them", st.ActiveWatches)
 		c.Detail = []string{
 			"this is the silent-death case: the watches look armed in 'lagotto list', no error is reported anywhere, and they will simply expire unserviced",
-			"a re-created schedule comes back DISABLED, and a poller older than #323 disabled it when idle, so this is the state to check after a redeploy, a CloudFormation migration, or with an old poller",
+			"a CloudFormation template older than lagotto#348 declares the schedule DISABLED (a stack created or updated from one leaves it so), a deploy older than lagotto#348 created it DISABLED, and a poller older than #323 disabled it when idle, so this is the state to check with an old stack, deploy or poller",
 		}
 		c.Fix = []string{
 			"lagotto extend <watch-id> --ttl <duration>   # re-enables the schedule",
 			"lagotto watch …                              # arming any watch also enables it",
+			"lagotto deploy --region <region>             # a deploy switches it on too (lagotto#348)",
 		}
+		c.Fix = append(stackScheduleFix(st), c.Fix...)
 	default:
-		c.Status = StatusPass
-		c.Summary = "schedule is DISABLED and no watches are active (freshly deployed, or a poller older than #323 disabled it when idle; the next watch enables it)"
+		c.Status = StatusWarn
+		c.Summary = "schedule is DISABLED and no watches are active, so no poller runs here and nothing judges the region idle or removes lagotto from it"
+		c.Detail = []string{
+			"a deploy older than lagotto#348 created the schedule DISABLED and only a watch enabled it; a poller older than #323 disabled it when idle; a CloudFormation template older than lagotto#348 declares it DISABLED",
+			"a deploy now switches it on, at the idle cadence once its first run finds nothing to poll (about 720 invocations a month), so the region has its idle backstop; this release's CloudFormation template declares it ENABLED, hourly",
+		}
+		c.Fix = []string{
+			"lagotto deploy --region <region>             # switches the schedule on (lagotto#348)",
+			"lagotto deploy --teardown --region <region>  # or remove the poller from this region",
+		}
+		c.Fix = append(stackScheduleFix(st), c.Fix...)
 	}
 	return c, true
+}
+
+// stackScheduleFix is the fix for a DISABLED schedule a CloudFormation stack
+// declares: update the stack with this release's template, which declares it
+// ENABLED (lagotto#348). Empty when no stack was found (or none looked for);
+// the Detail names the template for a stack of another name.
+func stackScheduleFix(st State) []string {
+	if st.LegacyStackName == "" || st.LegacyStackErr != nil || !st.LegacyStack {
+		return nil
+	}
+	return []string{fmt.Sprintf("aws cloudformation deploy --stack-name %s --template-file lagotto-stack.yaml …   # this release's template declares the schedule ENABLED (lagotto#348)", st.LegacyStackName)}
 }
 
 // evalLegacyStack reports a leftover CloudFormation stack, reusing pkg/deploy's
