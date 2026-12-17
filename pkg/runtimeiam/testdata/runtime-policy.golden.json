@@ -257,6 +257,7 @@
     {
       "Effect": "Allow",
       "Action": [
+        "s3:ListBucket",
         "s3:GetBucketTagging",
         "s3:ListBucketVersions",
         "s3:DeleteBucket"

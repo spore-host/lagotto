@@ -108,6 +108,8 @@ func TestPollerTeardownGrants(t *testing.T) {
 		"dynamodb:DeleteItem":         {lease},
 		"dynamodb:ConditionCheckItem": {lease},
 		"dynamodb:Scan":               {lease},
+		"s3:ListBucket":               {bucket},
+		"s3:GetBucketTagging":         {bucket},
 		"s3:ListBucketVersions":       {bucket},
 		"s3:DeleteBucket":             {bucket},
 		"s3:DeleteObject":             {bucket + "/*"},

@@ -197,7 +197,10 @@ func TestS3GrantsAreScopedToTheFSxPrefix(t *testing.T) {
 	}
 	// The idle teardown's footprint (#326) also reads the artifact bucket's
 	// tags, and lists the account's buckets (no resource-level permission).
+	// Its delete confirms the bucket's owner first (HeadBucket, which IAM
+	// authorizes as s3:ListBucket, lagotto#372).
 	alsoOn := map[string]string{
+		"s3:ListBucket":       ArtifactBucketARN("aws", "123456789012"),
 		"s3:GetBucketTagging": ArtifactBucketARN("aws", "123456789012"),
 		"s3:ListAllMyBuckets": "*",
 	}

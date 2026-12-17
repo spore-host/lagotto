@@ -428,8 +428,15 @@ func rearmBoundaryRetry(ctx context.Context, sl *watcher.ScheduledLaunch) error 
 func handlePoll(ctx context.Context) error {
 	log.Println("Starting capacity poll cycle")
 
-	s, err := poller.PollAll(ctx)
+	s, err := pollAll(ctx)
 	if err != nil {
+		// The idle tick still runs (lagotto#373). It reads the region's
+		// activity itself, and a read that fails counts as active, so a poll
+		// that failed cannot make it tear anything down. Without it, a
+		// teardown that deleted the tables and then stopped left a poller
+		// whose every poll failed on the missing table and which never ran
+		// the tick that would finish the region.
+		idleTick(ctx)
 		return fmt.Errorf("poll: %w", err)
 	}
 
@@ -443,7 +450,7 @@ func handlePoll(ctx context.Context) error {
 	// The idle verdict and, after the grace period, the report-mode teardown
 	// (lagotto#326). It never touches the schedule's cadence, and never fails
 	// the poll: everything it does is logged.
-	runIdleCheck(ctx)
+	idleTick(ctx)
 	if res.Outcome != pollcadence.Idle {
 		return nil
 	}
@@ -521,6 +528,13 @@ func reconcileCadence(ctx context.Context, sched pollcadence.ScheduleAPI, name s
 }
 
 // runIdleCheck runs one idle-teardown tick when it is configured.
+// pollAll and idleTick are handlePoll's two halves, variables so a test can
+// replace them.
+var (
+	pollAll  = func(ctx context.Context) (*watcher.PollSummary, error) { return poller.PollAll(ctx) }
+	idleTick = runIdleCheck
+)
+
 func runIdleCheck(ctx context.Context) {
 	if idleDeps == nil {
 		return

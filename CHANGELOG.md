@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The poller can delete its artifact bucket in its idle teardown** (#372).
+  Its delete starts by confirming the bucket's owner with `HeadBucket`,
+  which IAM authorizes as `s3:ListBucket`, and the poller role's
+  `lagotto-runtime-policy` did not grant that action on
+  `lagotto-lambda-<account>-*`. In reap mode the delete failed with a 403,
+  and the region's teardown stopped before the poller's self-removal.
+  Report mode never calls a delete, so no report showed this; the dev
+  account's live check (#364) did. Run `lagotto setup` to rewrite the
+  policy. A new test gate checks every action reachable from each of the
+  idle teardown's deleters against the resource it deletes. The old gate
+  (#242) checked actions only, so it passed `s3:ListBucket` because the
+  policy granted it on `lagotto-fsx-*`.
+- **A failed poll no longer skips the idle check** (#373). If a teardown
+  deleted the region's tables and then stopped, every later poll failed on
+  the missing `lagotto-watches` table. The poller returned before its idle
+  check, so it never finished the region and kept failing every hour. The
+  idle check now runs after a failed poll too, and the poll's error is
+  still returned. The check reads the region's activity itself: it counts
+  an absent table as no activity and a read that fails as active, so a
+  failed poll can't make it delete anything in use.
+
 ## [0.75.0] - 2026-12-17
 
 ### Changed

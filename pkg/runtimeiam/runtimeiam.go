@@ -814,10 +814,12 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 			"dynamodb:ConditionCheckItem", "dynamodb:Scan", "dynamodb:DescribeTable",
 			"dynamodb:CreateTable", "dynamodb:DeleteTable", "dynamodb:TagResource", "dynamodb:ListTagsOfResource",
 		}, Resource: regional("dynamodb", "table/"+LifecycleTableName)},
-		// The artifact bucket `lagotto deploy` creates (lagotto-lambda-<account>-<region>),
-		// its tags read for the delete guard, emptied of every version and
-		// then deleted.
-		{Effect: "Allow", Action: []string{"s3:GetBucketTagging", "s3:ListBucketVersions", "s3:DeleteBucket"},
+		// The artifact bucket `lagotto deploy` creates (lagotto-lambda-<account>-<region>):
+		// its owner confirmed (HeadBucket with ExpectedBucketOwner, which IAM
+		// authorizes as s3:ListBucket; without it the delete was refused,
+		// lagotto#372), its tags read for the delete guard, emptied of every
+		// version and then deleted.
+		{Effect: "Allow", Action: []string{"s3:ListBucket", "s3:GetBucketTagging", "s3:ListBucketVersions", "s3:DeleteBucket"},
 			Resource: ArtifactBucketARN(partition, accountID)},
 		{Effect: "Allow", Action: []string{"s3:DeleteObject", "s3:DeleteObjectVersion"},
 			Resource: ArtifactBucketARN(partition, accountID) + "/*"},
