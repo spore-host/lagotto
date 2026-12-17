@@ -394,17 +394,18 @@ func reapAccountWide(ctx context.Context, cfg aws.Config, acct string, global []
 	switch r.Outcome {
 	case idle.AccountWideBlocked:
 		if !r.ReadFailed {
-			// In use, as far as the account-wide teardown can tell: kept,
-			// like any active resource of the plan, and not a failure.
-			outcome, err = fp.OutcomeKept, nil
+			// In use, as far as the account-wide teardown can tell: left
+			// for now, refused like any step in use (libs#99), and not a
+			// failure.
+			outcome, err = fp.OutcomeRefused, nil
 		}
 		// A read that failed is not "in use": not run, and an error.
 	case idle.AccountWideRemoved, idle.AccountWideNothing:
 		finished = true
 	}
-	kept := map[string]string{}
+	kept := map[string]inventory.Kept{}
 	for _, k := range r.Kept {
-		kept[k.Resource.ARN] = k.Reason
+		kept[k.Resource.ARN] = k
 	}
 	for _, g := range global {
 		if _, ok := byARN[g.ARN]; ok {
@@ -414,8 +415,8 @@ func reapAccountWide(ctx context.Context, cfg aws.Config, acct string, global []
 		if finished {
 			// The run read the account afresh: what it kept, it says why;
 			// what its footprint no longer had is gone.
-			if why, ok := kept[g.ARN]; ok {
-				a.Outcome, a.Reason = fp.OutcomeKept, "the account-wide teardown kept it: "+why
+			if k, ok := kept[g.ARN]; ok {
+				a.Outcome, a.Reason = keptOutcome(k)
 			} else {
 				a.Outcome, a.Reason = fp.OutcomeGone, "no longer there when the account-wide teardown read the account"
 			}
@@ -423,6 +424,18 @@ func reapAccountWide(ctx context.Context, cfg aws.Config, acct string, global []
 		byARN[g.ARN] = a
 	}
 	return err
+}
+
+// keptOutcome is the step's outcome for what the account-wide teardown kept,
+// as footprint.Execute would record it (libs#99): refused, left for now,
+// when it is in use or something in use depends on it (it is deletable, and
+// kept only for that); kept, for good, when the delete guard refuses it on a
+// rule that holds whatever uses it (not lagotto's, permanent, a stack's).
+func keptOutcome(k inventory.Kept) (fp.Outcome, string) {
+	if inventory.InUse(k.Resource) || k.Resource.Deletable {
+		return fp.OutcomeRefused, "the account-wide teardown left it for now: " + k.Reason
+	}
+	return fp.OutcomeKept, "the account-wide teardown kept it: " + k.Reason
 }
 
 // claimRegion takes the teardown lease in region, with no grace period (the
@@ -545,11 +558,10 @@ func writeTeardownResult(out io.Writer, plan *fp.Plan, kept []inventory.Kept, re
 		if i < len(plan.Steps) {
 			st.Region = plan.Steps[i].Resource.Region
 		}
+		// A resource in use since the plan was made is refused, with that
+		// reason and no error (inventory.ErrInUse, libs#99).
 		if a.Err != nil {
 			st.Error = a.Err.Error()
-			if errors.Is(a.Err, inventory.ErrInUse) {
-				st.Reason = "in use since the plan was made"
-			}
 		}
 		rep.Steps = append(rep.Steps, st)
 	}

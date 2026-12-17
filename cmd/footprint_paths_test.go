@@ -2,11 +2,13 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -190,17 +192,45 @@ func TestFootprintErrors(t *testing.T) {
 }
 
 // TestWriteTeardownResultJSONReap: reap's JSON names each step's region and
-// error, and an in-use refusal says so.
+// error, and a resource in use since the plan was made is refused, saying
+// so, not failed (libs#99).
 func TestWriteTeardownResultJSONReap(t *testing.T) {
-	plan := &fp.Plan{Steps: []fp.Step{{Resource: fp.Resource{ARN: "a", Region: "eu-west-1"}}}}
-	res := &fp.Result{Mode: fp.ModeReap, Actions: []fp.Action{{ARN: "a", Outcome: fp.OutcomeFailed, Err: inventory.ErrInUse}}}
+	plan := &fp.Plan{Steps: []fp.Step{{Resource: fp.Resource{ARN: "a", Region: "eu-west-1"}}, {Resource: fp.Resource{ARN: "b", Region: "eu-west-1"}}}}
+	res := &fp.Result{Mode: fp.ModeReap, Actions: []fp.Action{{ARN: "a", Outcome: fp.OutcomeFailed, Reason: "delete failed", Err: errors.New("throttled")}}}
 	var b strings.Builder
 	if err := writeTeardownResult(&b, plan, nil, res, nil, "table"); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"eu-west-1", "in use since the plan was made", "reap: deleted 0", "1 failed"} {
+	for _, want := range []string{"eu-west-1", "delete failed: throttled", "reap: deleted 0", "1 failed"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, b.String())
+		}
+	}
+
+	// In use since the plan: the live footprint classes the table active.
+	planned := inventory.Classify(inventory.Facts{AccountID: fpAcct, AllRegions: true,
+		Regions: []inventory.Region{{Region: "eu-west-1", Tables: fpTables("eu-west-1")}}}, inventory.Options{}, time.Now())
+	live := inventory.Classify(inventory.Facts{AccountID: fpAcct, AllRegions: true,
+		Regions: []inventory.Region{{Region: "eu-west-1", Tables: fpTables("eu-west-1"), ActiveWatches: 1}}}, inventory.Options{}, time.Now())
+	p, err := fp.NewPlan(planned.Tool, inventory.Patterns(inventory.Options{}), planned.Resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = fp.Execute(context.Background(), p, fp.ModeReport, inventory.NewDeleter(live, inventory.Deleters{}), nil)
+	if err != nil || res.Count(fp.OutcomeRefused) != len(p.Steps) {
+		t.Fatalf("%v %+v", err, res)
+	}
+	b.Reset()
+	if err := writeTeardownResult(&b, p, nil, res, nil, "json"); err != nil {
+		t.Fatal(err)
+	}
+	var rep teardownReport
+	if err := json.Unmarshal([]byte(b.String()), &rep); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range rep.Steps {
+		if st.Outcome != string(fp.OutcomeRefused) || st.Reason != "at the re-check: in use since the plan was made" || st.Error != "" {
+			t.Errorf("%+v", st)
 		}
 	}
 }

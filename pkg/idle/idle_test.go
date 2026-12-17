@@ -586,6 +586,64 @@ func TestReapHandsOffItsOwnRemoval(t *testing.T) {
 	}
 }
 
+// refusing is a Deleter that refuses arn at the re-check (footprint.Refuse):
+// the step is recorded refused, with no error.
+type refusing struct {
+	fp.Deleter
+	arn string
+}
+
+func (r refusing) Describe(ctx context.Context, res fp.Resource) (fp.Resource, error) {
+	if res.ARN == r.arn {
+		return fp.Resource{}, fp.Refuse("in use: the test says so")
+	}
+	return r.Deleter.Describe(ctx, res)
+}
+
+// TestReapLeavesARefusedRegionForLater (libs#99): a step refused is left
+// for now (in use, changed since the plan, or refused by its deleter), not
+// for good, so the region is not done. Refused among the direct deletes,
+// the poller commits nothing and gives the lease back, and its next run
+// tries again; among the final ones, after the commit, it rolls its jobs
+// back and finishes nothing.
+func TestReapLeavesARefusedRegionForLater(t *testing.T) {
+	for _, tc := range []struct {
+		phase, arn string
+		outcome    Outcome
+	}{
+		{"direct", inventory.TableARN(region, acct, "lagotto-watches"), OutcomeReleased},
+		{"final", inventory.ScheduleARN(region, acct, "lagotto", deploy.PollerScheduleName), OutcomeFailed},
+	} {
+		h := newHarness(t)
+		prev := execute
+		execute = func(ctx context.Context, p *fp.Plan, m fp.Mode, d fp.Deleter, l *lifecycle.Lease) (*fp.Result, error) {
+			return prev(ctx, p, m, refusing{d, tc.arn}, l)
+		}
+		r := h.tickPastGrace(t, true)
+		execute = prev
+		ev := strings.Join(h.ev.list(), "\n")
+		if r.Outcome != tc.outcome || r.committed || !strings.Contains(h.log(), "left for now (refused): ") {
+			t.Errorf("%s: %+v\n%s", tc.phase, r, h.log())
+		}
+		if strings.Contains(ev, "delete "+region+" group lagotto") || h.table.Calls("DeleteTable") != 0 {
+			t.Errorf("%s: finished the region: %s", tc.phase, ev)
+		}
+		if it := h.item(t); it.Lease != nil {
+			t.Errorf("%s: the lease was not given back: %+v", tc.phase, it)
+		}
+		switch tc.phase {
+		case "direct":
+			if len(h.sched.inputs) != 0 || !strings.Contains(h.log(), "not committing the region's removal") {
+				t.Errorf("direct: %d jobs\n%s", len(h.sched.inputs), h.log())
+			}
+		case "final":
+			if !strings.Contains(ev, "delete one-shot lagotto-teardown/lagotto-teardown-function") {
+				t.Errorf("final: the jobs were not rolled back:\n%s", ev)
+			}
+		}
+	}
+}
+
 // TestReapResumesOnConflict: a teardown that crashed after creating its jobs
 // runs again; the group's ConflictException is success, and a job that is
 // there (with the earlier run's time) is deleted and created again at this

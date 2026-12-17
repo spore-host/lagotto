@@ -949,6 +949,16 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 	if t.stop(ctx, &res, plan, err, "the direct deletes") {
 		return res
 	}
+	if why := leftForNow(plan.Direct); cfg.Reap && why != "" {
+		// Something is left for now, not for good (refused: in use, changed
+		// since the plan, or refused by its deleter, libs#99): the region is
+		// not done, and committing would remove the poller whose next run
+		// removes it. Nothing is committed; the next run tries again.
+		res.Outcome = OutcomeReleased
+		_ = release(ctx, cfg, lease, why+"; not committing the region's removal")
+		t.summary(plan, &res, "released")
+		return res
+	}
 	now := cfg.Now()
 	plan.OneShots = sr.Plan(now)
 	for _, o := range plan.OneShots {
@@ -1007,6 +1017,11 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 	// 4. Its own rate schedule and lagotto's group, last.
 	plan.Final, err = execute(ctx, plan.Phases[PhaseFinal], mode, deleter, lease)
 	t.logRow(string(PhaseFinal), plan.Phases[PhaseFinal], plan.Final)
+	if why := leftForNow(plan.Final); err == nil && why != "" {
+		// As a delete that failed: its lease is not finished while
+		// something it would remove is left for now.
+		err = errors.New(why)
+	}
 	if err != nil {
 		if count(plan.Final, fp.OutcomeDeleted) == 0 {
 			// Nothing of its own schedule is gone (a creator took the lease
@@ -1031,6 +1046,26 @@ func teardown(ctx context.Context, cfg Config, d Deps, lease *lifecycle.Lease, r
 	res.Outcome = OutcomeReaped
 	t.summary(plan, &res, "finished")
 	return res
+}
+
+// leftForNow names what r refused (footprint.OutcomeRefused: in use, changed
+// since the plan, or refused by its deleter, libs#99): left for now, not for
+// good, so a later teardown removes it, and a region whose teardown left any
+// is not done. "" when r refused nothing.
+func leftForNow(r *fp.Result) string {
+	if r == nil {
+		return ""
+	}
+	var out []string
+	for _, a := range r.Actions {
+		if a.Outcome == fp.OutcomeRefused {
+			out = append(out, fmt.Sprintf("%s %s (%s)", a.Type, a.Name, a.Reason))
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return "left for now (refused): " + strings.Join(out, "; ")
 }
 
 // gatherFacts is inventory.Gather. A seam for tests.

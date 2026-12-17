@@ -52,6 +52,10 @@ func TestOwningStack(t *testing.T) {
 		{"by name, gone", []map[string]string{tag("ops", "")}, StackStates{"ops": false}, StackOwner{}},
 		{"one gone, one unread", []map[string]string{tag("lagotto-prod", prodID), tag("ops", "")}, StackStates{prodID: false}, StackOwner{Name: "ops", Key: "ops", Unread: true}},
 		{"one there before one unread", []map[string]string{tag("a", ""), tag("lagotto-prod", prodID)}, StackStates{prodID: true}, StackOwner{Name: "lagotto-prod", Key: prodID}},
+		// The delete guard (footprint.TaggedStack, libs#100) takes a
+		// stack-id tag alone for the stack it names, so lagotto reads it too.
+		{"a stack-id tag alone, unread", []map[string]string{{StackIDTag: prodID}}, nil, StackOwner{Name: "lagotto-prod", Key: prodID, Unread: true}},
+		{"a stack-id tag alone, gone", []map[string]string{{StackIDTag: prodID}}, StackStates{prodID: false}, StackOwner{}},
 	} {
 		if got := OwningStack(tc.tags, tc.states); got != tc.want {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
