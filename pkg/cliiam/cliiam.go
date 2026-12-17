@@ -239,10 +239,7 @@ const LeaseSentinelAction = "dynamodb:DeleteItem"
 // and nothing else (lagotto#363 review). `lagotto setup` names it when its
 // own caller lacks the lease.
 func LeaseSentinelCondition() string {
-	b, err := json.Marshal(leaseSentinel)
-	if err != nil {
-		panic(err) // a literal of strings
-	}
+	b, _ := json.Marshal(leaseSentinel) // maps of strings: it cannot fail
 	return string(b)
 }
 

@@ -33,9 +33,11 @@ type fakeDynamo struct {
 	// cancelledMeanwhile fails every UpdateItem's condition, as for a
 	// launch cancelled between the poller's read and its write.
 	cancelledMeanwhile bool
-	mu                 sync.Mutex
-	updates            []string
-	marks              int
+	// updateFails fails every UpdateItem outright.
+	updateFails bool
+	mu          sync.Mutex
+	updates     []string
+	marks       int
 }
 
 func (f *fakeDynamo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +68,11 @@ func (f *fakeDynamo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"Item":{"schedule_id":{"S":"o/sl-1"},"status":{"S":"`+status+`"},"region":{"S":"us-east-1"}}}`)
 	case "UpdateItem":
 		f.updates = append(f.updates, string(body))
+		if f.updateFails {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"__type":"com.amazonaws.dynamodb.v20120810#ValidationException","message":"boom"}`)
+			return
+		}
 		if f.cancelledMeanwhile {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"The conditional request failed"}`)
@@ -199,6 +206,16 @@ func TestScheduledFailureNotRecordedIsLogged(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "Scheduled launch o/sl-1 was cancelled or removed meanwhile — its failure is not recorded: refusing to fire") ||
 		strings.Contains(logs.String(), "warning: could not mark") {
+		t.Errorf("log: %s", logs.String())
+	}
+
+	// A write that fails is a warning, not a skip.
+	f = &fakeDynamo{denied: true, updateFails: true}
+	logs = installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); !errors.Is(err, idle.ErrLeaseUnavailable) {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(logs.String(), "warning: could not mark scheduled launch o/sl-1 failed") || strings.Contains(logs.String(), "not recorded") {
 		t.Errorf("log: %s", logs.String())
 	}
 }
