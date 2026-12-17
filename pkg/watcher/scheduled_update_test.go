@@ -35,7 +35,7 @@ func TestUpdateScheduledLaunchConfig(t *testing.T) {
 		t.Fatalf("after swap: %+v, %v", got, err)
 	}
 
-	if err := store.FailScheduledLaunch(ctx, sl.ScheduleID, "launch config refused: x"); err != nil {
+	if _, err := store.FailScheduledLaunch(ctx, sl.ScheduleID, "launch config refused: x"); err != nil {
 		t.Fatal(err)
 	}
 	all, err := store.ListScheduledLaunches(ctx)
@@ -54,11 +54,13 @@ func TestUpdateScheduledLaunchConfig(t *testing.T) {
 	}
 }
 
-// TestFailScheduledLaunchOnlyWhileToFire (lagotto#363 review): a launch is
-// marked failed only while it is still to fire. One cancelled, launched or
-// failed meanwhile keeps its status and reason, and one deleted or aged out
-// is not recreated; neither is an error.
-func TestFailScheduledLaunchOnlyWhileToFire(t *testing.T) {
+// TestFailScheduledLaunchUnlessCancelled (lagotto#363 reviews): a launch is
+// marked failed, with why, unless it was cancelled: one that already fired
+// is recorded, since a recurring (--cron) one is launched or failed and
+// still armed, and this firing's failure is the one its owner must see. A
+// cancelled launch keeps its status and reason, and one deleted or aged out
+// is not recreated; neither is an error, and neither is recorded.
+func TestFailScheduledLaunchUnlessCancelled(t *testing.T) {
 	env := testutil.SubstrateServer(t)
 	ctx := context.Background()
 	store := watcher.NewStore(env.AWSConfig, "sf-watches", "sf-history")
@@ -69,16 +71,17 @@ func TestFailScheduledLaunchOnlyWhileToFire(t *testing.T) {
 	for status, fails := range map[watcher.ScheduledLaunchStatus]bool{
 		watcher.ScheduledPending:   true,
 		watcher.ScheduledRetrying:  true,
+		watcher.ScheduledLaunched:  true,
+		watcher.ScheduledFailed:    true,
 		watcher.ScheduledCancelled: false,
-		watcher.ScheduledLaunched:  false,
-		watcher.ScheduledFailed:    false,
 	} {
 		id := "o/sl-" + string(status)
-		if err := store.PutScheduledLaunch(ctx, &watcher.ScheduledLaunch{ScheduleID: id, Status: status, Region: "us-east-1", LastError: "before"}); err != nil {
+		if err := store.PutScheduledLaunch(ctx, &watcher.ScheduledLaunch{ScheduleID: id, Status: status, Region: "us-east-1", CronExpr: "cron(0 9 * * ? *)", LastError: "before"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.FailScheduledLaunch(ctx, id, "refused"); err != nil {
-			t.Errorf("%s: %v", status, err)
+		recorded, err := store.FailScheduledLaunch(ctx, id, "refused")
+		if err != nil || recorded != fails {
+			t.Errorf("%s: recorded %t, %v; want %t", status, recorded, err, fails)
 		}
 		got, err := store.GetScheduledLaunch(ctx, id)
 		if err != nil || got == nil {
@@ -93,8 +96,8 @@ func TestFailScheduledLaunchOnlyWhileToFire(t *testing.T) {
 		}
 	}
 	// Deleted (or aged out): not recreated.
-	if err := store.FailScheduledLaunch(ctx, "o/sl-gone", "refused"); err != nil {
-		t.Errorf("a missing launch: %v", err)
+	if recorded, err := store.FailScheduledLaunch(ctx, "o/sl-gone", "refused"); err != nil || recorded {
+		t.Errorf("a missing launch: recorded %t, %v", recorded, err)
 	}
 	if got, err := store.GetScheduledLaunch(ctx, "o/sl-gone"); err != nil || got != nil {
 		t.Errorf("a missing launch was recreated: %+v, %v", got, err)

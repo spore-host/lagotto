@@ -174,19 +174,20 @@ func markGlobal(ctx context.Context, cfg aws.Config, owner, what string, errOut 
 // runs while it writes IAM, and its caller is an administrator's own
 // principal (often an SSO role), whose IAM lagotto does not manage. So the
 // refusal names exactly what the administrator's credentials need: the
-// lagotto-cli-user policy's lease grant (cliiam.LeaseActions and
-// cliiam.LeaseSentinelAction, on cliiam.LeaseTableARN), an administrator's
-// provisioning step.
+// lagotto-cli-user policy's lease grant (cliiam.LeaseActions on
+// cliiam.LeaseTableARN, and cliiam.LeaseSentinelAction there under
+// cliiam.LeaseSentinelCondition, the closing sentinel's key alone), an
+// administrator's provisioning step.
 func setupLeaseFix(ctx context.Context, cfg aws.Config) string {
 	acct, err := setupCallerAccount(ctx, cfg)
 	if err != nil || acct == "" {
 		acct = "<account-id>"
 	}
-	actions := append(append([]string(nil), cliiam.LeaseActions...), cliiam.LeaseSentinelAction)
 	return fmt.Sprintf("'lagotto setup' takes the lease itself before it changes anything, so it cannot grant it to you first: "+
-		"the administrator's credentials it runs with need %s on %s (the lease grant of the %s policy it writes). "+
-		"Add them, then run 'lagotto setup' again.",
-		strings.Join(actions, ", "), cliiam.LeaseTableARN(awsarn.PartitionOrAWS(cfg.Region), acct), cliiam.PolicyName)
+		"the administrator's credentials it runs with need %s on %s, and %s on it only for the closing sentinel's key, "+
+		"under the condition %s (the lease grant of the %s policy it writes). Add them, then run 'lagotto setup' again.",
+		strings.Join(cliiam.LeaseActions, ", "), cliiam.LeaseTableARN(awsarn.PartitionOrAWS(cfg.Region), acct),
+		cliiam.LeaseSentinelAction, cliiam.LeaseSentinelCondition(), cliiam.PolicyName)
 }
 
 func markGlobalWith(ctx context.Context, c *lifecycle.Client, what string, fix func() string, errOut io.Writer) (func(), error) {

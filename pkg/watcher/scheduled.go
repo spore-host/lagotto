@@ -155,34 +155,35 @@ func (s *Store) UpdateScheduledLaunchConfig(ctx context.Context, sl *ScheduledLa
 	return nil
 }
 
-// FailScheduledLaunch marks a launch failed and records why (#309), but only
-// while it is still to fire (pending, or retrying at a boundary): a launch
-// cancelled, launched or failed meanwhile keeps its status, and one deleted
-// or aged out is not recreated (lagotto#363 review). Either is no error:
-// there was nothing left to fail.
-func (s *Store) FailScheduledLaunch(ctx context.Context, id, reason string) error {
-	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+// FailScheduledLaunch marks a launch failed and records why (#309), unless
+// it was cancelled meanwhile: a cancelled launch keeps its status, and one
+// deleted or aged out is not recreated (lagotto#363 reviews). A launch that
+// already fired is recorded: a recurring (--cron) one is launched or failed
+// and still armed, and this firing's failure is the one its owner must see.
+// recorded is false, with no error, when it was not written: there was
+// nothing left to fail.
+func (s *Store) FailScheduledLaunch(ctx context.Context, id, reason string) (recorded bool, err error) {
+	_, err = s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:                &s.scheduledTable,
 		Key:                      map[string]types.AttributeValue{"schedule_id": &types.AttributeValueMemberS{Value: id}},
 		UpdateExpression:         aws.String("SET #s = :s, updated_at = :u, last_error = :e"),
-		ConditionExpression:      aws.String("attribute_exists(schedule_id) AND #s IN (:pending, :retrying)"),
+		ConditionExpression:      aws.String("attribute_exists(#s) AND #s <> :cancelled"),
 		ExpressionAttributeNames: map[string]string{"#s": "status"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":s":        &types.AttributeValueMemberS{Value: string(ScheduledFailed)},
-			":u":        &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)},
-			":e":        &types.AttributeValueMemberS{Value: reason},
-			":pending":  &types.AttributeValueMemberS{Value: string(ScheduledPending)},
-			":retrying": &types.AttributeValueMemberS{Value: string(ScheduledRetrying)},
+			":s":         &types.AttributeValueMemberS{Value: string(ScheduledFailed)},
+			":u":         &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)},
+			":e":         &types.AttributeValueMemberS{Value: reason},
+			":cancelled": &types.AttributeValueMemberS{Value: string(ScheduledCancelled)},
 		},
 	})
 	var ccf *types.ConditionalCheckFailedException
 	switch {
 	case errors.As(err, &ccf):
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("mark scheduled launch %s failed: %w", id, err)
+		return false, fmt.Errorf("mark scheduled launch %s failed: %w", id, err)
 	}
-	return nil
+	return true, nil
 }
 
 // ListScheduledLaunches returns every scheduled-launch record, reading every

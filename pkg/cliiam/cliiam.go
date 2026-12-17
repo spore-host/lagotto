@@ -230,7 +230,21 @@ var LeaseActions = []string{
 }
 
 // LeaseSentinelAction is the TeardownLeaseSentinel statement's one action.
+// A creator's mark needs it only to clear a stale closing sentinel, so the
+// statement allows it on that key alone (LeaseSentinelCondition).
 const LeaseSentinelAction = "dynamodb:DeleteItem"
+
+// LeaseSentinelCondition is the TeardownLeaseSentinel statement's condition,
+// as the policy carries it: dynamodb:LeadingKeys the closing sentinel's key
+// and nothing else (lagotto#363 review). `lagotto setup` names it when its
+// own caller lacks the lease.
+func LeaseSentinelCondition() string {
+	b, err := json.Marshal(leaseSentinel)
+	if err != nil {
+		panic(err) // a literal of strings
+	}
+	return string(b)
+}
 
 // LeaseTableARN is the lease grant's resource: the spore-host-lifecycle table
 // of every region in partition (runtimeiam.RegionalARN).

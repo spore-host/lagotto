@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -25,10 +26,16 @@ import (
 type fakeDynamo struct {
 	denied bool
 	// status is the scheduled launch's; "" is pending.
-	status  string
-	mu      sync.Mutex
-	updates []string
-	marks   int
+	status string
+	// records, when set, are the scheduled launches by key, each an item in
+	// DynamoDB JSON; GetItem answers from them (another key: no item).
+	records map[string]string
+	// cancelledMeanwhile fails every UpdateItem's condition, as for a
+	// launch cancelled between the poller's read and its write.
+	cancelledMeanwhile bool
+	mu                 sync.Mutex
+	updates            []string
+	marks              int
 }
 
 func (f *fakeDynamo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -38,6 +45,20 @@ func (f *fakeDynamo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch op := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), "DynamoDB_20120810."); op {
 	case "GetItem":
+		if f.records != nil {
+			var in struct {
+				Key struct {
+					ID struct{ S string } `json:"schedule_id"`
+				}
+			}
+			_ = json.Unmarshal(body, &in)
+			if item, ok := f.records[in.Key.ID.S]; ok {
+				_, _ = io.WriteString(w, `{"Item":`+item+`}`)
+			} else {
+				_, _ = io.WriteString(w, `{}`)
+			}
+			return
+		}
 		status := f.status
 		if status == "" {
 			status = "pending"
@@ -45,6 +66,11 @@ func (f *fakeDynamo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"Item":{"schedule_id":{"S":"o/sl-1"},"status":{"S":"`+status+`"},"region":{"S":"us-east-1"}}}`)
 	case "UpdateItem":
 		f.updates = append(f.updates, string(body))
+		if f.cancelledMeanwhile {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"The conditional request failed"}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{}`)
 	case "TransactWriteItems":
 		f.marks++
@@ -134,6 +160,45 @@ func TestCancelledScheduledLaunchIsLeftAlone(t *testing.T) {
 		t.Errorf("a cancelled launch was marked (%d) or written (%v)", f.marks, f.updates)
 	}
 	if !strings.Contains(logs.String(), "was cancelled — not launching") {
+		t.Errorf("log: %s", logs.String())
+	}
+}
+
+// TestScheduledLaunchFailureIsOnTheMovedRecord (lagotto#363 review): a
+// schedule armed before `lagotto setup` moved its record still fires with
+// the legacy ID, whose key holds only a marker naming the new record
+// (GetScheduledLaunch follows it). Its failure, refused for the lease or
+// failed at launch, is recorded on the record read, never on the marker.
+func TestScheduledLaunchFailureIsOnTheMovedRecord(t *testing.T) {
+	records := map[string]string{
+		"sl-1":   `{"schedule_id":{"S":"sl-1"},"status":{"S":"pending"},"moved_to":{"S":"o/sl-1"}}`,
+		"o/sl-1": `{"schedule_id":{"S":"o/sl-1"},"status":{"S":"pending"},"region":{"S":"us-east-1"},"legacy_id":{"S":"sl-1"}}`,
+	}
+	for _, denied := range []bool{true, false} {
+		f := &fakeDynamo{denied: denied, records: records}
+		installPoller(t, f)
+		err := handleScheduledLaunch(context.Background(), "sl-1")
+		if err == nil || errors.Is(err, idle.ErrLeaseUnavailable) != denied {
+			t.Errorf("denied=%t: err = %v", denied, err)
+		}
+		if len(f.updates) != 1 || !strings.Contains(f.updates[0], `"schedule_id":{"S":"o/sl-1"}`) || !strings.Contains(f.updates[0], `"S":"failed"`) {
+			t.Errorf("denied=%t: the failure is not on the moved record: %v", denied, f.updates)
+		}
+	}
+}
+
+// TestScheduledFailureNotRecordedIsLogged (lagotto#363 review): a launch
+// cancelled between the poller's read and its write keeps its status
+// (FailScheduledLaunch's condition), and the poller says it did not record
+// the failure, and why it failed.
+func TestScheduledFailureNotRecordedIsLogged(t *testing.T) {
+	f := &fakeDynamo{denied: true, cancelledMeanwhile: true}
+	logs := installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); !errors.Is(err, idle.ErrLeaseUnavailable) {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(logs.String(), "Scheduled launch o/sl-1 was cancelled or removed meanwhile — its failure is not recorded: refusing to fire") ||
+		strings.Contains(logs.String(), "warning: could not mark") {
 		t.Errorf("log: %s", logs.String())
 	}
 }

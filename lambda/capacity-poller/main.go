@@ -242,9 +242,7 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		if errors.Is(err, idle.ErrLeaseUnavailable) {
 			// It stays refused until an administrator's setup: keep why on
 			// the record (#309), as for any launch refused at fire time.
-			if uerr := store.FailScheduledLaunch(ctx, id, err.Error()); uerr != nil {
-				log.Printf("warning: could not mark scheduled launch %s failed: %v", id, uerr)
-			}
+			recordScheduledFailure(ctx, sl, err.Error())
 		}
 		return err
 	}
@@ -252,8 +250,8 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 	outcome, instanceID, lerr := spawner.RunScheduled(ctx, sl)
 	switch outcome {
 	case watcher.OutcomeLaunched:
-		if uerr := store.UpdateScheduledLaunchStatus(ctx, id, watcher.ScheduledLaunched, instanceID); uerr != nil {
-			log.Printf("warning: launched %s but could not record it on scheduled launch %s: %v", instanceID, id, uerr)
+		if uerr := store.UpdateScheduledLaunchStatus(ctx, sl.ScheduleID, watcher.ScheduledLaunched, instanceID); uerr != nil {
+			log.Printf("warning: launched %s but could not record it on scheduled launch %s: %v", instanceID, sl.ScheduleID, uerr)
 		}
 		log.Printf("Scheduled launch %s launched instance %s", id, instanceID)
 		return nil
@@ -271,11 +269,23 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		// The reason is kept on the record (#309), so the owner can read it with
 		// 'lagotto update'/'cancel' or an administrator with 'lagotto doctor',
 		// rather than only in this log. A scheduled launch has no notify channel.
-		reason := scheduledFailureReason(sl, lerr)
-		if uerr := store.FailScheduledLaunch(ctx, id, reason); uerr != nil {
-			log.Printf("warning: could not mark scheduled launch %s failed: %v", id, uerr)
-		}
+		recordScheduledFailure(ctx, sl, scheduledFailureReason(sl, lerr))
 		return fmt.Errorf("scheduled launch %s: %w", id, lerr)
+	}
+}
+
+// recordScheduledFailure keeps why a scheduled launch failed on its record
+// (#309). It writes the record GetScheduledLaunch read, sl.ScheduleID: a
+// legacy ID's record that `lagotto setup` moved is only a marker naming the
+// new one (lagotto#363 review). A launch cancelled, deleted or aged out
+// meanwhile is not written.
+func recordScheduledFailure(ctx context.Context, sl *watcher.ScheduledLaunch, reason string) {
+	recorded, err := store.FailScheduledLaunch(ctx, sl.ScheduleID, reason)
+	switch {
+	case err != nil:
+		log.Printf("warning: could not mark scheduled launch %s failed: %v", sl.ScheduleID, err)
+	case !recorded:
+		log.Printf("Scheduled launch %s was cancelled or removed meanwhile — its failure is not recorded: %s", sl.ScheduleID, reason)
 	}
 }
 

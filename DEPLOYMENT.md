@@ -1003,21 +1003,39 @@ credentials it runs with need these actions on
 - `dynamodb:DescribeTable`
 - `dynamodb:TagResource`
 - `dynamodb:UpdateItem`
-- `dynamodb:DeleteItem`
 
-That is the same lease grant `lagotto-cli-user` carries. An administrator's
+and `dynamodb:DeleteItem` on the same table for the closing sentinel's key
+(`table#closing`) only, which a mark deletes when a crashed teardown left it
+stale. In a policy that is this condition on the `DeleteItem` statement:
+
+```json
+"Condition": {
+  "ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["table#closing"]},
+  "Null": {"dynamodb:LeadingKeys": "false"}
+}
+```
+
+That is the lease grant `lagotto-cli-user` carries, in its `TeardownLease` and
+`TeardownLeaseSentinel` statements. A `DeleteItem` on the whole table is more
+than it needs. An administrator's
 usual credentials (`AdministratorAccess`) have it. A narrower setup role needs
 it added, which is an administrator's provisioning step, and setup's refusal
-names the actions and the account's ARN.
+names the actions, the account's ARN and the `DeleteItem` condition.
 
 **The poller's refusal.** A scheduled launch whose mark is refused launches
 nothing. The poller logs `refusing to fire scheduled launch <id>: ... An
 administrator's 'lagotto setup' writes the poller role's lagotto-runtime-policy,
 which grants it ('lagotto deploy' does not write that policy).` and keeps the
 same text on the launch's record (status `failed`), where its owner reads it.
-The record is written only while the launch is still pending or retrying. A
-launch cancelled meanwhile is left as it is, and is not even marked. A record
-deleted or aged out is not recreated.
+The record is written unless the launch was cancelled: a recurring
+(`--cron`) launch that already fired, `launched` or `failed` and still
+armed, records this firing's failure. A launch cancelled before it fires is
+left as it is, and is not even marked; one cancelled between the poller's
+read and its write keeps its status, and the poller logs `Scheduled launch
+<id> was cancelled or removed meanwhile — its failure is not recorded: ...`.
+A record deleted or aged out is not recreated. A schedule armed before
+`lagotto setup` moved its record fires with the old ID, and the outcome is
+written to the moved record, never to the marker the old ID keeps.
 
 ### What stays
 

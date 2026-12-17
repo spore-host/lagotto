@@ -83,7 +83,8 @@ func TestMarkGlobal(t *testing.T) {
 		}
 		wants := []string{"refusing to set up lagotto's IAM", "Nothing was created", "lagotto#363",
 			"'lagotto setup' takes the lease itself before it changes anything", tc.arn, "then run 'lagotto setup' again"}
-		wants = append(append(wants, cliiam.LeaseActions...), cliiam.LeaseSentinelAction)
+		wants = append(append(wants, cliiam.LeaseActions...), cliiam.LeaseSentinelAction+" on it only for the closing sentinel's key, under the condition "+
+			`{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["`+lifecycle.SentinelKey+`"]},"Null":{"dynamodb:LeadingKeys":"false"}}`)
 		for _, want := range wants {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: setup's refusal lacks %q: %v", tc.region, want, err)

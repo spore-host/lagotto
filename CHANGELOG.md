@@ -25,15 +25,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy and the poller role's `lagotto-runtime-policy`, which grant the
   lease; `lagotto deploy` writes neither. `setup` marks before it changes
   anything, so its own credentials need the lease grant: its refusal names
-  the six `dynamodb:` actions on
-  `arn:<partition>:dynamodb:*:<account>:table/spore-host-lifecycle`. A
-  refused scheduled launch keeps the refusal on its record (`failed`). A
-  launch `lagotto cancel` cancelled is no longer marked or written when its
-  schedule still fires, and any launch's failure is recorded only while it
-  is still pending or retrying: one cancelled, launched or failed meanwhile
-  keeps its status, and a record deleted or aged out is not recreated. Any
-  other failure to mark refuses, as before, after retries. DEPLOYMENT.md
-  records the decision.
+  the five `dynamodb:` actions on
+  `arn:<partition>:dynamodb:*:<account>:table/spore-host-lifecycle`, and
+  `dynamodb:DeleteItem` there for the closing sentinel's key only, with the
+  `dynamodb:LeadingKeys` condition `lagotto-cli-user` carries. A refused
+  scheduled launch keeps the refusal on its record (`failed`). A launch
+  `lagotto cancel` cancelled is no longer marked or written when its
+  schedule still fires, and a scheduled launch's failure is recorded unless
+  it was cancelled meanwhile: a cancelled launch keeps its status, a record
+  deleted or aged out is not recreated, and the poller logs that it did not
+  record the failure; a recurring (`--cron`) launch that already fired is
+  recorded, as before. A launch fired with the ID its record had before
+  `lagotto setup` moved it (a schedule armed before the move) now records
+  its failure, or its launch, on the moved record, not on the marker the
+  old ID keeps. Any other failure to mark refuses, as before, after
+  retries. DEPLOYMENT.md records the decision.
 
 ### Fixed
 
