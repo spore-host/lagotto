@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	fp "github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 
@@ -101,6 +102,19 @@ type AccountWideConfig struct {
 	// do not block. Its poller and jobs still do.
 	Excluding string
 
+	// Forecast, in report mode, reports the plan as it stands once the
+	// pollers have removed their regions (lagotto#344). A region whose
+	// poller will remove it (its function lagotto's, its rate schedule
+	// ENABLED, no one-shot job pending, the region idle and its item not in
+	// use) is pending, not a blocker (AccountWideResult.Pending), and the
+	// outcome is AccountWideWouldAfterPollers. Without it the last mile's
+	// report never shows the plan: in report mode no poller removes its
+	// region, and each poller's report restarts its grace (Lease.Release),
+	// so idle regions whose graces end hours apart are never past them at
+	// once. The last mile sets it; `teardown --iam-roles`' check, which
+	// needs every poller gone, does not. Reap mode ignores it.
+	Forecast bool
+
 	// sequential reads the regions one at a time (the model check's
 	// scheduler needs one step at a time per actor).
 	sequential bool
@@ -118,6 +132,10 @@ func (c AccountWideConfig) withDefaults() AccountWideConfig {
 	}
 	return c
 }
+
+// forecast reports whether this run reports the plan as it stands once the
+// pollers have removed their regions (Forecast, report mode only).
+func (c AccountWideConfig) forecast() bool { return c.Forecast && !c.Reap }
 
 func (c AccountWideConfig) label() string {
 	if c.Reap {
@@ -161,6 +179,10 @@ const (
 	AccountWideWaiting AccountWideOutcome = "waiting"
 	// AccountWideWould: report mode: the resources would go now.
 	AccountWideWould AccountWideOutcome = "would-remove"
+	// AccountWideWouldAfterPollers: report mode with Forecast: the
+	// resources would go once the pollers of the regions in Pending have
+	// removed those regions, and nothing else blocks (lagotto#344).
+	AccountWideWouldAfterPollers AccountWideOutcome = "would-remove-after-pollers"
 	// AccountWideRemoved: reap mode removed them, and the global item.
 	AccountWideRemoved AccountWideOutcome = "removed"
 	// AccountWideHeld: reap mode stopped partway; the global lease is left
@@ -187,6 +209,9 @@ type AccountWideResult struct {
 	Err    error
 	// ReadFailed: a blocker is a read that failed, not something in use.
 	ReadFailed bool
+	// Pending (AccountWideWouldAfterPollers) are the regions whose pollers
+	// remove them first, and when: one line each.
+	Pending []string
 	// Kept are the account-wide resources the run leaves, and why:
 	// lagotto-cli-user while something is attached to it, what is not
 	// lagotto's to delete, and what an active resource depends on.
@@ -205,6 +230,9 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		line := fmt.Sprintf("account-wide %s outcome=%s why=%q", cfg.label(), r.Outcome, r.Why)
 		if len(r.Blockers) > 0 {
 			line += fmt.Sprintf(" blockers=%q", strings.Join(r.Blockers, "; "))
+		}
+		if len(r.Pending) > 0 {
+			line += fmt.Sprintf(" pending=%q", strings.Join(r.Pending, "; "))
 		}
 		if r.Err != nil {
 			line += fmt.Sprintf(" error=%q", r.Err.Error())
@@ -262,7 +290,7 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	if err != nil {
 		return log(AccountWideResult{Outcome: AccountWideFailed, Why: "could not read the footprint", Err: err})
 	}
-	blockers, dead := accountWideBlockers(ctx, cfg, d, facts)
+	blockers, dead, pending := accountWideBlockers(ctx, cfg, d, facts)
 	planned, kept := accountWideResources(facts, cfg)
 	if len(planned) == 0 && !gok && len(dead) == 0 && len(blockers) == 0 {
 		if cfg.Reap {
@@ -309,6 +337,15 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		}
 		plan, res, deps, err := accountWidePlan(ctx, cfg, d, facts, planned, nil)
 		kept = append(kept, deps...)
+		if len(pending) > 0 {
+			// The plan from this footprint is the one reap mode makes once
+			// those pollers have run: an idle region's resources are not
+			// active, so they keep nothing account-wide (inventory.Classify),
+			// and what a poller leaves of its region (the lagotto-teardown
+			// group) needs nothing account-wide.
+			return log(AccountWideResult{Outcome: AccountWideWouldAfterPollers, Why: "nothing else needs them: they go once the pollers have removed their regions",
+				Pending: pending, Plan: plan, Result: res, Err: err})
+		}
 		return log(AccountWideResult{Outcome: AccountWideWould, Why: "nothing needs them", Plan: plan, Result: res, Err: err})
 	}
 
@@ -377,7 +414,7 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		return suspend("could not read the footprint under the global lease", err, nil, nil)
 	}
 	_, kept = accountWideResources(facts, cfg)
-	if blockers, dead = accountWideBlockers(ctx, cfg, d, facts); len(blockers) > 0 {
+	if blockers, dead, _ = accountWideBlockers(ctx, cfg, d, facts); len(blockers) > 0 {
 		// Something appeared since: the lease goes back.
 		r := giveBack(blockedResult("the account-wide resources are needed again", blockers))
 		return r
@@ -611,9 +648,11 @@ func itemBlockers(lc *lifecycle.Client, checks []regionCheck) []blocker {
 }
 
 // accountWideBlockers says what in facts blocks the account-wide teardown,
-// and which regions hold only a dead lifecycle item (its lease stale, or
-// IDLE, with nothing of lagotto's left there).
-func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, facts inventory.Facts) (blockers []blocker, dead []deadItem) {
+// which regions hold only a dead lifecycle item (its lease stale, or IDLE,
+// with nothing of lagotto's left there), and, for a forecast
+// (AccountWideConfig.Forecast), which regions' pollers remove them first
+// instead of blocking.
+func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, facts inventory.Facts) (blockers []blocker, dead []deadItem, pending []string) {
 	if !facts.AllRegions || facts.AccountIncomplete {
 		blockers = append(blockers, unreadable("the footprint could not be read in full"))
 	}
@@ -627,6 +666,7 @@ func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	for i := range facts.Regions {
 		r, c := &facts.Regions[i], checks[i]
 		var b []blocker
+		waits := false                    // a forecast's pending region: its poller removes it
 		ours := r.Region == cfg.Excluding // its item and resources are the caller's to remove
 		switch {
 		case ours:
@@ -645,6 +685,14 @@ func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWi
 				// deploy --teardown) that did not finish.
 				b = append(b, inUse(fmt.Sprintf("%s: a poller function with no rate schedule and no teardown job (a deploy that did not finish); "+
 					"run 'lagotto deploy --region %s' again, or 'lagotto deploy --teardown --region %s'", r.Region, r.Region, r.Region)))
+			} else if !hasTeardownJob(r) && !pollerScheduleEnabled(r) {
+				// It never runs, so it never removes its region (lagotto#348).
+				b = append(b, inUse(fmt.Sprintf("%s: a poller is deployed, but its rate schedule is DISABLED, so it never runs and never removes its region; "+
+					"arm a watch there (which switches it on), or run 'lagotto deploy --teardown --region %s'", r.Region, r.Region)))
+			} else if cfg.forecast() && !ours && len(b) == 0 && !hasTeardownJob(r) && c.itemErr == nil &&
+				len(itemBlockers(d.Lifecycle, []regionCheck{c})) == 0 {
+				waits = true
+				pending = append(pending, r.Region+": "+pollerPending(d.Lifecycle, r.Function, c, cfg.Now()))
 			} else {
 				b = append(b, inUse(r.Region+": a poller is deployed"+pollerGrace(d.Lifecycle, r.Function, c, cfg.Now())))
 			}
@@ -654,7 +702,7 @@ func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWi
 				b = append(b, inUse(r.Region+": one-shot job "+s.Name+" is pending"))
 			}
 		}
-		if !ours && c.hasItm && c.itemErr == nil && len(b) == 0 && len(itemBlockers(d.Lifecycle, []regionCheck{c})) == 0 {
+		if !ours && !waits && c.hasItm && c.itemErr == nil && len(b) == 0 && len(itemBlockers(d.Lifecycle, []regionCheck{c})) == 0 {
 			// No poller is left to carry it on: dead. What else of lagotto's
 			// is left there (a teardown that stopped partway) needs nothing
 			// account-wide; 'lagotto teardown --plan' removes it.
@@ -666,19 +714,42 @@ func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		}
 		blockers = append(blockers, b...)
 	}
-	return sortBlockers(blockers), dead
+	sort.Strings(pending)
+	return sortBlockers(blockers), dead, pending
 }
 
 // pollerGrace says when a region's poller removes its region: its own idle
 // grace (LAGOTTO_IDLE_GRACE on the function, else DefaultGrace), and how long
 // the region has been idle, per its item.
 func pollerGrace(lc *lifecycle.Client, fn *inventory.Item, c regionCheck, now time.Time) string {
-	grace, _ := GraceFrom(func(string) string { return fn.IdleGrace })
+	grace, idleFor := pollerIdle(lc, fn, c, now)
 	out := fmt.Sprintf(" (it removes its region once idle for %s", grace)
-	if c.hasItm && c.item.State == lifecycle.StateIdle && !c.item.IdleSince.IsZero() && !lc.InUse(c.item, CreatorMarkBound) {
-		out += fmt.Sprintf("; idle for %s", c.item.IdleFor(now).Round(time.Minute))
+	if idleFor != "" {
+		out += "; idle for " + idleFor
 	}
 	return out + ")"
+}
+
+// pollerPending is a forecast's line for a region its poller removes first
+// (lagotto#344): when, as pollerGrace says it. An item that is not IDLE (a
+// report-mode poller's report gives its lease back ACTIVE, which restarts
+// the grace; or the poller has not run yet) has no idle time to give.
+func pollerPending(lc *lifecycle.Client, fn *inventory.Item, c regionCheck, now time.Time) string {
+	grace, idleFor := pollerIdle(lc, fn, c, now)
+	if idleFor == "" {
+		return fmt.Sprintf("its poller would remove the region once idle for %s (its idle time starts at its next run)", grace)
+	}
+	return fmt.Sprintf("its poller would remove the region once idle for %s (idle for %s)", grace, idleFor)
+}
+
+// pollerIdle is a region's poller's grace, and how long the region has been
+// idle per its item ("" when its item is not IDLE, or is in use).
+func pollerIdle(lc *lifecycle.Client, fn *inventory.Item, c regionCheck, now time.Time) (time.Duration, string) {
+	grace, _ := GraceFrom(func(string) string { return fn.IdleGrace })
+	if c.hasItm && c.item.State == lifecycle.StateIdle && !c.item.IdleSince.IsZero() && !lc.InUse(c.item, CreatorMarkBound) {
+		return grace, c.item.IdleFor(now).Round(time.Minute).String()
+	}
+	return grace, ""
 }
 
 // unremovable reports whether the function arn, per live, is one lagotto
@@ -700,6 +771,17 @@ func unremovable(live *fp.Report, arn string) (string, bool) {
 func hasPollerSchedule(r *inventory.Region) bool {
 	for _, s := range r.Schedules {
 		if s.Name == deploy.PollerScheduleName && s.Group != runtimeiam.TeardownScheduleGroup {
+			return true
+		}
+	}
+	return false
+}
+
+// pollerScheduleEnabled reports whether r has the poller's rate schedule,
+// ENABLED: a poller that runs (lagotto#348).
+func pollerScheduleEnabled(r *inventory.Region) bool {
+	for _, s := range r.Schedules {
+		if s.Name == deploy.PollerScheduleName && s.Group != runtimeiam.TeardownScheduleGroup && s.State == string(schedulertypes.ScheduleStateEnabled) {
 			return true
 		}
 	}

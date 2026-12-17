@@ -46,6 +46,13 @@ package idle
 //     every lifecycle table.
 //   - Report mode deletes nothing, and the CLI's report run writes nothing
 //     at all.
+//   - Report-mode LIVENESS (lagotto#344): once the actors are done and every
+//     region is idle (no watch, no live lease), the last mile's report (a
+//     forecast) shows the account-wide plan: "would-remove", or
+//     "would-remove-after-pollers" with each region whose poller removes it
+//     first, or "nothing". In report mode no poller removes its region, and
+//     its report restarts its grace, so idle regions are never all past their
+//     graces at once.
 //
 // Not modelled: IAM permissions other than the poller role's own (a poller
 // whose role is gone cannot run), and Lambda's log delivery recreating a log
@@ -440,8 +447,8 @@ type regionSpec struct {
 	// the rate schedule is ENABLED (a watch armed it) rather than DISABLED
 	// (as deploy creates it: lagotto#348).
 	deployed, enabled bool
-	// item: "absent", "idle" (25 h), "active", "stale" (a teardown whose
-	// holder died).
+	// item: "absent", "idle" (25 h), "idling" (3 h: lagotto#344),
+	// "active", "stale" (a teardown whose holder died).
 	item string
 	// jobs are one-shot jobs an earlier run left, due 30 min in.
 	jobs []string
@@ -505,6 +512,10 @@ func newMWorld(reap bool, global globalSpec, specs ...regionSpec) *mworld {
 			must(m.client("watch --local").MarkActive(ctx, Tool, s.name))
 		case "idle":
 			at(-25*time.Hour, func() { _, _, err := poller.Observe(ctx, Tool, s.name, false); must(err) })
+		case "idling":
+			// 3 h into its grace: its graces end hours apart from an "idle"
+			// region's (lagotto#344).
+			at(-3*time.Hour, func() { _, _, err := poller.Observe(ctx, Tool, s.name, false); must(err) })
 		case "stale", "teardown":
 			at(-25*time.Hour, func() { _, _, err := poller.Observe(ctx, Tool, s.name, false); must(err) })
 			d := -21 * time.Minute
@@ -732,9 +743,10 @@ func (m *mworld) deps(r string) Deps {
 	return Deps{Lifecycle: m.client(PollerOwner(r)), Source: m.src, Scheduler: mScheduler{m, r}, Deleters: m.deleters()}
 }
 
-// awRun is one CLI account-wide teardown as owner.
-func (m *mworld) awRun(ctx context.Context, owner string, reap bool, grace time.Duration) AccountWideResult {
-	return TearDownAccountWide(ctx, AccountWideConfig{AccountID: acct, Owner: owner, Reap: reap, Grace: grace, Now: m.clock, Logf: m.logf,
+// awRun is one CLI account-wide teardown as owner; forecast is the last
+// mile's report (AccountWideConfig.Forecast).
+func (m *mworld) awRun(ctx context.Context, owner string, reap, forecast bool, grace time.Duration) AccountWideResult {
+	return TearDownAccountWide(ctx, AccountWideConfig{AccountID: acct, Owner: owner, Reap: reap, Forecast: forecast, Grace: grace, Now: m.clock, Logf: m.logf,
 		sequential: true,
 		Sleep:      func(ctx context.Context, _ time.Duration) error { park(ctx, "sleep"); return nil }},
 		AccountWideDeps{Lifecycle: m.client(owner), Source: m.src, Deleters: m.deleters()})
@@ -1115,7 +1127,9 @@ func (m *mworld) cli(owner string, grace time.Duration) *actor {
 		m.mu.Lock()
 		m.failedRuns[owner] = true // until it ends without a failure (a crash is one)
 		m.mu.Unlock()
-		r := m.awRun(ctx, owner, m.reap, grace)
+		// A run with a grace is a last mile, whose report is a forecast
+		// (lagotto#344); one without is `teardown --iam-roles` or `--plan`.
+		r := m.awRun(ctx, owner, m.reap, !m.reap && grace > 0, grace)
 		// A re-check's refusal stops the run: no delete after it; and a run
 		// that had deleted something is suspended, not released (lagotto#351
 		// ninth review).
@@ -1708,11 +1722,38 @@ func (m *mworld) roleWhileFunction(when string) {
 	}
 }
 
+// reportLiveness is report mode's LIVENESS (lagotto#344): with the actors
+// done and the watches ended, a last mile's report, 21 min on (a lease a
+// crashed or failed run left goes stale), shows the account-wide plan once
+// every region is idle. A region still in use (a live lease, a creator's
+// mark) is not idle, and is not checked.
+func (m *mworld) reportLiveness(ctx context.Context) {
+	for _, r := range m.allRegions() {
+		m.src.Update(r, func(x *inventory.Region) { x.ActiveWatches = 0 })
+	}
+	m.advance(21 * time.Minute)
+	for _, scope := range append(m.allRegions(), lifecycle.ScopeGlobal) {
+		if it, ok := m.item(scope); ok && m.client("model").InUse(it, CreatorMarkBound) {
+			return
+		}
+	}
+	m.mu.Lock()
+	m.outside = "cli final forecast"
+	m.mu.Unlock()
+	switch res := m.awRun(ctx, "cli final forecast", false, true, 0); res.Outcome {
+	case AccountWideWould, AccountWideWouldAfterPollers, AccountWideNothing:
+	default:
+		m.violate("lagotto#344: report mode, every region idle, but the last mile's report shows no account-wide plan (%s: %s) [%s]",
+			res.Outcome, accountWideWhyModel(res), m.snapshot())
+	}
+}
+
 // finish runs the checks of one terminal state: report mode, or the drain,
 // LIVENESS and the final CLI runs.
 func (m *mworld) finish() {
 	ctx := context.Background()
 	if !m.reap {
+		m.reportLiveness(ctx)
 		m.mu.Lock()
 		deletes, writes := m.deletes, 0
 		for name, n := range m.writesBy {
@@ -1821,10 +1862,10 @@ func (m *mworld) finish() {
 	m.mu.Lock()
 	m.outside = "cli final"
 	m.mu.Unlock()
-	res := m.awRun(ctx, "cli final", true, 0)
+	res := m.awRun(ctx, "cli final", true, false, 0)
 	if res.Outcome != AccountWideRemoved && res.Outcome != AccountWideNothing {
 		m.advance(21 * time.Minute) // a lease a crashed or failed run left goes stale
-		res = m.awRun(ctx, "cli final", true, 0)
+		res = m.awRun(ctx, "cli final", true, false, 0)
 	}
 	a := m.account()
 	_, global := m.item(lifecycle.ScopeGlobal)
@@ -2030,6 +2071,14 @@ func modelScenarios(long bool) []scenario {
 			actors: acts(func(m *mworld) *actor { return m.deployTeardownActor(mA) }, tick(mA)), maxPreempt: p, maxFail: 1, kinds: k},
 		scenario{name: "the CLI's report run", specs: []regionSpec{empty(mA)}, global: "idle",
 			actors: acts(cli("cli", 0), cli("cli last mile", DefaultGrace)), maxPreempt: p, maxFail: 1, kinds: k},
+		// lagotto#344: two idle regions whose graces end hours apart, their
+		// pollers and a last mile, all in report mode. mA's run reports and
+		// gives its lease back (which restarts its grace); mB's only
+		// observes. The last mile's report still shows the plan, with both
+		// pending, and writes nothing; reportLiveness checks it once more.
+		scenario{name: "staggered idle regions, their pollers and the last mile, in report mode (lagotto#344)", global: "idle",
+			specs:  []regionSpec{idle(mA), {name: mB, deployed: true, enabled: true, item: "idling"}},
+			actors: acts(tick(mA), tick(mB), cli("cli last mile", DefaultGrace)), maxPreempt: p, maxCrash: 1, maxFail: 1, kinds: k},
 	)
 	return out
 }

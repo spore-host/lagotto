@@ -158,11 +158,14 @@ func checkAccountWide(ctx context.Context, cfg aws.Config, account, region strin
 // lastMileAccountWide is the last mile's account-wide teardown, after
 // lastmile.Run, in whatever time the budget has left (ctx's deadline). In
 // report mode it reads through the last mile's read-only lifecycle client
-// and the footprint lastmile.Run read (live), and writes nothing.
+// and the footprint lastmile.Run read (live), and writes nothing. Its report
+// is a forecast (lagotto#344): a region whose poller will remove it does not
+// block it, so it shows the plan reap mode makes once those pollers have
+// run (outcome would-remove-after-pollers, and which regions they are).
 func lastMileAccountWide(ctx context.Context, mode lastmile.Mode, cfg aws.Config, account string, regions []string,
 	lc *lifecycle.Client, live *lastMileFootprint, logf func(string, ...any)) idle.AccountWideResult {
 	acfg := idle.AccountWideConfig{AccountID: account, Grace: idle.DefaultGrace, Options: footprintOptions(), Now: lastMileNow,
-		Logf: func(f string, a ...any) { logf("lastmile: "+f, a...) }}
+		Forecast: true, Logf: func(f string, a ...any) { logf("lastmile: "+f, a...) }}
 	deps := idle.AccountWideDeps{Lifecycle: lc, Regions: regions, Gather: live.factsOf}
 	if mode == lastmile.ModeReap && lastMileAccountWideReap {
 		owner := runOwner(lastMileOwner)

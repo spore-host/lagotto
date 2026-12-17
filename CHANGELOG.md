@@ -40,6 +40,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The last mile's own lines (`lastmile: ...`): a poller's live lock (its
     maintenance of leftover one-shot jobs) is reported as a lock, not as a
     teardown in progress.
+- **The last mile's account-wide report shows the plan in report mode**
+  (#344). It waited for every region's poller to be gone, but in report mode
+  no poller removes its region, and each poller's report gives its lease back
+  ACTIVE, which restarts that region's grace: idle regions whose graces end
+  hours apart were never all past them at once, so on every run the report
+  read `outcome=blocked` with `<region>: a poller is deployed` and never showed
+  what would go. Its report is now a forecast: a region whose poller will
+  remove it (lagotto's function, its rate schedule ENABLED, no job pending,
+  nothing in use there, its lifecycle item not in use) is pending, not a
+  blocker, and the run reports the plan reap mode makes once those pollers
+  have run, as `outcome=would-remove-after-pollers` with a `pending=` list of
+  the regions and how long each has been idle, after the per-resource
+  `outcome=would-delete` rows. It writes nothing, as before. A poller whose
+  rate schedule is DISABLED, which never runs, now blocks with a blocker of
+  its own that says so, in either mode. Reap mode and `lagotto teardown
+  --iam-roles` are unchanged: they go ahead only once no poller is left.
 
 ### Security
 
