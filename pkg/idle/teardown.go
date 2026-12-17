@@ -104,15 +104,6 @@ func ReadVerdict(ctx context.Context, rs inventory.RegionSource, region string, 
 	return Verdict{Region: region, Active: r.Active(), Reasons: r.ActiveReasons(), Warnings: warnings}
 }
 
-// PollerReap is the mode this release's poller runs its idle teardown in
-// (lambda/capacity-poller's reapIdle): false, report mode, which deletes
-// nothing (Config.Reap). lagotto#328 turns it on, after the report has been
-// read on real accounts. The CLI reads it too: while this release's poller,
-// or its last mile, deletes, a creator that cannot mark its lease refuses
-// (lagotto#363). A constant on purpose: no environment variable or flag
-// turns deletion on in this release.
-const PollerReap = false
-
 // Config is one region's idle teardown.
 type Config struct {
 	Region, AccountID string

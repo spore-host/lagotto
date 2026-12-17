@@ -17,6 +17,7 @@ import (
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 
+	"github.com/spore-host/lagotto/pkg/cliiam"
 	"github.com/spore-host/lagotto/pkg/idle"
 	"github.com/spore-host/lagotto/pkg/inventory"
 	"github.com/spore-host/lagotto/pkg/inventory/inventorytest"
@@ -54,28 +55,43 @@ func TestMarkGlobal(t *testing.T) {
 		t.Errorf("a failing done: %q", warned.String())
 	}
 
+	// Setup is refused without the lease (lagotto#363), in every mode, with
+	// its own fix: it marks before it writes the policy that grants it, so
+	// the refusal names what the administrator's credentials need.
 	denied := lifecycletest.New()
 	denied.Err = func(string, any) error { return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "no"} }
 	installFakeLeases(t, denied)
-	var out bytes.Buffer
-	if _, err := markGlobal(ctx, aws.Config{}, "alice", "x", &out); err != nil || !strings.Contains(out.String(), "Continuing without the teardown lease") {
-		t.Errorf("denied: %v %q", err, out.String())
-	}
-	// In reap mode setup is refused instead (lagotto#363), with its own fix:
-	// it holds the lease before it writes the policy that grants it.
-	t.Run("reap mode", func(t *testing.T) {
-		inReapMode(t)
-		var out bytes.Buffer
-		_, err := markGlobal(ctx, aws.Config{}, "alice", "set up lagotto's IAM", &out)
-		if !errors.Is(err, idle.ErrLeaseUnavailable) || out.Len() != 0 {
-			t.Fatalf("denied in reap mode: %v %q", err, out.String())
+	prevAcct := setupCallerAccount
+	t.Cleanup(func() { setupCallerAccount = prevAcct })
+	for _, tc := range []struct {
+		region, acct, arn string
+	}{
+		{"us-east-1", "123456789012", "arn:aws:dynamodb:*:123456789012:table/spore-host-lifecycle"},
+		{"us-gov-west-1", "123456789012", "arn:aws-us-gov:dynamodb:*:123456789012:table/spore-host-lifecycle"},
+		{"us-east-1", "", "arn:aws:dynamodb:*:<account-id>:table/spore-host-lifecycle"},
+	} {
+		setupCallerAccount = func(context.Context, aws.Config) (string, error) {
+			if tc.acct == "" {
+				return "", errors.New("no identity")
+			}
+			return tc.acct, nil
 		}
-		for _, want := range []string{"refusing to set up lagotto's IAM", "Nothing was created", "lagotto#363", setupLeaseFix} {
+		var out bytes.Buffer
+		_, err := markGlobal(ctx, aws.Config{Region: tc.region}, "alice", "set up lagotto's IAM", &out)
+		if !errors.Is(err, idle.ErrLeaseUnavailable) || out.Len() != 0 {
+			t.Fatalf("%s: denied: %v %q", tc.region, err, out.String())
+		}
+		wants := []string{"refusing to set up lagotto's IAM", "Nothing was created", "lagotto#363",
+			"'lagotto setup' takes the lease itself before it changes anything", tc.arn, "then run 'lagotto setup' again"}
+		for _, a := range append(append([]string(nil), cliiam.LeaseActions...), cliiam.LeaseSentinelAction) {
+			wants = append(wants, a)
+		}
+		for _, want := range wants {
 			if !strings.Contains(err.Error(), want) {
-				t.Errorf("setup's refusal lacks %q: %v", want, err)
+				t.Errorf("%s: setup's refusal lacks %q: %v", tc.region, want, err)
 			}
 		}
-	})
+	}
 
 	installFakeLeases(t, lifecycletest.New(), func(o *lifecycle.Options) { o.ControlRegion = "" })
 	if done, err := markGlobal(ctx, aws.Config{}, "alice", "x", &bytes.Buffer{}); err != nil {
@@ -352,7 +368,8 @@ func TestCancelTeardownJobs(t *testing.T) {
 	} else {
 		done()
 	}
-	// A regional table the caller cannot reach still marks the global scope.
+	// A regional table IAM refuses the caller is a refusal (lagotto#363),
+	// before the global scope is marked.
 	regional := lifecycletest.New()
 	regional.Err = func(string, any) error { return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "no"} }
 	global := lifecycletest.New()
@@ -367,10 +384,10 @@ func TestCancelTeardownJobs(t *testing.T) {
 		}, ControlRegion: "us-east-1", Owner: owner, Sleep: func(context.Context, time.Duration) error { return nil }})
 	}
 	var out2 bytes.Buffer
-	if done, err := markCreating(ctx, aws.Config{}, "alice", "us-west-2", "deploy", creatorDeploy, &out2); err != nil || global.Calls("TransactWriteItems") == 0 {
-		t.Errorf("regional table unreachable: %v (%d global writes)\n%s", err, global.Calls("TransactWriteItems"), out2.String())
-	} else {
-		done()
+	done, err := markCreating(ctx, aws.Config{}, "alice", "us-west-2", "deploy", creatorDeploy, &out2)
+	done()
+	if !errors.Is(err, idle.ErrLeaseUnavailable) || global.Calls("TransactWriteItems") != 0 || out2.Len() != 0 {
+		t.Errorf("regional table refused: %v (%d global writes)\n%s", err, global.Calls("TransactWriteItems"), out2.String())
 	}
 }
 

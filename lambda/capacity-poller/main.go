@@ -48,14 +48,12 @@ var (
 	idleDeps *idle.Deps
 )
 
-// reapIdle is the idle teardown's mode, idle.PollerReap (which the CLI reads
-// too: in reap mode its creators refuse without the lease, lagotto#363).
-// false is report mode: the poller takes the lease, plans and re-checks the
-// whole teardown (its own removal included) and logs it, and deletes nothing.
-// lagotto#328 turns reap on, after the report has been read on real accounts.
-// It is a constant on purpose: no environment variable or flag turns deletion
-// on in this release.
-const reapIdle = idle.PollerReap
+// reapIdle is the idle teardown's mode. false is report mode: the poller
+// takes the lease, plans and re-checks the whole teardown (its own removal
+// included) and logs it, and deletes nothing. lagotto#328 turns reap on, after
+// the report has been read on real accounts. It is a constant on purpose: no
+// environment variable or flag turns deletion on in this release.
+const reapIdle = false
 
 // leaseWaitTimeout bounds how long the poller waits on a teardown's lease
 // before it gives up firing a scheduled launch (the CLI waits 10 minutes; a
@@ -171,15 +169,17 @@ func accountFromARN(arn string) string {
 // markActive records, before the poller creates anything (a scheduled
 // launch's instance, its boundary-retry schedule), that lagotto is active in
 // this region, waiting out a teardown that holds the lease (lagotto#326). A
-// runtime policy that predates the lease table is a warning, not a refusal.
+// runtime policy IAM refuses the lease table (one that predates it) is a
+// refusal, logged with the fix (idle.PollerLeaseFix, lagotto#363): a launch
+// with no mark is invisible to lagotto's teardowns, which could delete it.
 func markActive(ctx context.Context, what string) error {
 	if leases == nil {
 		return nil
 	}
 	err := idle.MarkActive(ctx, leases, cfg.Region, what)
 	if errors.Is(err, idle.ErrLeaseUnavailable) {
-		log.Printf("%s", idle.LeaseWarning(err))
-		return nil
+		err = idle.LeaseRefusal(err, what, idle.PollerLeaseFix)
+		log.Printf("%v", err)
 	}
 	return err
 }
@@ -227,10 +227,18 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		return fmt.Errorf("scheduled launch %s: spawner unavailable", id)
 	}
 	// The launch, and any boundary retry it re-arms below, create resources:
-	// mark lagotto active first (lagotto#326). Refused only while a teardown
+	// mark lagotto active first (lagotto#326). Refused while a teardown
 	// holds the lease, which needs the region idle, so never while this
-	// launch is armed.
+	// launch is armed, and when IAM refuses the poller the lease table
+	// (lagotto#363).
 	if err := markActive(ctx, "fire scheduled launch "+id); err != nil {
+		if errors.Is(err, idle.ErrLeaseUnavailable) {
+			// It stays refused until an administrator's setup: keep why on
+			// the record (#309), as for any launch refused at fire time.
+			if uerr := store.FailScheduledLaunch(ctx, id, err.Error()); uerr != nil {
+				log.Printf("warning: could not mark scheduled launch %s failed: %v", id, uerr)
+			}
+		}
 		return err
 	}
 

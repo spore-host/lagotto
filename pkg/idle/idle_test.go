@@ -754,23 +754,28 @@ func TestMarkActive(t *testing.T) {
 		}
 	}
 
-	// IAM that predates the table: a warning, not a refusal.
+	// IAM that refuses the table: ErrLeaseUnavailable, on which every
+	// creator refuses (lagotto#363), with the fix its caller is given.
 	denied := lifecycletest.New()
 	denied.Err = func(string, any) error { return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "no"} }
 	d, _ := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return denied, nil }})
-	if err := MarkActive(ctx, d, region, "x"); !errors.Is(err, ErrLeaseUnavailable) || !strings.Contains(LeaseWarning(err), "lagotto setup") {
+	if err := MarkActive(ctx, d, region, "x"); !errors.Is(err, ErrLeaseUnavailable) {
 		t.Errorf("AccessDenied: %v", err)
 	}
-	// In reap mode a CLI creator refuses instead (lagotto#363), with the fix
-	// its caller is given, and the error still is ErrLeaseUnavailable.
 	_, err = Mark(ctx, d, region, "create watch w-3")
-	refusal := LeaseRefusal(err, "create watch w-3", LeaseFix)
-	if !errors.Is(refusal, ErrLeaseUnavailable) {
-		t.Errorf("the refusal is not ErrLeaseUnavailable: %v", refusal)
-	}
-	for _, want := range []string{"refusing to create watch w-3", "not accessible in us-east-1", "Nothing was created", "lagotto#363", LeaseFix, "Then run this again"} {
-		if !strings.Contains(refusal.Error(), want) {
-			t.Errorf("refusal lacks %q: %v", want, refusal)
+	for fix, mentions := range map[string][]string{
+		LeaseFix:       {"lagotto setup", "lagotto-cli-user", "Then run this again"},
+		PollerLeaseFix: {"lagotto setup", "lagotto-runtime-policy", "'lagotto deploy' does not write that policy"},
+	} {
+		refusal := LeaseRefusal(err, "create watch w-3", fix)
+		if !errors.Is(refusal, ErrLeaseUnavailable) {
+			t.Errorf("the refusal is not ErrLeaseUnavailable: %v", refusal)
+		}
+		for _, want := range append([]string{"refusing to create watch w-3", "not accessible in us-east-1", "Nothing was created",
+			"invisible to lagotto's teardowns", "lagotto#363", fix}, mentions...) {
+			if !strings.Contains(refusal.Error(), want) {
+				t.Errorf("refusal lacks %q: %v", want, refusal)
+			}
 		}
 	}
 	// Anything else refuses.

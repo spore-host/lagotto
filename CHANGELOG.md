@@ -9,22 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **In reap mode, a creator that cannot take the teardown lease is refused**
-  (#363). `setup`, `deploy`, `watch` (and `watch --local`) and `launch` mark
-  their region and lagotto's global scope before they create anything; a
-  caller whose IAM predates the lease table `spore-host-lifecycle` gets an
-  AccessDenied there. This release's teardowns only report, so such a caller
-  is still warned (`Continuing without the teardown lease (lagotto#326)`, as
-  before) and carries on: nothing changes now. Once lagotto#328 turns deletion
-  on (the poller's idle teardown or the last mile's account-wide one, read
-  from the same switches), it exits non-zero having created nothing, since a
-  creator with no mark is invisible to a teardown, which could delete what it
-  makes: `refusing to <what>: the teardown lease table is not accessible in
-  <region>: ... Nothing was created. ... An administrator's 'lagotto setup'
-  updates the lagotto-cli-user policy to grant it. Then run this again`.
-  `setup` is refused the same way, and is to be run with an administrator's
-  credentials. The poller's own scheduled launches still warn. DEPLOYMENT.md's
-  report-mode section records the decision.
+- **A creator that cannot take the teardown lease is now refused, in every
+  mode** (#363). `setup`, `deploy`, `watch` (and `watch --local`), `launch`
+  and the poller's scheduled launches mark their region (and, for the CLI's,
+  lagotto's global scope) in `spore-host-lifecycle` before they create
+  anything. One whose IAM predates that table, and so gets an AccessDenied
+  there, was warned (`Continuing without the teardown lease (lagotto#326)`)
+  and carried on. It now exits non-zero having created nothing (`refusing to
+  <what>: the teardown lease table is not accessible in <region>: ...
+  Nothing was created. ...`). With no mark it is invisible to lagotto's
+  teardowns, and `lagotto teardown --iam-roles` and `teardown --plan
+  --mode reap` already delete in this release. **An account whose policies
+  predate lagotto#326 needs an administrator's `lagotto setup`, then
+  `lagotto deploy` in each region.** `setup` rewrites the `lagotto-cli-user`
+  policy and the poller role's `lagotto-runtime-policy`, which grant the
+  lease; `lagotto deploy` writes neither. `setup` marks before it changes
+  anything, so its own credentials need the lease grant: its refusal names
+  the six `dynamodb:` actions on
+  `arn:<partition>:dynamodb:*:<account>:table/spore-host-lifecycle`. A
+  refused scheduled launch keeps the refusal on its record (`failed`). Any
+  other failure to mark refuses, as before, after retries. DEPLOYMENT.md
+  records the decision.
 
 ### Fixed
 

@@ -15,6 +15,8 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/spore-host/libs/lifecycle"
 
+	"github.com/spore-host/lagotto/pkg/awsarn"
+	"github.com/spore-host/lagotto/pkg/cliiam"
 	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/idle"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
@@ -52,9 +54,9 @@ const (
 // A teardown holding either lease is waited out (idle.CreatorWait, 22 min,
 // past the lease's staleness, so a killed teardown's is taken over): it
 // refuses the command if it keeps the lease that long (non-zero exit,
-// nothing created). A caller whose IAM predates the lease table is warned on
-// errOut and carries on, as before lagotto#326, for either scope; in reap
-// mode it is refused instead (leaseRequired, lagotto#363).
+// nothing created). A caller IAM refuses the lease table (its policy predates
+// it) is refused too, for either scope and in every mode (idle.LeaseRefusal,
+// lagotto#363), with idle.LeaseFix.
 //
 // done ends the command's global mark (lifecycle MarkDone): call it when the
 // command has finished, so the global scope is idle from then, as read (unless
@@ -79,7 +81,7 @@ func markCreating(ctx context.Context, cfg aws.Config, owner, region, what strin
 	if err != nil {
 		return done, fmt.Errorf("refusing to %s: %w. Nothing was created", what, err)
 	}
-	if done, err = markScopes(ctx, c, region, what, idle.LeaseFix, errOut); err != nil {
+	if done, err = markScopes(ctx, c, region, what, func() string { return idle.LeaseFix }, errOut); err != nil {
 		return done, err
 	}
 	if kind == creatorLocal || kind == creatorDeploy {
@@ -94,42 +96,18 @@ func markCreating(ctx context.Context, cfg aws.Config, owner, region, what strin
 	return done, nil
 }
 
-// leaseRequired reports whether a creator that cannot mark its lease (its
-// IAM predates the lease table: idle.ErrLeaseUnavailable) is refused rather
-// than warned (lagotto#363): in reap mode, while this release's poller
-// (idle.PollerReap) or its last mile (lastMileAccountWideReap) deletes. A
-// creator with no mark is invisible to those teardowns. It restarts no
-// grace, a teardown's re-check before each delete stops only on a mark, and
-// a failed read of the lease already counts as in use, so a creator that
-// cannot write it must not create. In report mode nothing is deleted: it is
-// warned and carries on, as before lagotto#326. A seam for tests.
-var leaseRequired = func() bool { return idle.PollerReap || lastMileAccountWideReap }
-
-// leaseUnavailable is a creator's answer to idle.ErrLeaseUnavailable: in
-// reap mode the refusal, whose fix names how the caller gains the lease;
-// otherwise the warning on errOut, and nil.
-func leaseUnavailable(err error, what, fix string, errOut io.Writer) error {
-	if leaseRequired() {
-		return idle.LeaseRefusal(err, what, fix)
-	}
-	_, _ = fmt.Fprintln(errOut, idle.LeaseWarning(err))
-	return nil
-}
-
 // markScopes marks region, then the global scope, each refreshed while it
 // runs (keepMark) and ended by done (on a refusal too, so a creator that has
 // returned leaves its region in use only as far as what it made is). A
-// caller whose IAM predates the lease table is warned and carries on, for
-// either scope, or in reap mode refused, with fix (leaseUnavailable).
-func markScopes(ctx context.Context, c *lifecycle.Client, region, what, fix string, errOut io.Writer) (done func(), err error) {
+// caller IAM refuses the lease table is refused, for either scope, with fix()
+// (idle.LeaseRefusal, lagotto#363); a region mark made first is ended.
+func markScopes(ctx context.Context, c *lifecycle.Client, region, what string, fix func() string, errOut io.Writer) (done func(), err error) {
 	done = func() {}
 	endRegion := func() {}
 	token, err := idle.Mark(ctx, c, region, what)
 	switch {
 	case errors.Is(err, idle.ErrLeaseUnavailable):
-		if err := leaseUnavailable(err, what, fix, errOut); err != nil {
-			return done, err
-		}
+		return done, idle.LeaseRefusal(err, what, fix())
 	case err != nil:
 		// A mark that committed though its answer was lost is ended too
 		// (one that did not commit is not there to end).
@@ -187,24 +165,38 @@ func markGlobal(ctx context.Context, cfg aws.Config, owner, what string, errOut 
 	if err != nil {
 		return func() {}, fmt.Errorf("refusing to %s: %w. Nothing was created", what, err)
 	}
-	return markScopes(ctx, c, home, what, setupLeaseFix, errOut)
+	return markScopes(ctx, c, home, what, func() string { return setupLeaseFix(ctx, cfg) }, errOut)
 }
 
-// setupLeaseFix is setup's own fix when it cannot mark its lease in reap
-// mode (lagotto#363): the lagotto-cli-user policy it writes grants the lease
-// to lagotto's other commands, but setup has to hold it before it changes
-// anything, as its caller, an administrator.
-const setupLeaseFix = "'lagotto setup' grants the lease to lagotto's other commands (the lagotto-cli-user policy), but holds it " +
-	"itself before it changes anything: run it with an account administrator's credentials, as its IAM changes need."
+// setupLeaseFix is setup's fix when IAM refuses its caller the lease
+// (lagotto#363). setup cannot grant the lease to its own caller first: it
+// marks before it changes anything, so that an account-wide teardown never
+// runs while it writes IAM, and its caller is an administrator's own
+// principal (often an SSO role), whose IAM lagotto does not manage. So the
+// refusal names exactly what the administrator's credentials need: the
+// lagotto-cli-user policy's lease grant (cliiam.LeaseActions and
+// cliiam.LeaseSentinelAction, on cliiam.LeaseTableARN), an administrator's
+// provisioning step.
+func setupLeaseFix(ctx context.Context, cfg aws.Config) string {
+	acct, err := setupCallerAccount(ctx, cfg)
+	if err != nil || acct == "" {
+		acct = "<account-id>"
+	}
+	actions := append(append([]string(nil), cliiam.LeaseActions...), cliiam.LeaseSentinelAction)
+	return fmt.Sprintf("'lagotto setup' takes the lease itself before it changes anything, so it cannot grant it to you first: "+
+		"the administrator's credentials it runs with need %s on %s (the lease grant of the %s policy it writes). "+
+		"Add them, then run 'lagotto setup' again.",
+		strings.Join(actions, ", "), cliiam.LeaseTableARN(awsarn.PartitionOrAWS(cfg.Region), acct), cliiam.PolicyName)
+}
 
-func markGlobalWith(ctx context.Context, c *lifecycle.Client, what, fix string, errOut io.Writer) (func(), error) {
+func markGlobalWith(ctx context.Context, c *lifecycle.Client, what string, fix func() string, errOut io.Writer) (func(), error) {
 	noop := func() {}
 	if _, err := c.RegionFor(lifecycle.ScopeGlobal); err != nil {
 		return noop, nil // no global scope outside aws and aws-us-gov (lagotto#347): the account-wide teardown takes no lease there
 	}
 	token, err := idle.Mark(ctx, c, lifecycle.ScopeGlobal, what)
 	if errors.Is(err, idle.ErrLeaseUnavailable) {
-		return noop, leaseUnavailable(err, what, fix, errOut)
+		return noop, idle.LeaseRefusal(err, what, fix())
 	}
 	if err != nil {
 		endMark(c, lifecycle.ScopeGlobal, token, io.Discard) // a mark whose answer was lost

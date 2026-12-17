@@ -219,6 +219,25 @@ var leaseSentinel = map[string]interface{}{
 	"Null":                      map[string]string{"dynamodb:LeadingKeys": "false"},
 }
 
+// LeaseActions are the TeardownLease statement's actions: what a creator's
+// mark on the spore-host-lifecycle table needs (lagotto#326). With
+// LeaseSentinelAction, which the TeardownLeaseSentinel statement allows on the
+// closing sentinel's key alone, they are what `lagotto setup` names when its
+// own caller lacks them (lagotto#363).
+var LeaseActions = []string{
+	"dynamodb:ConditionCheckItem", "dynamodb:CreateTable",
+	"dynamodb:DescribeTable", "dynamodb:TagResource", "dynamodb:UpdateItem",
+}
+
+// LeaseSentinelAction is the TeardownLeaseSentinel statement's one action.
+const LeaseSentinelAction = "dynamodb:DeleteItem"
+
+// LeaseTableARN is the lease grant's resource: the spore-host-lifecycle table
+// of every region in partition (runtimeiam.RegionalARN).
+func LeaseTableARN(partition, accountID string) string {
+	return runtimeiam.RegionalARN(partition, "dynamodb", accountID, "table/"+runtimeiam.LifecycleTableName)
+}
+
 // PollerControlAttributes are the attributes the PollerControl statement lets
 // a CLI user write on the poller-control item: its key, and the epoch that
 // watch/extend/update increment (watcher.Store.BumpPollerEpoch).
@@ -235,7 +254,7 @@ func statements(partition, accountID string, configBuckets []string) []statement
 		tableARNs = append(tableARNs, regional("dynamodb", "table/"+t))
 	}
 	topicARN := regional("sns", alertsTopicName)
-	lifecycleARN := regional("dynamodb", "table/"+runtimeiam.LifecycleTableName)
+	lifecycleARN := LeaseTableARN(partition, accountID)
 
 	sts := []statement{
 		// lagotto's own tables, table-level. watch and launch create a missing
@@ -284,14 +303,11 @@ func statements(partition, accountID string, configBuckets []string) []statement
 		// reads an item nor writes a whole one. Item-level, like the poller's
 		// grant on the same table: the item keys are tool and region, not the
 		// caller, so they cannot be owner-scoped.
-		{Sid: "TeardownLease", Action: []string{
-			"dynamodb:ConditionCheckItem", "dynamodb:CreateTable",
-			"dynamodb:DescribeTable", "dynamodb:TagResource", "dynamodb:UpdateItem",
-		}, Resource: lifecycleARN},
+		{Sid: "TeardownLease", Action: append([]string(nil), LeaseActions...), Resource: lifecycleARN},
 		// The one delete: the closing sentinel, by its exact key, so a CLI user
 		// can clear one a crashed closer abandoned and nothing else (no tool's
 		// lease item, and never the table).
-		{Sid: "TeardownLeaseSentinel", Action: []string{"dynamodb:DeleteItem"},
+		{Sid: "TeardownLeaseSentinel", Action: []string{LeaseSentinelAction},
 			Resource: lifecycleARN, Condition: leaseSentinel, pinnedKey: lifecycle.SentinelKey},
 
 		// The poller's schedule: watch, update, ack and extend set it back to

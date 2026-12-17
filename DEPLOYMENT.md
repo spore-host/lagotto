@@ -959,24 +959,62 @@ idle-teardown REPORT region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<
 
 Read them in the poller's log group, `/aws/lambda/lagotto-capacity-poller`.
 
-**A creator without the lease (lagotto#363).** A creating command (`setup`,
-`deploy`, `watch`, `watch --local`, `launch`) whose IAM predates the lease table
-`spore-host-lifecycle` cannot mark its region or the global scope (an
-AccessDenied). In report mode, this release's, it warns (`Continuing without
-the teardown lease`) and carries on: nothing is deleted, so a creator the
-teardowns cannot see is harmless. In reap mode (lagotto#328), it refuses: it
-exits non-zero having created nothing, and ends a region mark it made first.
-With no mark a creator restarts no grace, and a teardown's re-check before
-each delete stops only on a mark, so the teardown could delete what it makes;
-a lease that cannot be read already counts as in use, and one that cannot be
-written must not be created under. The refusal names the fix, spore.host's own
-provisioning: an administrator's `lagotto setup` updates the `lagotto-cli-user`
-policy to grant the lease to every caller it is attached to. `setup` itself
-holds the lease before it changes anything, so it is refused too, and is run
-with an administrator's credentials, as its IAM changes need. The poller's own
-creations (a scheduled launch) still warn: while a poller is deployed the
-account-wide teardown does not run, and its region's teardown needs the same
-table to claim the lease.
+**A creator without the lease is refused (lagotto#363).** Before they create
+anything, the creating commands (`setup`, `deploy`, `watch`, `watch --local`
+and `launch`) mark their region and lagotto's global scope in
+`spore-host-lifecycle`. The poller marks its region before each scheduled
+launch it fires.
+
+A creator whose IAM refuses it that table is refused. That means an
+AccessDenied, from a `lagotto-cli-user` or `lagotto-runtime-policy` written
+before lagotto#326, or from a caller without the grant. The refusal holds in
+every mode, this release's report mode included: the creator exits non-zero
+having created nothing, and ends any region mark it made first.
+
+A creator with no mark is invisible to lagotto's teardowns. It restarts no
+grace, and their re-check before each delete stops only on a mark. Those
+teardowns delete today, report mode or not:
+
+- `lagotto teardown --iam-roles` and `lagotto teardown --plan <file> --mode
+  reap` remove account-wide resources at once, with no grace.
+- The poller's idle teardown will delete once lagotto#328 turns reap on, and an
+  older CLI has no way to know when that happens.
+
+Any other failure to mark (a throttle, a 5xx, the network) refuses as it did
+before, after the SDK's and lifecycle's own retries.
+
+**After upgrading an account whose policies predate lagotto#326, an
+administrator runs `lagotto setup`, then `lagotto deploy` in each region.**
+
+- `setup` rewrites the `lagotto-cli-user` policy, which grants the lease to
+  every caller it is attached to, and the poller role's
+  `lagotto-runtime-policy`, which grants it to the poller. `lagotto deploy`
+  writes neither.
+- `deploy` brings each region's poller up to this release.
+
+**`setup` needs the lease grant on its own credentials.** It marks before it
+changes anything, so that an account-wide teardown never runs while it writes
+IAM, which means it cannot grant the lease to its own caller first. The
+credentials it runs with need these actions on
+`arn:<partition>:dynamodb:*:<account-id>:table/spore-host-lifecycle`:
+
+- `dynamodb:ConditionCheckItem`
+- `dynamodb:CreateTable`
+- `dynamodb:DescribeTable`
+- `dynamodb:TagResource`
+- `dynamodb:UpdateItem`
+- `dynamodb:DeleteItem`
+
+That is the same lease grant `lagotto-cli-user` carries. An administrator's
+usual credentials (`AdministratorAccess`) have it. A narrower setup role needs
+it added, which is an administrator's provisioning step, and setup's refusal
+names the actions and the account's ARN.
+
+**The poller's refusal.** A scheduled launch whose mark is refused launches
+nothing. The poller logs `refusing to fire scheduled launch <id>: ... An
+administrator's 'lagotto setup' writes the poller role's lagotto-runtime-policy,
+which grants it ('lagotto deploy' does not write that policy).` and keeps the
+same text on the launch's record (status `failed`), where its owner reads it.
 
 ### What stays
 

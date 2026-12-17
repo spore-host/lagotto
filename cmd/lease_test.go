@@ -124,44 +124,26 @@ func TestCreatorsRefuseDuringTeardown(t *testing.T) {
 	}
 }
 
-// TestCreatorsWarnWithoutLeaseAccess: in report mode (this release), a
-// caller whose policy predates the lease table is warned and carries on:
-// nothing is deleted, so an unmarked creator is harmless (lagotto#363).
-func TestCreatorsWarnWithoutLeaseAccess(t *testing.T) {
-	if leaseRequired() {
-		t.Fatal("creators refuse without the lease, but this release deletes nothing (idle.PollerReap, lastMileAccountWideReap)")
+// TestCreatorsRefuseWithoutLeaseAccess is lagotto#363: a creator whose
+// policy predates the lease table (an AccessDenied on the region's mark, or
+// on the global one after the region's) exits non-zero having created
+// nothing, in this release's mode (report: the poller deletes nothing, and
+// `lagotto teardown` deletes all the same), and says how to gain the lease:
+// an administrator's `lagotto setup`, no IAM work of the user's. A region
+// mark it made first is ended.
+func TestCreatorsRefuseWithoutLeaseAccess(t *testing.T) {
+	if lastMileAccountWideReap {
+		t.Fatal("the last mile reaps: this test is to show the refusal does not wait for reap mode")
 	}
-	f := &fakeAWS{}
-	f.leaseTable().Err = func(string, any) error {
-		return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
-	}
-	stderr := captureStderr(t, func() {
-		if err := creators["watch"](t, f); err != nil {
-			t.Fatalf("watch without lease access: %v", err)
-		}
-	})
-	if got := putStatuses(f); len(got) != 1 {
-		t.Errorf("the watch was not created: %v", got)
-	}
-	if !strings.Contains(stderr, "Continuing without the teardown lease") {
-		t.Errorf("no warning on stderr: %q", stderr)
-	}
-}
-
-// TestCreatorsRefuseWithoutLeaseAccessInReapMode is lagotto#363: once a
-// teardown deletes (reap mode), a creator whose policy predates the lease
-// table (an AccessDenied on the region's mark, or on the global one after
-// the region's) exits non-zero having created nothing, and says how to gain
-// the lease: an administrator's `lagotto setup`, no IAM work of the user's.
-// A region mark it made first is ended.
-func TestCreatorsRefuseWithoutLeaseAccessInReapMode(t *testing.T) {
-	inReapMode(t)
 	for _, scope := range []string{"region", "global"} {
 		for name, run := range creators {
 			t.Run(scope+"/"+name, func(t *testing.T) {
 				f := &fakeAWS{}
+				key := map[string]string{"region": "us-east-1", "global": lifecycle.ScopeGlobal}[scope]
 				f.leaseTable().Err = func(_ string, in any) error {
-					if scope == "global" && !mentionsGlobalScope(in) {
+					// Each scope's mark refused on its own: the other
+					// scope's, and the table's own calls, are allowed.
+					if !mentionsScope(in, key) {
 						return nil
 					}
 					return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
@@ -193,19 +175,11 @@ func TestCreatorsRefuseWithoutLeaseAccessInReapMode(t *testing.T) {
 	}
 }
 
-// inReapMode makes the creators run as in reap mode for t (lagotto#363).
-func inReapMode(t *testing.T) {
-	t.Helper()
-	prev := leaseRequired
-	leaseRequired = func() bool { return true }
-	t.Cleanup(func() { leaseRequired = prev })
-}
-
-// mentionsGlobalScope reports whether a lease-table request addresses the
-// global scope's item.
-func mentionsGlobalScope(in any) bool {
+// mentionsScope reports whether a lease-table request addresses scope's item
+// (tool#lagotto#<scope>).
+func mentionsScope(in any, scope string) bool {
 	b, err := json.Marshal(in)
-	return err == nil && strings.Contains(string(b), "#"+lifecycle.ScopeGlobal+`"`)
+	return err == nil && strings.Contains(string(b), "#"+scope+`"`)
 }
 
 // holdLease claims the teardown lease in us-east-1 as owner.
@@ -242,20 +216,5 @@ func assertCreatedNothing(t *testing.T, name string, f *fakeAWS) {
 				t.Errorf("deploy called %s after the refusal", c)
 			}
 		}
-	}
-}
-
-// TestLeaseRequiredFollowsReapMode (lagotto#363): the refusal turns on with
-// deletion, whichever of this release's automated teardowns reaps first: the
-// poller's (idle.PollerReap) or the last mile's (lastMileAccountWideReap).
-func TestLeaseRequiredFollowsReapMode(t *testing.T) {
-	if got, want := leaseRequired(), idle.PollerReap || lastMileAccountWideReap; got != want {
-		t.Fatalf("leaseRequired() = %t, want %t", got, want)
-	}
-	prev := lastMileAccountWideReap
-	t.Cleanup(func() { lastMileAccountWideReap = prev })
-	lastMileAccountWideReap = true
-	if !leaseRequired() {
-		t.Error("the last mile reaps, but a creator without the lease is not refused")
 	}
 }
