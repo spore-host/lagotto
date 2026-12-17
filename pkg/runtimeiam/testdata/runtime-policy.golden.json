@@ -302,7 +302,7 @@
       "Action": [
         "cloudformation:DescribeStacks"
       ],
-      "Resource": "arn:aws:cloudformation:*:123456789012:stack/*/*"
+      "Resource": "arn:aws:cloudformation:*:123456789012:stack/lagotto*/*"
     },
     {
       "Effect": "Allow",

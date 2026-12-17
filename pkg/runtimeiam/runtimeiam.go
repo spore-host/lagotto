@@ -844,16 +844,18 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 		}},
 		// The CloudFormation stack a resource's stack tags name, for the
 		// footprint: a region a stack still owns is reported, never torn down
-		// (lagotto#348). Every stack of the account, not only `lagotto`: a tag
-		// may name a stack of any name (a migrated lagotto-prod), read by its
-		// ID, and a denied read counts as the stack being there, so a narrower
-		// grant keeps another stack's region and the poller roles forever, even
-		// once that stack is deleted (lagotto#368). It is the one
-		// CloudFormation action granted, and it only reads. Its own statement,
-		// so a runtime policy from before lagotto#368 is reported as lacking
-		// this read alone.
+		// (lagotto#348). Stacks named lagotto*, the pattern the
+		// lagotto-cli-user policy reads (a migrated lagotto-prod, read by its
+		// ID, as well as lagotto), not only `lagotto` (lagotto#368). Not every
+		// stack: the poller needs no other stack's parameters or outputs. A
+		// denied read counts as the stack being there, so a stack of another
+		// name keeps its region, and the poller roles, kept, which is the safe
+		// direction; an administrator's `lagotto teardown --plan` judges it.
+		// It is the one CloudFormation action granted, and it only reads. Its
+		// own statement, so a runtime policy from before lagotto#368 is
+		// reported as lacking this read alone.
 		{Effect: "Allow", Action: []string{"cloudformation:DescribeStacks"},
-			Resource: regional("cloudformation", "stack/*/*")},
+			Resource: regional("cloudformation", "stack/lagotto*/*")},
 		// Every schedule in lagotto's group, the poller's own included, then the
 		// group itself.
 		{Effect: "Allow", Action: []string{"scheduler:DeleteSchedule"},

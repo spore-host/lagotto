@@ -174,13 +174,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `aws:cloudformation:stack-id` where it has one, finds the stack gone; a
   stack that cannot be read counts as there. `lagotto doctor` says a
   template region is removed by deleting the stack, then running `lagotto
-  teardown`. IAM: `lagotto setup` lets the poller's role read every stack of
-  its account (`cloudformation:DescribeStacks` on `stack/*/*`, read-only, in
-  a statement of its own; it read only `stack/lagotto/*`), so a deleted stack
-  of another name, such as a migrated `lagotto-prod`, no longer keeps its
-  region and the poller roles forever. Until an administrator runs it, such
-  a region stays kept and `lagotto doctor` reports the runtime policy
-  lacking that read. `lagotto deploy --teardown` may now list the account's
+  teardown`. IAM: `lagotto setup` lets the poller's role read the stacks
+  named `lagotto*` (`cloudformation:DescribeStacks` on `stack/lagotto*/*`,
+  read-only, in a statement of its own; it read only `stack/lagotto/*`), the
+  pattern `lagotto-cli-user` reads, so a deleted migrated stack such as
+  `lagotto-prod` no longer keeps its region and the poller roles forever. A
+  stack of another name, which the poller cannot read, counts as there, so
+  its region stays kept, the safe direction; an administrator's `lagotto
+  teardown --plan` judges it. Until an administrator runs `setup`, a
+  `lagotto-prod` region stays kept too and `lagotto doctor` reports the
+  runtime policy lacking that read. `lagotto deploy --teardown` may now list the account's
   buckets (`s3:ListAllMyBuckets`) to tell another account's bucket from a
   denied read.
 

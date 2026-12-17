@@ -151,12 +151,16 @@ func TestPollerTeardownGrants(t *testing.T) {
 	}
 }
 
-// TestPollerReadsAnyStackOfItsAccount (lagotto#368): the poller reads the
-// stack a resource's stack tags name, of any name (a migrated `lagotto-prod`),
-// in any region, by ID or name. A denied read keeps the region, so a grant on
-// `lagotto` alone keeps such a region and the poller roles forever. It may
-// only read: no other CloudFormation action, and no other account's stacks.
-func TestPollerReadsAnyStackOfItsAccount(t *testing.T) {
+// TestPollerReadsLagottoStacks (lagotto#368): the poller reads the stack a
+// resource's stack tags name when it is named lagotto* (a migrated
+// `lagotto-prod` as well as `lagotto`), in any region, by ID or name: the
+// pattern the lagotto-cli-user policy reads (cliiam
+// TestPollerReadsTheCLIUsersStacks). A grant on `lagotto` alone kept a
+// deleted lagotto-prod's region and the poller roles forever. It reads no
+// other stack, whose parameters and outputs it does not need: a stack of
+// another name stays kept, the safe direction. It may only read: no other
+// CloudFormation action, and no other account's stacks.
+func TestPollerReadsLagottoStacks(t *testing.T) {
 	doc, err := PolicyDocument("aws", tdAccount, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -165,14 +169,17 @@ func TestPollerReadsAnyStackOfItsAccount(t *testing.T) {
 	stack := func(acct, region, name string) string {
 		return "arn:aws:cloudformation:" + region + ":" + acct + ":stack/" + name + "/0f2c1e30-1111-2222-3333-444455556666"
 	}
-	for _, s := range []string{
-		stack(tdAccount, "us-east-1", "lagotto"),
-		stack(tdAccount, "us-east-1", "lagotto-prod"),
-		stack(tdAccount, "us-west-2", "capacity-watch"),
-		stack(tdAccount, "eu-west-1", "lagotto-prod"),
+	for s, reads := range map[string]bool{
+		stack(tdAccount, "us-east-1", "lagotto"):        true,
+		stack(tdAccount, "us-east-1", "lagotto-prod"):   true,
+		stack(tdAccount, "eu-west-1", "lagotto-prod"):   true,
+		stack(tdAccount, "us-west-2", "lagottostaging"): true,
+		stack(tdAccount, "us-west-2", "capacity-watch"): false,
+		stack(tdAccount, "us-east-1", "my-lagotto"):     false,
+		stack("210987654321", "us-east-1", "lagotto"):   false,
 	} {
-		if !Allows(grants, "cloudformation:DescribeStacks", s) {
-			t.Errorf("the poller may not read %s", s)
+		if got := Allows(grants, "cloudformation:DescribeStacks", s); got != reads {
+			t.Errorf("the poller may read %s: %t, want %t", s, got, reads)
 		}
 		for _, a := range []string{"cloudformation:DeleteStack", "cloudformation:UpdateStack", "cloudformation:CreateStack",
 			"cloudformation:SetStackPolicy", "cloudformation:ListStackResources", "cloudformation:GetTemplate"} {
@@ -180,9 +187,6 @@ func TestPollerReadsAnyStackOfItsAccount(t *testing.T) {
 				t.Errorf("the poller is allowed %s on %s", a, s)
 			}
 		}
-	}
-	if other := stack("210987654321", "us-east-1", "lagotto-prod"); Allows(grants, "cloudformation:DescribeStacks", other) {
-		t.Errorf("the poller may read another account's stack %s", other)
 	}
 }
 

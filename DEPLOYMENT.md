@@ -1231,10 +1231,12 @@ teardown judges a region by this one rule:
   giving that reason, but never removes the region.
 - The last mile counts such a region's poller as a blocker, never as
   pending.
-- `lagotto doctor` says the same. For a DISABLED schedule in a stack region it
-  offers the stack's own fixes, updating it with this release's template or
-  deleting it, never a `lagotto deploy`; with watches active, those follow
-  `lagotto extend` and `lagotto watch`, which re-enable the schedule at once.
+- `lagotto doctor` says the same. For a DISABLED schedule in the stack's
+  `default` group it never offers a `lagotto deploy`: with no watch active,
+  it offers the stack's own fixes, updating it with this release's template
+  or deleting it; with watches active, only `lagotto extend` and `lagotto
+  watch`, which re-enable the schedule at once, and the stack's update once
+  no watch is active.
 
 To remove the region, check what the stack owns, delete it, and then run
 `lagotto teardown` for what the stack only referenced:
@@ -1257,17 +1259,25 @@ else by name. The tag is stale once that read finds the stack gone
 (`DELETE_COMPLETE`, or no such stack; one recreated under the same name is
 another stack). A stack it cannot read counts as there.
 
-The poller's role may read every stack of its account
-(`cloudformation:DescribeStacks` on `stack/*/*`, in every region; lagotto#368),
-since a tag may name a stack of any name, such as a `lagotto-prod` a
-migration left. It is the one CloudFormation action the role has, and it only
-reads. Before lagotto#368 it could read only `stack/lagotto/*`: a denied read
-counts as the stack being there, so to such a poller another stack's region,
-and the poller roles with it, stayed kept even once that stack was deleted.
-`lagotto setup` writes the wider grant; until an administrator runs it, a
-poller keeps such a region, which is safe, and `lagotto doctor` reports the
-runtime policy as out of date. `lagotto-cli-user` may read `stack/lagotto*/*`;
-`lagotto teardown` and `deploy --teardown` are run by an administrator.
+The poller's role may read the stacks named `lagotto*`
+(`cloudformation:DescribeStacks` on `stack/lagotto*/*`, in every region;
+lagotto#368), the same pattern `lagotto-cli-user` reads: `lagotto` and a
+`lagotto-prod` a migration left. It is the one CloudFormation action the
+role has, and it only reads. Before lagotto#368 it could read only
+`stack/lagotto/*`, and a denied read counts as the stack being there, so to
+such a poller a `lagotto-prod` region, and the poller roles with it, stayed
+kept even once that stack was deleted. `lagotto setup` writes the wider
+grant; until an administrator runs it, a poller keeps such a region, which is
+safe, and `lagotto doctor` reports the runtime policy as out of date.
+
+The poller does not read a stack of any other name: it needs no other
+stack's parameters or outputs. A tag naming one, which it cannot read, counts
+as the stack being there, so the poller keeps that region and the poller
+roles, which is the safe direction. `lagotto teardown --plan`, `lagotto
+teardown` and `deploy --teardown` judge it with their caller's own reads, by
+the same rule: an administrator who may read the stack finds it there or
+gone, and a caller limited to `lagotto-cli-user`'s `stack/lagotto*/*` keeps
+the region, as the poller does.
 
 ```bash
 # Set VERSION to the lagotto release you want, e.g. the one `lagotto version` prints.
