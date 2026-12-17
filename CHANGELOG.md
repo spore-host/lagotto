@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lagotto deploy`'s closing hint describes the schedule correctly**
+  (#371). It said the poller schedule "activates on the first watch". Since
+  #348, deploy leaves the schedule enabled at `rate(1 hour)`, and a watch
+  only speeds it up. It now says "The poller runs hourly until a watch is
+  armed ('lagotto watch …'), then every 5 minutes."
+
 - **The poller can delete its artifact bucket in its idle teardown** (#372).
   Its delete starts by confirming the bucket's owner with `HeadBucket`,
   which IAM authorizes as `s3:ListBucket`, and the poller role's
