@@ -100,7 +100,10 @@ CloudFormation stack owns: one where any of lagotto's resources (the poller
 function, its topic or log group, the artifact bucket or a table) is tagged
 aws:cloudformation:stack-name by a stack that is not gone, or by one that cannot
 be read. Delete the stack, then run 'lagotto teardown' (lagotto#348). It also
-refuses when it cannot read the tags of what it deletes.`,
+refuses when it cannot read the tags of the poller function, its log group or
+topic. A default bucket whose tags it cannot read is kept, with the reason, and
+the rest is deleted; one another account owns is not this account's to delete
+(lagotto#368).`,
 	RunE: runDeploy,
 }
 
@@ -184,15 +187,19 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 		d.SetPartition(partition)
 		// A region a CloudFormation stack owns is the stack's to remove
 		// (lagotto#348), before anything is asked or deleted.
-		if err := refuseStackRegion(region, deployRegionStack(ctx, d, region, acctID), deployTeardownDeletes(acctID, region, deployBucket)); err != nil {
+		rs := deployRegionStack(ctx, d, region, acctID)
+		if err := refuseStackRegion(region, rs, deployTeardownDeletes()); err != nil {
 			return err
 		}
+		// A default artifact bucket whose tags could not be read is kept, and
+		// the rest goes (lagotto#368).
+		bucketUnread := rs.Unread[deploy.BucketResource]
 		// Say exactly what survives. Each of these has burned somebody: the tables
 		// hold the watches, the IAM roles are shared with per-launch schedules
 		// (#146) and with the poller in every OTHER region of the account (#218 —
 		// teardown is per-region, so it never touches them). The artifact bucket
 		// is deleted only when lagotto manages it (#264).
-		if !confirm(deployTeardownPrompt(region, acctID, deployBucket)) {
+		if !confirm(deployTeardownPrompt(region, acctID, deployBucket, bucketUnread)) {
 			_, _ = fmt.Fprintln(out, "Aborted.")
 			return nil
 		}
@@ -210,7 +217,7 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 		// The artifact bucket goes last (#264), and only after the poller is gone:
 		// DeleteArtifactBucket deletes the DEFAULT bucket alone, and only when this
 		// account owns it and it carries lagotto's managed tag.
-		bt, berr := teardownArtifactBucket(ctx, d, region, acctID, deployBucket)
+		bt, berr := teardownArtifactBucket(ctx, d, region, acctID, deployBucket, bucketUnread)
 		reportArtifactBucketTeardown(out, bt, deployBucket, region)
 		_, _ = fmt.Fprintf(out, "DynamoDB tables %s are retained; 'lagotto teardown' deletes them.\n", strings.Join(cliTables(), ", "))
 		if berr != nil {
@@ -385,14 +392,12 @@ var deployRegionStack = func(ctx context.Context, d *deploy.Deployer, region, ac
 }
 
 // deployTeardownDeletes are the resources `lagotto deploy --teardown` deletes
-// that RegionStack reads: the poller function, its log group and topic, and
-// the default artifact bucket unless --lambda-bucket names it.
-func deployTeardownDeletes(acctID, region, userBucket string) []string {
-	out := []string{deploy.FunctionResource, deploy.LogGroupResource, deploy.TopicResource}
-	if userBucket != deploy.DefaultBucketName(acctID, region) {
-		out = append(out, deploy.BucketResource)
-	}
-	return out
+// that RegionStack reads and whose unread tags refuse it: the poller
+// function, its log group and topic. The default artifact bucket is not
+// among them (lagotto#368): one whose tags could not be read is kept alone
+// (teardownArtifactBucket), and the rest goes.
+func deployTeardownDeletes() []string {
+	return []string{deploy.FunctionResource, deploy.LogGroupResource, deploy.TopicResource}
 }
 
 // refuseStackRegion refuses a teardown of region when a CloudFormation stack
@@ -435,10 +440,18 @@ type artifactBucketDeleter interface {
 
 // teardownArtifactBucket deletes the default artifact bucket when lagotto
 // manages it (#264). A --lambda-bucket spelled exactly like the default still
-// counts as user-supplied, so then nothing is deleted.
-func teardownArtifactBucket(ctx context.Context, d artifactBucketDeleter, region, acctID, userBucket string) (deploy.BucketTeardown, error) {
-	if userBucket == deploy.DefaultBucketName(acctID, region) {
+// counts as user-supplied, so then nothing is deleted. tagsUnread is why
+// RegionStack could not read the bucket's tags, if it could not: then
+// whether a CloudFormation stack owns it is unknown, so it is kept, and the
+// error says why (lagotto#368).
+func teardownArtifactBucket(ctx context.Context, d artifactBucketDeleter, region, acctID, userBucket string, tagsUnread error) (deploy.BucketTeardown, error) {
+	def := deploy.DefaultBucketName(acctID, region)
+	if userBucket == def {
 		return deploy.BucketTeardown{}, nil
+	}
+	if tagsUnread != nil {
+		return deploy.BucketTeardown{Bucket: def}, fmt.Errorf("artifact bucket %s retained: could not read its tags to tell whether a CloudFormation stack owns it (%w); "+
+			"the rest of the poller is deleted. Once its tags can be read, re-run 'lagotto deploy --teardown --region %s' to delete it", def, tagsUnread, region)
 	}
 	return d.DeleteArtifactBucket(ctx, region, acctID)
 }
@@ -472,10 +485,14 @@ func reportArtifactBucketTeardown(out io.Writer, bt deploy.BucketTeardown, userB
 //
 // The artifact bucket (#264): the default one is deleted when lagotto manages
 // it; a user-supplied --lambda-bucket (userBucket) is named as retained.
-func deployTeardownPrompt(region, acctID, userBucket string) string {
+func deployTeardownPrompt(region, acctID, userBucket string, bucketUnread error) string {
 	def := deploy.DefaultBucketName(acctID, region)
 	bucketLine := fmt.Sprintf(",\nthen the artifact bucket %s and every object version in it, IF this account owns it and it is tagged %s=%s (an untagged one is retained).\n",
 		def, deploy.ManagedTagKey, deploy.ManagedTagValue)
+	if bucketUnread != nil {
+		bucketLine = fmt.Sprintf(".\nRETAINED: the artifact bucket %s: its tags could not be read, so lagotto cannot tell whether a CloudFormation stack owns it (%v),\n",
+			def, bucketUnread)
+	}
 	retainedUser := ""
 	if userBucket != "" {
 		retainedUser = fmt.Sprintf("RETAINED: your --lambda-bucket %s (lagotto never deletes a bucket you supplied),\n", userBucket)

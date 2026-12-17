@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -168,7 +169,7 @@ func (d *Deployer) RegionStack(ctx context.Context, region, accountID string, ta
 		add(TopicResource, t, err)
 		t, err = d.logGroupTagsIfAny(ctx, region, accountID)
 		add(LogGroupResource, t, err)
-		t, err = d.bucketTagsIfAny(ctx, DefaultBucketName(accountID, region), accountID)
+		t, err = d.bucketTagsIfAny(ctx, region, accountID)
 		add(BucketResource, t, err)
 	}
 	for _, name := range tables {
@@ -257,13 +258,34 @@ func (d *Deployer) logGroupTagsIfAny(ctx context.Context, region, accountID stri
 	return out.Tags, nil
 }
 
-// bucketTagsIfAny is the bucket's tags, nil when there is no bucket.
-func (d *Deployer) bucketTagsIfAny(ctx context.Context, bucket, accountID string) (map[string]string, error) {
-	t, err := d.bucketTags(ctx, bucket, accountID)
-	if err != nil && isBucketNotFound(err) {
+// bucketTagsIfAny is the tags of region's default artifact bucket, nil when
+// accountID has no such bucket: there is none of the name, or another account
+// owns the name (lagotto#368). No stack of accountID's owns another account's
+// bucket, and DeleteArtifactBucket, whose every call carries
+// ExpectedBucketOwner, never deletes one, so the latter is absent here as it
+// is to inventory, which lists only the account's own buckets. S3 refuses
+// both another account's bucket and a read this caller may not make with a
+// 403, so a 403 is told apart by listing accountID's own buckets of the name;
+// when they cannot be listed, or the bucket is among them, the read stays
+// failed.
+func (d *Deployer) bucketTagsIfAny(ctx context.Context, region, accountID string) (map[string]string, error) {
+	t, err := d.bucketTags(ctx, DefaultBucketName(accountID, region), accountID)
+	switch {
+	case err == nil:
+		return t, nil
+	case isBucketNotFound(err):
+		return nil, nil
+	case !isS3Forbidden(err):
+		return nil, err
+	}
+	regions, lerr := d.ArtifactBucketRegions(ctx, accountID)
+	if lerr != nil {
+		return nil, fmt.Errorf("%w (and could not tell whether this account owns it: %v)", err, lerr)
+	}
+	if !slices.Contains(regions, region) {
 		return nil, nil
 	}
-	return t, err
+	return nil, err
 }
 
 // tableTagsIfAny is the table's tags, nil when there is no table.

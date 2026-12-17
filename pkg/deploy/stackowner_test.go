@@ -3,10 +3,12 @@ package deploy
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
@@ -19,6 +21,8 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // TestOwningStack (lagotto#348 review): resources belong to the stack any of
@@ -135,6 +139,60 @@ func TestRegionStack(t *testing.T) {
 	}
 	if got := StackRegionReason("lagotto"); !strings.Contains(got, "CloudFormation stack lagotto") || !strings.HasSuffix(got, "then run `lagotto teardown`") {
 		t.Errorf("reason %q", got)
+	}
+}
+
+// TestRegionStackBucketOfAnotherAccount (lagotto#368): S3 answers a 403 both
+// for a default bucket name another account owns (a squatted name) and for
+// this account's bucket whose tags this caller may not read. The first is
+// absent, as it is to inventory, so it stops nothing; the second, a list
+// that cannot tell, and any other failed read are unread. Only a 403 costs
+// the list.
+func TestRegionStackBucketOfAnotherAccount(t *testing.T) {
+	const acct, region = "123456789012", "us-east-1"
+	accessDenied := &smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"}
+	status403 := &awshttp.ResponseError{ResponseError: &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusForbidden}}, Err: errors.New("forbidden")}}
+	for _, tc := range []struct {
+		name    string
+		tagErr  error
+		buckets []string
+		listErr error
+		unread  bool
+		lists   int
+	}{
+		{"another account's name", accessDenied, []string{DefaultBucketName(acct, "us-west-2")}, nil, false, 1},
+		{"another account's name, a bare 403", status403, nil, nil, false, 1},
+		{"this account's, its tags denied", accessDenied, []string{DefaultBucketName(acct, region)}, nil, true, 1},
+		{"a 403, and the list denied", accessDenied, nil, errors.New("AccessDenied: s3:ListAllMyBuckets"), true, 1},
+		{"a throttle", &smithy.GenericAPIError{Code: "SlowDown", Message: "Please reduce your request rate"}, nil, nil, true, 0},
+		{"no bucket", &s3types.NoSuchBucket{Message: aws.String("The specified bucket does not exist")}, nil, nil, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeS3{getTagErr: tc.tagErr, bucketErr: tc.listErr}
+			if tc.buckets != nil {
+				f.bucketsBy = [][]string{tc.buckets}
+			}
+			l := &fakeLambda{getErr: &lambdatypes.ResourceNotFoundException{Message: aws.String("Function not found")}}
+			d := &Deployer{
+				lambda: l, cfn: &keyedCFN{fakeCFN: &fakeCFN{}},
+				sns:  tagSNS{fakeSNS: &fakeSNS{}},
+				logs: tagLogs{fakeLogs: &fakeLogs{}},
+				s3:   f,
+				ddb:  &tagTables{},
+			}
+			got := d.RegionStack(context.Background(), region, acct, nil)
+			if (got.Unread[BucketResource] != nil) != tc.unread || len(got.Unread) > 1 || got.Owner.Owned() {
+				t.Errorf("unread %v owner %+v, want the bucket unread %t", got.Unread, got.Owner, tc.unread)
+			}
+			if tc.listErr != nil && (got.Unread[BucketResource] == nil || !strings.Contains(got.Unread[BucketResource].Error(), "ListAllMyBuckets")) {
+				t.Errorf("unread %v, want the list's error in it", got.Unread)
+			}
+			if n := f.called("ListBuckets"); n != tc.lists {
+				t.Errorf("%d ListBuckets, want %d", n, tc.lists)
+			}
+			f.assertOwnerOnEvery(t, "GetBucketTagging")
+		})
 	}
 }
 

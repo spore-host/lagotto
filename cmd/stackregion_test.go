@@ -84,10 +84,13 @@ func TestTeardownsRefuseAStackRegion(t *testing.T) {
 	if _, err := runTeardownForTest(t); err != nil || !tables.deleted {
 		t.Errorf("unread resources it does not delete: %v, tables deleted %t", err, tables.deleted)
 	}
-	// Nor does deploy --teardown need the tables'.
-	if err := refuseStackRegion("us-east-1", deploy.RegionStackRead{Unread: map[string]error{deploy.TableResource(watchesTable): denied}},
-		deployTeardownDeletes("123456789012", "us-east-1", "")); err != nil {
-		t.Errorf("deploy --teardown with a table unread: %v", err)
+	// Nor does deploy --teardown need the tables', nor the bucket's: a bucket
+	// whose tags could not be read is kept alone (TestDeployTeardownKeepsAnUnreadBucket).
+	for _, what := range []string{deploy.TableResource(watchesTable), deploy.BucketResource} {
+		if err := refuseStackRegion("us-east-1", deploy.RegionStackRead{Unread: map[string]error{what: denied}},
+			deployTeardownDeletes()); err != nil {
+			t.Errorf("deploy --teardown with %s unread: %v", what, err)
+		}
 	}
 	// lagotto's own region: teardown goes ahead.
 	tables = &fakeTables{empty: true}
@@ -97,23 +100,55 @@ func TestTeardownsRefuseAStackRegion(t *testing.T) {
 	}
 }
 
-// TestDeployTeardownDeletes: deploy --teardown deletes the default artifact
-// bucket unless --lambda-bucket names it, so only then is the bucket's tag
-// read one it needs.
-func TestDeployTeardownDeletes(t *testing.T) {
+// TestDeployTeardownKeepsAnUnreadBucket (lagotto#368): when the default
+// artifact bucket's tags could not be read, deploy --teardown cannot tell
+// whether a CloudFormation stack owns it, so it keeps the bucket alone, says
+// why in its prompt and its error, and deletes the rest: the bucket is
+// never deleted and the poller's deletes are not refused.
+func TestDeployTeardownKeepsAnUnreadBucket(t *testing.T) {
 	const acct, region = "123456789012", "us-east-1"
-	has := func(list []string, what string) bool {
-		for _, w := range list {
-			if w == what {
-				return true
-			}
+	def := deploy.DefaultBucketName(acct, region)
+	throttled := errors.New("get bucket tagging: SlowDown: Please reduce your request rate")
+	f := &fakeBucketDeleter{res: deploy.BucketTeardown{Bucket: def, Outcome: deploy.BucketDeleted}}
+	bt, err := teardownArtifactBucket(context.Background(), f, region, acct, "", throttled)
+	if f.calls != 0 {
+		t.Errorf("DeleteArtifactBucket called %d times for a bucket whose tags were not read", f.calls)
+	}
+	for _, want := range []string{"artifact bucket " + def + " retained", "CloudFormation stack", "SlowDown", "the rest of the poller is deleted",
+		"lagotto deploy --teardown --region " + region} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
 		}
-		return false
 	}
-	if got := deployTeardownDeletes(acct, region, ""); !has(got, deploy.BucketResource) || !has(got, deploy.FunctionResource) || has(got, deploy.TableResource(watchesTable)) {
-		t.Errorf("default bucket: %v", got)
+	if bt.Outcome == deploy.BucketDeleted {
+		t.Errorf("outcome %q", bt.Outcome)
 	}
-	if got := deployTeardownDeletes(acct, region, deploy.DefaultBucketName(acct, region)); has(got, deploy.BucketResource) {
-		t.Errorf("--lambda-bucket naming the default: %v", got)
+	// Read, it is deleted as before; a --lambda-bucket naming the default
+	// keeps it with no error.
+	if _, err := teardownArtifactBucket(context.Background(), f, region, acct, "", nil); err != nil || f.calls != 1 {
+		t.Errorf("tags read: calls %d err %v", f.calls, err)
+	}
+	if _, err := teardownArtifactBucket(context.Background(), f, region, acct, def, throttled); err != nil || f.calls != 1 {
+		t.Errorf("--lambda-bucket the default: calls %d err %v", f.calls, err)
+	}
+	// The poller's resources are refused for their own unread tags only.
+	for _, what := range deployTeardownDeletes() {
+		if what == deploy.BucketResource {
+			t.Errorf("deploy --teardown refuses everything for the bucket's tags: %v", deployTeardownDeletes())
+		}
+	}
+	p := deployTeardownPrompt(region, acct, "", throttled)
+	if !strings.Contains(p, "RETAINED: the artifact bucket "+def) || !strings.Contains(p, "SlowDown") || strings.Contains(p, "then the artifact bucket") {
+		t.Errorf("prompt does not say the bucket is kept:\n%s", p)
+	}
+}
+
+// TestDeployTeardownDeletes: deploy --teardown refuses for the unread tags of
+// the poller function, its log group and topic, and of nothing else.
+func TestDeployTeardownDeletes(t *testing.T) {
+	got := deployTeardownDeletes()
+	want := []string{deploy.FunctionResource, deploy.LogGroupResource, deploy.TopicResource}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("deletes %v, want %v", got, want)
 	}
 }

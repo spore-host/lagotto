@@ -288,16 +288,21 @@
         "logs:ListTagsForResource",
         "scheduler:GetScheduleGroup",
         "scheduler:ListTagsForResource",
-        "cloudformation:DescribeStacks",
         "iam:GetRole"
       ],
       "Resource": [
         "arn:aws:iam::123456789012:role/lagotto-capacity-poller-role",
         "arn:aws:lambda:*:123456789012:function:lagotto-capacity-poller",
         "arn:aws:logs:*:123456789012:log-group:/aws/lambda/lagotto-capacity-poller*",
-        "arn:aws:scheduler:*:123456789012:schedule-group/lagotto*",
-        "arn:aws:cloudformation:*:123456789012:stack/lagotto/*"
+        "arn:aws:scheduler:*:123456789012:schedule-group/lagotto*"
       ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:DescribeStacks"
+      ],
+      "Resource": "arn:aws:cloudformation:*:123456789012:stack/*/*"
     },
     {
       "Effect": "Allow",

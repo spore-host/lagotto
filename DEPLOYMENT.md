@@ -1218,6 +1218,15 @@ teardown judges a region by this one rule:
   teardown`, which deletes only the tables, goes ahead when it cannot read
   the poller function's tags (throttled, or `lambda:GetFunction` denied) and
   no table names a stack.
+- The default artifact bucket is the one exception (lagotto#368). A
+  `lagotto-lambda-<account>-<region>` name that another account owns is not
+  this account's, so it stops nothing, as before: no stack of this account's
+  owns it, and the bucket's own deleter refuses it. S3 answers both that and
+  a read this account may not make with a 403, so lagotto tells them apart by
+  listing the account's own buckets of the name (`s3:ListAllMyBuckets`). When
+  it cannot read the tags of this account's bucket, `deploy --teardown`
+  keeps the bucket alone, says so in its prompt and its error, and deletes
+  the rest of the poller; re-run it once the tags can be read.
 - A template region's poller reports its idle verdict, with `phase=kept` rows
   giving that reason, but never removes the region.
 - The last mile counts such a region's poller as a blocker, never as
@@ -1248,12 +1257,17 @@ else by name. The tag is stale once that read finds the stack gone
 (`DELETE_COMPLETE`, or no such stack; one recreated under the same name is
 another stack). A stack it cannot read counts as there.
 
-No new IAM is needed for these reads. The poller's role may already read
-`stack/lagotto/*`, and `lagotto-cli-user` `stack/lagotto*/*`, in every region;
-`lagotto teardown` and `deploy --teardown` are run by an administrator. The
-poller cannot read a stack of another name, so to the poller such a stack's
-region stays kept even once the stack is deleted; `lagotto teardown --plan`
-judges it.
+The poller's role may read every stack of its account
+(`cloudformation:DescribeStacks` on `stack/*/*`, in every region; lagotto#368),
+since a tag may name a stack of any name, such as a `lagotto-prod` a
+migration left. It is the one CloudFormation action the role has, and it only
+reads. Before lagotto#368 it could read only `stack/lagotto/*`: a denied read
+counts as the stack being there, so to such a poller another stack's region,
+and the poller roles with it, stayed kept even once that stack was deleted.
+`lagotto setup` writes the wider grant; until an administrator runs it, a
+poller keeps such a region, which is safe, and `lagotto doctor` reports the
+runtime policy as out of date. `lagotto-cli-user` may read `stack/lagotto*/*`;
+`lagotto teardown` and `deploy --teardown` are run by an administrator.
 
 ```bash
 # Set VERSION to the lagotto release you want, e.g. the one `lagotto version` prints.
