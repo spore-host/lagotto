@@ -1084,10 +1084,14 @@ func evalScheduleState(st State) (Check, bool) {
 			"lagotto extend <watch-id> --ttl <duration>   # re-enables the schedule",
 			"lagotto watch …                              # arming any watch also enables it",
 		}
-		if fix := stackScheduleFix(st); fix != nil {
-			// The watches are polled again at once; the stack's own fixes
-			// keep the schedule so (lagotto#348).
-			c.Fix = append(c.Fix, fix...)
+		if stackScheduleFix(st) != nil {
+			// The watches are polled again at once. The stack's update is
+			// for later: this release's template declares the schedule at
+			// rate(1 hour), so updating the stack now would slow the armed
+			// watches until their poller sets it back (lagotto#348).
+			c.Detail = append(c.Detail, fmt.Sprintf("the schedule is CloudFormation stack %s's: once no watch is active, update the stack with this release's template, "+
+				"which declares it ENABLED (lagotto#348); not before, since the template's rate(1 hour) would slow the armed watches until their poller sets it back to every 5 minutes",
+				st.LegacyStackName))
 		} else {
 			c.Fix = append(c.Fix, "lagotto deploy --region <region>             # a deploy switches it on too (lagotto#348)")
 		}
@@ -1112,13 +1116,19 @@ func evalScheduleState(st State) (Check, bool) {
 // stackScheduleFix is the stack's fix for a DISABLED schedule where doctor
 // found the CloudFormation stack (lagotto#348): update the stack with this
 // release's template, which declares the schedule ENABLED, or delete the
-// stack. It follows the watch commands that re-enable the schedule at once,
-// with active watches, and is the whole fix without. A deploy and a deploy
-// --teardown are not offered: they would change or delete the stack's
-// resources outside CloudFormation. Nil when no stack was found (or none
-// looked for); the Detail names the template for a stack of another name.
+// stack. It is the whole fix with no active watches. With active watches the
+// watch commands, which re-enable the schedule at once, are the fix, and
+// the stack's update waits until no watch is active (the template's rate(1
+// hour) would slow them). A deploy and a deploy --teardown are not offered:
+// they would change or delete the stack's resources outside CloudFormation.
+//
+// Nil when no stack was found (or none looked for), and when the schedule
+// is not in the default group, the one the template declares it in: a
+// schedule in lagotto's group is deploy's (a deploy older than lagotto#348
+// that adopted the stack's resources moved it there), and a deploy is its
+// fix. The Detail names the template for a stack of another name.
 func stackScheduleFix(st State) []string {
-	if st.LegacyStackName == "" || st.LegacyStackErr != nil || !st.LegacyStack {
+	if st.LegacyStackName == "" || st.LegacyStackErr != nil || !st.LegacyStack || st.scheduleGroup() != schedgroup.Default {
 		return nil
 	}
 	return []string{

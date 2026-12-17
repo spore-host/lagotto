@@ -92,10 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rate(5 minutes)`), still in the `default` schedule group. `lagotto doctor`
   now warns about a DISABLED schedule with no active watches (it passed it
   before), with `lagotto deploy` as the fix. Where it finds the
-  CloudFormation stack, both DISABLED findings offer the stack's own fixes
-  instead of a deploy: update the stack with this release's template, or
-  delete it; with watches active, those follow `lagotto extend` and `lagotto
-  watch`, which re-enable the schedule at once. No IAM changes: deploy
+  CloudFormation stack and the schedule is in the `default` group, the
+  template's, it offers no deploy: with no watch active, it offers the
+  stack's own fixes, updating the stack with this release's template or
+  deleting it; with watches active, only `lagotto extend` and `lagotto
+  watch`, which re-enable the schedule at once, and a note to update the
+  stack once no watch is active, since the template's `rate(1 hour)` would
+  slow them. A DISABLED schedule in the `lagotto` group is deploy's, stack
+  or not, and keeps `lagotto deploy` as the fix. No IAM changes: deploy
   already passes the invoke role to the schedule.
 
 ### Security
