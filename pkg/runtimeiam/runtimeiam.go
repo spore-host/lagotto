@@ -814,10 +814,12 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 			"dynamodb:ConditionCheckItem", "dynamodb:Scan", "dynamodb:DescribeTable",
 			"dynamodb:CreateTable", "dynamodb:DeleteTable", "dynamodb:TagResource", "dynamodb:ListTagsOfResource",
 		}, Resource: regional("dynamodb", "table/"+LifecycleTableName)},
-		// The artifact bucket `lagotto deploy` creates (lagotto-lambda-<account>-<region>),
-		// its tags read for the delete guard, emptied of every version and
-		// then deleted.
-		{Effect: "Allow", Action: []string{"s3:GetBucketTagging", "s3:ListBucketVersions", "s3:DeleteBucket"},
+		// The artifact bucket `lagotto deploy` creates (lagotto-lambda-<account>-<region>):
+		// its owner confirmed (HeadBucket with ExpectedBucketOwner, which IAM
+		// authorizes as s3:ListBucket; without it the delete was refused,
+		// lagotto#372), its tags read for the delete guard, emptied of every
+		// version and then deleted.
+		{Effect: "Allow", Action: []string{"s3:ListBucket", "s3:GetBucketTagging", "s3:ListBucketVersions", "s3:DeleteBucket"},
 			Resource: ArtifactBucketARN(partition, accountID)},
 		{Effect: "Allow", Action: []string{"s3:DeleteObject", "s3:DeleteObjectVersion"},
 			Resource: ArtifactBucketARN(partition, accountID) + "/*"},
@@ -856,10 +858,17 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 		// reported as lacking this read alone.
 		{Effect: "Allow", Action: []string{"cloudformation:DescribeStacks"},
 			Resource: regional("cloudformation", "stack/lagotto*/*")},
-		// Every schedule in lagotto's group, the poller's own included, then the
-		// group itself.
+		// Every schedule in lagotto's group, the poller's own included, and its
+		// own in the default group, where a poller deployed before #324, or
+		// whose schedule `lagotto deploy` left there, has it; then the group.
+		// The default group's launch schedules are launchSchedARNs above.
+		// Without the default group's, a reap of such a region failed on its
+		// last step and rolled its jobs back (lagotto#372).
 		{Effect: "Allow", Action: []string{"scheduler:DeleteSchedule"},
-			Resource: regional("scheduler", "schedule/"+schedgroup.Name+"/*")},
+			Resource: []string{
+				regional("scheduler", "schedule/"+schedgroup.Name+"/*"),
+				regional("scheduler", "schedule/"+schedgroup.Default+"/lagotto-capacity-poller"),
+			}},
 		{Effect: "Allow", Action: []string{"scheduler:DeleteScheduleGroup"},
 			Resource: regional("scheduler", "schedule-group/"+schedgroup.Name)},
 		// The one-shot teardown jobs (#326) that remove what the poller cannot

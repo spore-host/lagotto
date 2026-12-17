@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spore-host/lagotto/internal/iamcoverage"
@@ -177,16 +178,31 @@ func pollerCoverageProblems(inventory map[string]string, granted []string, notGr
 	return problems
 }
 
+var (
+	pollerProgOnce sync.Once
+	pollerProg     *iamcoverage.Program
+	pollerProgErr  error
+)
+
+// loadPollerProgram loads the capacity-poller Lambda once for the gates that
+// read it. The Lambda is built for linux/arm64 (pkg/deploy, provided.al2023).
+func loadPollerProgram(t *testing.T) *iamcoverage.Program {
+	t.Helper()
+	pollerProgOnce.Do(func() {
+		pollerProg, pollerProgErr = iamcoverage.Load(iamcoverage.LoadConfig{
+			Dir: "../../lambda/capacity-poller", GOOS: "linux", GOARCH: "arm64",
+			Patterns: []string{"."}, Root: "../..",
+		})
+	})
+	if pollerProgErr != nil {
+		t.Fatal(pollerProgErr)
+	}
+	return pollerProg
+}
+
 // TestPollerPolicyCoversItsCalls is the gate.
 func TestPollerPolicyCoversItsCalls(t *testing.T) {
-	// The Lambda is built for linux/arm64 (pkg/deploy, provided.al2023).
-	prog, err := iamcoverage.Load(iamcoverage.LoadConfig{
-		Dir: "../../lambda/capacity-poller", GOOS: "linux", GOARCH: "arm64",
-		Patterns: []string{"."}, Root: "../..",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	prog := loadPollerProgram(t)
 	var sawHandler bool
 	for _, m := range prog.Mains() {
 		sawHandler = sawHandler || strings.HasSuffix(m.String(), "capacity-poller.handler")

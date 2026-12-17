@@ -257,6 +257,7 @@
     {
       "Effect": "Allow",
       "Action": [
+        "s3:ListBucket",
         "s3:GetBucketTagging",
         "s3:ListBucketVersions",
         "s3:DeleteBucket"
@@ -309,7 +310,10 @@
       "Action": [
         "scheduler:DeleteSchedule"
       ],
-      "Resource": "arn:aws:scheduler:*:123456789012:schedule/lagotto/*"
+      "Resource": [
+        "arn:aws:scheduler:*:123456789012:schedule/lagotto/*",
+        "arn:aws:scheduler:*:123456789012:schedule/default/lagotto-capacity-poller"
+      ]
     },
     {
       "Effect": "Allow",
