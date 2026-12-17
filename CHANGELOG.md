@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The account-wide teardown no longer takes an older lagotto's creator for
+  long gone** (libs v0.58.0, libs#96). A creator of a lagotto built on libs
+  v0.55.0 marks the global scope with no time; an idle `Observe` minutes
+  later (this lagotto's, or an older one's) records it IDLE, and libs v0.57.0
+  dated its idleness from the last activity before that mark. So the CLI's
+  account-wide teardown judged it past its 24 h grace, and its grace-0 claim
+  (`ClaimIfUnchanged` with the item it judged) could take the global lease,
+  and remove the account-wide IAM, minutes after that creator ran. lagotto is
+  now built on libs v0.58.0 (both modules), which dates an IDLE item's
+  idleness from no earlier than its idle record; the claims themselves are
+  unchanged, and a new test (an older creator's mark, then an idle `Observe`,
+  then the actor) shows they wait for the grace. What changes in the REPORT
+  lines:
+  - The actor's (`account-wide REPORT`, from the last mile and `lagotto
+    teardown`): in that case `outcome=waiting why="the global scope has been
+    idle for <d> of its 24h0m0s grace"`, with `<d>` counted from the idle
+    record, where it read `outcome=would-remove` (and reap mode removed);
+    otherwise unchanged. Its claims and idle writes are also refused when a
+    creator's mark it judged has been refreshed by the time it writes, even
+    within the same millisecond, and the run ends `blocked` or `waiting`, as
+    for any creator that marks in between.
+  - The poller's: the `idle-verdict` lines are unchanged. Its claim also
+    refuses a region an older lagotto's `MarkActive` marked within the last
+    hour, as `idle-teardown REPORT region=<r> claim=refused
+    reason="lifecycle: lagotto/<r> not claimable: a creator marked it active
+    within the mark bound"`. With the default 24 h grace the idle clock
+    refused it anyway, so only a `LAGOTTO_IDLE_GRACE` under an hour reports
+    later than before.
+  - The last mile's own lines (`lastmile: ...`): a poller's live lock (its
+    maintenance of leftover one-shot jobs) is reported as a lock, not as a
+    teardown in progress.
+
+### Security
+
+- **Built and tested with Go 1.27.5 and `golang.org/x/net` v0.64.0** (from
+  1.27.4 and v0.62.0), in both modules, for GO-2026-7051 (excessive CPU in
+  IDNA processing in `net/http` and `x/net/idna`) and GO-2026-7052 (excessive
+  CPU in `httputil.ReverseProxy` and HTTP/2 when forwarding many trailers),
+  both reachable from the poller's and the CLI's HTTP clients. The `x/net`
+  bump brings `golang.org/x/crypto` v0.60.0, `x/sync` v0.25.0, `x/sys`
+  v0.50.0, `x/term` v0.48.0 and `x/text` v0.44.0.
+
 ## [0.74.0] - 2026-11-26
 
 ### Changed
