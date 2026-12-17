@@ -359,7 +359,7 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 			_, _ = fmt.Fprintf(out, "  %s\n", a)
 		}
 	}
-	_, _ = fmt.Fprintln(out, "\nArm a watch with 'lagotto watch …' — the poller schedule activates on the first watch.")
+	_, _ = fmt.Fprintln(out, "\nThe poller runs hourly until a watch is armed ('lagotto watch …'), then every 5 minutes.")
 
 	// Legacy-stack detection runs LAST, after the deploy has succeeded, so a
 	// DescribeStacks failure can never be what the user sees instead of a real
