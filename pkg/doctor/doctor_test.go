@@ -18,6 +18,7 @@ import (
 
 	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
+	"github.com/spore-host/lagotto/pkg/schedgroup"
 )
 
 const (
@@ -496,7 +497,8 @@ func TestEvaluate_ScheduleStateMatrix(t *testing.T) {
 		{"idle cadence with no watches", "ENABLED", 0, StatusPass, false, "rate(1 hour)"},
 		{"idle cadence with active watches", "ENABLED", 1, StatusWarn, true, "rate(1 hour)"},
 		{"DISABLED with active watches (silent death)", "DISABLED", 2, StatusFail, true, "rate(5 minutes)"},
-		{"disabled with no watches", "DISABLED", 0, StatusPass, false, "rate(5 minutes)"},
+		// lagotto#348: no poller runs, so the region has no idle backstop.
+		{"disabled with no watches", "DISABLED", 0, StatusWarn, true, "rate(5 minutes)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := healthyState(t)
@@ -531,6 +533,79 @@ func TestEvaluate_ScheduleStateSilentDeathSaysWhatIsHappening(t *testing.T) {
 	for _, want := range []string{"DISABLED", "nothing is polling"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the finding does not mention %q:\n%s", want, body)
+		}
+	}
+}
+
+// TestEvaluate_ScheduleStateDisabledByAStack (lagotto#348): a stack created
+// or updated from a template older than lagotto#348 declares the schedule
+// DISABLED, in the default group. With the stack found and the schedule in
+// that group, and no watch active, its own fixes are offered: update it with
+// this release's template, which declares the schedule ENABLED, or delete
+// it. With watches active, only `lagotto extend` and `lagotto watch`, which
+// re-enable the schedule at once; the stack's update is a note for once no
+// watch is active, since the template's rate(1 hour) would slow them
+// (lagotto#348 review). A lagotto deploy or deploy --teardown is never
+// offered there, since either would change or delete the stack's resources
+// outside CloudFormation. A schedule in lagotto's group is deploy's (a
+// pre-#348 deploy that adopted the stack moved it there): deploy is its fix,
+// stack or not. Either way the detail names the old template, for a stack
+// doctor was not told the name of.
+func TestEvaluate_ScheduleStateDisabledByAStack(t *testing.T) {
+	for _, group := range []string{"", schedgroup.Default, deploy.ScheduleGroupName} {
+		for _, active := range []int{0, 2} {
+			for _, stack := range []bool{true, false} {
+				name := fmt.Sprintf("group=%q active=%d stack=%t", group, active, stack)
+				st := healthyState(t)
+				st.Schedule.State, st.Schedule.Group = "DISABLED", group
+				st.ActiveWatches = active
+				st.LegacyStack, st.LegacyStackStatus = stack, "UPDATE_COMPLETE"
+				c := find(t, Evaluate(st), CheckScheduleState)
+				fixes := strings.Join(c.Fix, "\n")
+				body := strings.Join(c.Detail, "\n")
+				stacks := stack && group != deploy.ScheduleGroupName
+				var want []string // each fix's start, in order
+				if active > 0 {
+					want = append(want, "lagotto extend <watch-id>", "lagotto watch …")
+				}
+				switch {
+				case stacks && active == 0:
+					want = append(want, "aws cloudformation deploy --stack-name lagotto --template-file lagotto-stack.yaml",
+						"aws cloudformation delete-stack --stack-name lagotto --region "+testRegion)
+				case stacks:
+				default:
+					want = append(want, "lagotto deploy --region <region>")
+					if active == 0 {
+						want = append(want, "lagotto deploy --teardown --region <region>")
+					}
+				}
+				if len(c.Fix) != len(want) {
+					t.Errorf("%s: fixes\n%s\nwant %d starting %q", name, fixes, len(want), want)
+					continue
+				}
+				for i, w := range want {
+					if !strings.HasPrefix(c.Fix[i], w) {
+						t.Errorf("%s: fix %d %q, want it to start %q", name, i, c.Fix[i], w)
+					}
+				}
+				if stacks && (strings.Contains(fixes, "lagotto deploy") || strings.Contains(fixes, "migrate-from-cloudformation")) {
+					t.Errorf("%s: a stack schedule's fixes:\n%s", name, fixes)
+				}
+				if stacks && active == 0 && (!strings.Contains(fixes, "declares the schedule ENABLED") || !strings.Contains(fixes, "list-stack-resources") ||
+					!strings.Contains(fixes, "then run 'lagotto teardown'")) {
+					t.Errorf("%s: the stack's fixes:\n%s", name, fixes)
+				}
+				// With watches active the stack's update is a note for later,
+				// never a fix to run now.
+				note := strings.Contains(body, "once no watch is active, update the stack with this release's template") &&
+					strings.Contains(body, "rate(1 hour) would slow the armed watches")
+				if note != (stacks && active > 0) || (active > 0 && strings.Contains(fixes, "aws cloudformation")) {
+					t.Errorf("%s: the later update note is %t:\n%s\nfixes:\n%s", name, note, body, fixes)
+				}
+				if !strings.Contains(body, "CloudFormation template older than lagotto#348 declares") {
+					t.Errorf("%s: the detail does not name the old template:\n%s", name, body)
+				}
+			}
 		}
 	}
 }

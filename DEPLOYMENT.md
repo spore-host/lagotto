@@ -21,7 +21,7 @@ There are two paths:
 | SNS topic | `lagotto-capacity-alerts` (KMS encrypted with `alias/aws/sns`) | `lagotto deploy` |
 | SNS email subscriptions | one per `--notify email:` address, on `lagotto-capacity-alerts`, filtered on the `lagotto_email` message attribute so each address receives only its own watches' events (#240) | `lagotto watch`; removed by the poller (next sweep), `lagotto cancel` or `lagotto notify-gc` once no active watch names the address; deleted with the topic |
 | EventBridge Scheduler schedule group | `lagotto`, tagged (schedules cannot be tagged, so lagotto's live in this group; see [Tags](#tags)) | `lagotto deploy`; deleted, once empty, by `lagotto deploy --teardown` or `lagotto teardown` (#324) |
-| EventBridge schedule | `lagotto-capacity-poller` in schedule group `lagotto` at `rate(5 minutes)`, starts **DISABLED**; an idle poller slows it to `rate(1 hour)` (see [Idle poller](#idle-poller-slow-mode)) | `lagotto deploy` |
+| EventBridge schedule | `lagotto-capacity-poller` in schedule group `lagotto`, created **ENABLED at `rate(1 hour)`**, the idle cadence (lagotto#348); a watch sets it to `rate(5 minutes)` and an idle poller slows it back (see [Idle poller](#idle-poller-slow-mode)) | `lagotto deploy` |
 | IAM role | `lagotto-capacity-poller-role` (execution role; its permissions policy is written by `setup`) | `pkg/runtimeiam`: created by `deploy` or `setup` |
 | IAM role | `lagotto-capacity-poller-scheduler-invoke` (assumed by EventBridge Scheduler) | `pkg/runtimeiam`: created by `deploy` **only** |
 | DynamoDB tables | `lagotto-watches`, `lagotto-match-history` | the CLI: `deploy`, or `watch --local` where no poller is deployed (`setup` creates none, #325); deleted by `lagotto teardown` |
@@ -201,10 +201,30 @@ the work, so a new CLI alone is not enough. From v0.68.0:
 None of these needs a `lagotto setup`: the poller's runtime policy is unchanged
 in v0.68.0 (reminders' live Price List lookups use a grant it already has).
 
-**A deploy never changes the schedule's on/off state or its idle cadence.** Both
-are owned out of band — arming a watch (`watch`, `extend`, `update`) sets the
+**A deploy never switches the schedule off, and never slows it.** The cadence
+is owned out of band — arming a watch (`watch`, `extend`, `update`) sets the
 schedule ENABLED every 5 minutes, and an idle poller slows it to hourly — so a
-re-deploy of a *running* poller leaves it running.
+re-deploy that finds the schedule as it should be leaves it alone, at either
+cadence. One that has to write it (a changed target, a switch-on, a move into
+lagotto's schedule group) writes it ENABLED at `rate(5 minutes)`, whatever
+cadence it read (lagotto#348): that read may be stale, since a watch armed while
+the deploy ran set every 5 minutes, and putting back the hourly cadence the
+deploy read would poll that watch hourly. An idle poller's next run slows it
+again. So a re-deploy of a *running* poller leaves it running, hunting or idle.
+
+**A deploy switches on a schedule it finds DISABLED** (lagotto#348). The poller
+is also its region's idle backstop: only a poller that runs judges its region
+idle, and after the grace removes lagotto there (in this release it only reports
+it). Before lagotto#348, `deploy` created the schedule DISABLED and only a watch
+enabled it, so a region deployed and never watched had a poller that never ran,
+and nothing ever removed it. Now a new schedule is created ENABLED at
+`rate(1 hour)` (about 720 invocations a month), and a re-deploy switches a
+DISABLED one on at `rate(5 minutes)`, whatever cadence it had, which the
+poller's first run, finding nothing to poll, slows to hourly. So switching a
+schedule on never slows a watch armed while the deploy ran, and since a deploy
+never writes DISABLED, a read a concurrent watch made stale cannot switch that
+watch's poller off either. The deploy says what it did:
+`schedule lagotto-capacity-poller: enabled (it was DISABLED, ...)`.
 
 ### Idle poller (slow mode)
 
@@ -630,6 +650,12 @@ A region with no poller (one where you only ran `watch --local`) is never judged
 idle, so nothing removes lagotto there automatically; use `lagotto teardown
 --plan` (below).
 
+A region with a poller is judged whether or not anything was ever watched
+there: `lagotto deploy` creates the poller's schedule ENABLED, at the idle
+cadence (lagotto#348). One a deploy before lagotto#348 left DISABLED, in a
+region never watched, never runs, so nothing judges that region idle;
+`lagotto deploy` switches it on, and `lagotto doctor` warns about it.
+
 ### The grace period
 
 The region must stay idle for **24 h**. `LAGOTTO_IDLE_GRACE` on the poller
@@ -1022,9 +1048,35 @@ before that only `deploy` did), and prints each role it created. Both roles are
 IAM-global, so one `setup` in any region serves every region; `lagotto doctor`'s
 `iam-roles` check confirms they exist.
 
-The template's `PollerSchedule` is in the `default` schedule group and the
-stack's resources carry the template's tags, not the spore.host ones
-([Tags](#tags)); every lagotto command still finds a schedule in `default`.
+The template declares the poller schedule as `lagotto deploy` creates it
+(lagotto#348): ENABLED, at `rate(1 hour)`, so the poller runs, and judges its
+region idle, from the start. A stack created or updated from a template older
+than lagotto#348 declares it DISABLED: its poller runs only once a watch has
+enabled it, so nothing judges a region that was never watched idle, and
+`lagotto doctor` warns about it. Update the stack with this release's template
+(step 3 below, with the same stack name). Where doctor finds the stack and
+the schedule is in the `default` group, where the template declares it, it
+never offers a `lagotto deploy`, which would change the stack's resources
+outside CloudFormation. With no watch active it offers that update, or
+deleting the stack. With watches active it offers only `lagotto extend` and
+`lagotto watch`, which re-enable the schedule at once, and notes the update
+for once no watch is active: the template's `rate(1 hour)` would slow the
+armed watches until their poller sets it back. A DISABLED schedule in the
+`lagotto` group is deploy's (a deploy older than lagotto#348 that adopted the
+stack's resources moved it there), so doctor offers `lagotto deploy` for it,
+stack or not. Once the stack has the schedule,
+watches and the poller change its cadence and state; CloudFormation leaves that
+drift alone, but a later stack update that changes the schedule writes
+`rate(1 hour)` again. A watch active then is polled within the hour, and its
+poller sets `rate(5 minutes)` back (`lagotto extend` does at once).
+
+The template's `PollerSchedule` is in the `default` schedule group, not in the
+`lagotto` group `lagotto deploy` uses: `lagotto deploy` creates, tags and deletes
+that group itself, so a stack that owned it would share it with a deploy in the
+same region, and moving an existing stack's schedule into another group would
+replace a named resource. The stack's resources carry the template's tags, not
+the spore.host ones ([Tags](#tags)); every lagotto command still finds a
+schedule in `default`.
 
 ```bash
 # Set VERSION to the lagotto release you want, e.g. the one `lagotto version` prints.
@@ -1100,8 +1152,10 @@ That:
 
 Every refusal before step 4 deletes the change set unexecuted and leaves the
 stack untouched, and prints the manual procedure. A Dynamic re-evaluation
-commonly refuses on the schedule's `State`: the legacy template stores it
-`DISABLED`, so run the migration while no watch is active.
+commonly refuses on the schedule's `State` or `ScheduleExpression`: a legacy
+template stores it `DISABLED` at `rate(5 minutes)`, and this release's ENABLED at
+`rate(1 hour)`, the state of a poller with no active watch. So run the migration
+while no watch is active, after updating the stack to this release's template.
 
 (`delete-stack --retain-resources` is not usable here: CloudFormation accepts it
 only for a stack already in `DELETE_FAILED`.)

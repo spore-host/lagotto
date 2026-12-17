@@ -225,10 +225,12 @@ func (d *Deployer) infraTags(region, component string) map[string]string {
 //  4. EnsurePollerFunction — converged onto the shape the SAM template declared.
 //  5. ensureScheduleGroup + EnsurePollerSchedule — lagotto's tagged schedule
 //     group (#324), then the schedule in it, targeting the function and the
-//     CLI-owned Scheduler invoke role. Created DISABLED; an existing schedule's
-//     state is passed through untouched, so a deploy can never switch off a
-//     running poller. One in the default group (from before #324) is moved
-//     into lagotto's.
+//     CLI-owned Scheduler invoke role. Created ENABLED at the idle cadence,
+//     and one found DISABLED is switched on (lagotto#348: the poller is the
+//     region's idle backstop); deploy never writes DISABLED, so it can never
+//     switch off a running poller, and writes over a schedule only at the
+//     normal cadence, so it never slows a watch armed since it read it. One
+//     in the default group (from before #324) is moved into lagotto's.
 //
 // Every resource is created with the spore.host tags (#324, pkg/managedtags),
 // and an existing one gains those it lacks.

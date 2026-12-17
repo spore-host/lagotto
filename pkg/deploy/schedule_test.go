@@ -9,7 +9,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
+	"gopkg.in/yaml.v3"
+
+	cfn "github.com/spore-host/lagotto/deployment/cloudformation"
 	"github.com/spore-host/lagotto/pkg/pollcadence"
+	"github.com/spore-host/lagotto/pkg/schedgroup"
 )
 
 var (
@@ -34,10 +38,12 @@ func liveSchedule(state schedulertypes.ScheduleState) *scheduler.GetScheduleOutp
 	}
 }
 
-// TestEnsurePollerSchedule_CreatesDisabledWhenAbsent: on a fresh deploy nothing
-// is watching yet, so the schedule must start DISABLED — otherwise the poller
-// starts billing invocations immediately. `lagotto watch` enables it.
-func TestEnsurePollerSchedule_CreatesDisabledWhenAbsent(t *testing.T) {
+// TestEnsurePollerSchedule_CreatesEnabledIdleWhenAbsent (lagotto#348): on a
+// fresh deploy nothing is watching yet, so the schedule starts at the idle
+// cadence, hourly, but ENABLED: the poller is the region's idle backstop, and
+// one that never runs never judges its region idle, so nothing removes it.
+// `lagotto watch` sets it to every 5 minutes.
+func TestEnsurePollerSchedule_CreatesEnabledIdleWhenAbsent(t *testing.T) {
 	fsc := &fakeScheduler{getErr: &schedulertypes.ResourceNotFoundException{}}
 	d, _ := testDeployer(nil, nil, fsc)
 
@@ -52,14 +58,14 @@ func TestEnsurePollerSchedule_CreatesDisabledWhenAbsent(t *testing.T) {
 		t.Fatalf("CreateSchedule called %d times, want 1", len(fsc.createCalls))
 	}
 	c := fsc.createCalls[0]
-	if c.State != schedulertypes.ScheduleStateDisabled {
-		t.Errorf("State = %q, want DISABLED on create", c.State)
+	if c.State != schedulertypes.ScheduleStateEnabled {
+		t.Errorf("State = %q, want ENABLED on create (lagotto#348)", c.State)
 	}
 	if aws.ToString(c.Name) != PollerScheduleName {
 		t.Errorf("Name = %q, want %q", aws.ToString(c.Name), PollerScheduleName)
 	}
-	if aws.ToString(c.ScheduleExpression) != "rate(5 minutes)" {
-		t.Errorf("ScheduleExpression = %q, want rate(5 minutes)", aws.ToString(c.ScheduleExpression))
+	if aws.ToString(c.ScheduleExpression) != "rate(1 hour)" {
+		t.Errorf("ScheduleExpression = %q, want rate(1 hour), the idle cadence", aws.ToString(c.ScheduleExpression))
 	}
 	if c.FlexibleTimeWindow == nil || c.FlexibleTimeWindow.Mode != schedulertypes.FlexibleTimeWindowModeOff {
 		t.Errorf("FlexibleTimeWindow = %+v, want Mode OFF", c.FlexibleTimeWindow)
@@ -139,22 +145,141 @@ func TestEnsurePollerSchedule_PreservesEnabledStateOnUpdate(t *testing.T) {
 	}
 }
 
-// TestEnsurePollerSchedule_PreservesDisabledStateOnUpdate: the mirror image — an
-// idle (self-disabled) poller must not be switched on by a deploy either.
-func TestEnsurePollerSchedule_PreservesDisabledStateOnUpdate(t *testing.T) {
-	cur := liveSchedule(schedulertypes.ScheduleStateDisabled)
-	cur.ScheduleExpression = strptr("rate(10 minutes)")
-	fsc := &fakeScheduler{getOut: cur}
-	d, _ := testDeployer(nil, nil, fsc)
+// TestEnsurePollerSchedule_SwitchesOnADisabledSchedule (lagotto#348): a
+// schedule found DISABLED (an older deploy that was never watched, or a poller
+// older than #323 that went idle) is switched on, at the normal cadence
+// whatever cadence it had, and the action says so. Its other fields
+// converged, that is the only change; drifted too, one UpdateSchedule does
+// both. A deploy never writes DISABLED.
+func TestEnsurePollerSchedule_SwitchesOnADisabledSchedule(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		drift      bool
+		expr       string
+		wantAction string
+	}{
+		{"converged otherwise", false, pollerScheduleExpression, actionEnabled},
+		{"drifted too", true, pollerScheduleExpression, ActionConfigUpdated + ", " + actionEnabled},
+		{"at the idle cadence", false, pollcadence.IdleExpression, actionEnabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cur := liveSchedule(schedulertypes.ScheduleStateDisabled)
+			cur.ScheduleExpression = strptr(tc.expr)
+			if tc.drift {
+				cur.Target.Arn = strptr("arn:aws:lambda:us-east-1:123456789012:function:stale")
+			}
+			fsc := &fakeScheduler{getOut: cur}
+			d, _ := testDeployer(nil, nil, fsc)
 
-	if _, err := d.EnsurePollerSchedule(context.Background(), testFnARN, testRoleARN); err != nil {
-		t.Fatalf("EnsurePollerSchedule: %v", err)
+			action, err := d.EnsurePollerSchedule(context.Background(), testFnARN, testRoleARN)
+			if err != nil {
+				t.Fatalf("EnsurePollerSchedule: %v", err)
+			}
+			if action != tc.wantAction {
+				t.Errorf("action = %q, want %q", action, tc.wantAction)
+			}
+			if len(fsc.updateCalls) != 1 {
+				t.Fatalf("UpdateSchedule called %d times, want 1", len(fsc.updateCalls))
+			}
+			u := fsc.updateCalls[0]
+			if u.State != schedulertypes.ScheduleStateEnabled {
+				t.Errorf("State = %q, want ENABLED (lagotto#348)", u.State)
+			}
+			// The normal cadence, whatever was read: it never slows a watch
+			// armed meanwhile; the poller's first run slows it to hourly.
+			if got := aws.ToString(u.ScheduleExpression); got != pollcadence.NormalExpression {
+				t.Errorf("ScheduleExpression = %q, want %q", got, pollcadence.NormalExpression)
+			}
+			if aws.ToString(u.Target.Arn) != testFnARN {
+				t.Errorf("Target.Arn = %q, want %q", aws.ToString(u.Target.Arn), testFnARN)
+			}
+		})
 	}
-	if len(fsc.updateCalls) != 1 {
-		t.Fatalf("UpdateSchedule called %d times, want 1", len(fsc.updateCalls))
+}
+
+// TestEnsurePollerSchedule_NeverSlowsAWatchArmedMeanwhile is the race the
+// lagotto#348 review found. A deploy reads the poller schedule at the idle
+// cadence (DISABLED, left so by an old poller; or ENABLED, slowed by an idle
+// one). Before the deploy writes, `lagotto watch` arms it: it bumps the epoch
+// and sets it ENABLED at the normal cadence (pkg/arm's ArmPollSchedule:
+// re-read, then pollcadence.SetFrom). The deploy's write (a switch-on, a
+// config update, a move out of the default group) must not put back the
+// cadence it read, which would leave the new watch polled hourly: a deploy
+// writes the normal cadence over any schedule it found.
+func TestEnsurePollerSchedule_NeverSlowsAWatchArmedMeanwhile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		group string
+		state schedulertypes.ScheduleState
+		drift bool
+	}{
+		{"a DISABLED schedule, switched on", "lagotto", schedulertypes.ScheduleStateDisabled, false},
+		{"a DISABLED schedule that drifted, switched on and updated", "lagotto", schedulertypes.ScheduleStateDisabled, true},
+		{"an idle schedule that drifted, updated", "lagotto", schedulertypes.ScheduleStateEnabled, true},
+		{"an idle schedule in the default group, moved", "default", schedulertypes.ScheduleStateEnabled, false},
+		{"a DISABLED schedule in the default group, moved", "default", schedulertypes.ScheduleStateDisabled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cur := liveSchedule(tc.state)
+			cur.ScheduleExpression = strptr(pollcadence.IdleExpression)
+			if tc.drift {
+				cur.Target.Arn = strptr("arn:aws:lambda:us-east-1:123456789012:function:stale")
+			}
+			sc := &fakeScheduler{groupExists: true, schedules: map[string]*scheduler.GetScheduleOutput{tc.group: cur}}
+			armed := false
+			sc.beforeWrite = func() {
+				// lagotto watch, between the deploy's read and its write.
+				if _, err := pollcadence.Set(ctx, sc, PollerScheduleName, pollcadence.NormalExpression); err != nil {
+					t.Fatalf("arming: %v", err)
+				}
+				armed = true
+			}
+			d, _ := testDeployer(nil, nil, sc)
+			if _, err := d.EnsurePollerSchedule(ctx, testFnARN, testRoleARN); err != nil {
+				t.Fatalf("EnsurePollerSchedule: %v", err)
+			}
+			if !armed {
+				t.Fatal("the deploy wrote nothing, so the race was not run")
+			}
+			got := sc.schedules[schedgroup.Name]
+			if got == nil || len(sc.schedules) != 1 {
+				t.Fatalf("schedules after the deploy: %v", sc.schedules)
+			}
+			if !pollcadence.At(got, pollcadence.NormalExpression) {
+				t.Errorf("the watch armed during the deploy is polled at %s (%s); want ENABLED at %s",
+					aws.ToString(got.ScheduleExpression), got.State, pollcadence.NormalExpression)
+			}
+		})
 	}
-	if fsc.updateCalls[0].State != schedulertypes.ScheduleStateDisabled {
-		t.Errorf("State = %q, want DISABLED preserved", fsc.updateCalls[0].State)
+}
+
+// TestEnsurePollerSchedule_NeverWritesDisabled: whatever state and cadence a
+// deploy finds, and whichever path it takes (create, converge, move, a raced
+// create), it never writes DISABLED, so a read made stale by a watch that
+// enabled the schedule meanwhile cannot switch the poller off.
+func TestEnsurePollerSchedule_NeverWritesDisabled(t *testing.T) {
+	for _, st := range []schedulertypes.ScheduleState{schedulertypes.ScheduleStateEnabled, schedulertypes.ScheduleStateDisabled} {
+		for _, expr := range []string{pollcadence.NormalExpression, pollcadence.IdleExpression, "rate(10 minutes)"} {
+			cur := liveSchedule(st)
+			cur.ScheduleExpression = strptr(expr)
+			cur.Target.Arn = strptr("arn:aws:lambda:us-east-1:123456789012:function:stale")
+			fsc := &fakeScheduler{getOut: cur}
+			d, _ := testDeployer(nil, nil, fsc)
+			if _, err := d.EnsurePollerSchedule(context.Background(), testFnARN, testRoleARN); err != nil {
+				t.Fatalf("%s %s: %v", st, expr, err)
+			}
+			for _, u := range fsc.updateCalls {
+				if u.State != schedulertypes.ScheduleStateEnabled {
+					t.Errorf("%s %s: UpdateSchedule State %q", st, expr, u.State)
+				}
+			}
+			for _, c := range fsc.createCalls {
+				if c.State != schedulertypes.ScheduleStateEnabled {
+					t.Errorf("%s %s: CreateSchedule State %q", st, expr, c.State)
+				}
+			}
+		}
 	}
 }
 
@@ -283,8 +408,8 @@ func TestEnsurePollerSchedule_CreateErrorPropagates(t *testing.T) {
 	}
 }
 
-// TestScheduleDiffers_IgnoresState documents that State is deliberately outside
-// the comparison — it is not deploy's to decide.
+// TestScheduleDiffers_IgnoresState documents that State is outside this
+// comparison: convergePollerSchedule only switches a schedule on.
 func TestScheduleDiffers_IgnoresState(t *testing.T) {
 	for _, st := range []schedulertypes.ScheduleState{
 		schedulertypes.ScheduleStateEnabled, schedulertypes.ScheduleStateDisabled,
@@ -315,10 +440,12 @@ func TestScheduleDiffers_IgnoresState(t *testing.T) {
 	}
 }
 
-// TestEnsurePollerSchedule_KeepsIdleCadence (#323): an idle poller slowed its
-// schedule to the idle cadence. That is not drift: a deploy leaves it alone,
-// and an update for another reason keeps it rather than reasserting 5 minutes.
-func TestEnsurePollerSchedule_KeepsIdleCadence(t *testing.T) {
+// TestEnsurePollerSchedule_IdleCadenceIsNotDrift (#323): an idle poller
+// slowed its schedule to the idle cadence. That is not drift: a deploy leaves
+// it alone. An update for another reason writes the normal cadence (the
+// cadence it read may predate a watch armed since: lagotto#348), and the
+// poller's next run slows it again.
+func TestEnsurePollerSchedule_IdleCadenceIsNotDrift(t *testing.T) {
 	cur := liveSchedule(schedulertypes.ScheduleStateEnabled)
 	cur.ScheduleExpression = strptr(pollcadence.IdleExpression)
 	if scheduleDiffers(cur, testFnARN, testRoleARN) {
@@ -334,8 +461,8 @@ func TestEnsurePollerSchedule_KeepsIdleCadence(t *testing.T) {
 	if len(fsc.updateCalls) != 1 {
 		t.Fatalf("UpdateSchedule called %d times, want 1", len(fsc.updateCalls))
 	}
-	if got := aws.ToString(fsc.updateCalls[0].ScheduleExpression); got != pollcadence.IdleExpression {
-		t.Errorf("ScheduleExpression = %q, want the idle cadence kept", got)
+	if got := aws.ToString(fsc.updateCalls[0].ScheduleExpression); got != pollcadence.NormalExpression {
+		t.Errorf("ScheduleExpression = %q, want the normal cadence", got)
 	}
 }
 
@@ -361,4 +488,60 @@ func TestDeletePollerSchedule_AbsentIsNotAnError(t *testing.T) {
 	if err := d3.deletePollerSchedule(context.Background(), ScheduleGroupName); err == nil {
 		t.Error("a real delete failure must surface")
 	}
+}
+
+// TestTemplateScheduleMatchesDeploy (lagotto#348): the CloudFormation
+// template declares the poller schedule as `lagotto deploy` creates it:
+// the same name and description, ENABLED at the idle cadence, with no
+// flexible window. A template that declared it DISABLED left a stack never
+// watched with a poller that never ran, and nothing ever judged that region
+// idle. Its group stays the default one (see the template's comment).
+func TestTemplateScheduleMatchesDeploy(t *testing.T) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(cfn.StackTemplate), &doc); err != nil {
+		t.Fatal(err)
+	}
+	props := yamlPath(&doc, "Resources", "CapacityPollerSchedule", "Properties")
+	if props == nil {
+		t.Fatal("the template has no CapacityPollerSchedule properties")
+	}
+	scalar := func(path ...string) string {
+		if n := yamlPath(props, path...); n != nil {
+			return n.Value
+		}
+		return ""
+	}
+	for _, c := range []struct{ field, got, want string }{
+		{"Name", scalar("Name"), PollerScheduleName},
+		{"Description", scalar("Description"), pollerScheduleDescription},
+		{"ScheduleExpression", scalar("ScheduleExpression"), pollerScheduleCreateExpression},
+		{"State", scalar("State"), string(schedulertypes.ScheduleStateEnabled)},
+		{"FlexibleTimeWindow.Mode", scalar("FlexibleTimeWindow", "Mode"), string(schedulertypes.FlexibleTimeWindowModeOff)},
+		{"GroupName", scalar("GroupName"), ""},
+	} {
+		if c.got != c.want {
+			t.Errorf("template CapacityPollerSchedule %s = %q, want %q (as lagotto deploy creates it)", c.field, c.got, c.want)
+		}
+	}
+}
+
+// yamlPath walks mapping keys from n (a document or a mapping node).
+func yamlPath(n *yaml.Node, keys ...string) *yaml.Node {
+	if n != nil && n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
+		n = n.Content[0]
+	}
+	for _, k := range keys {
+		if n == nil || n.Kind != yaml.MappingNode {
+			return nil
+		}
+		var next *yaml.Node
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == k {
+				next = n.Content[i+1]
+				break
+			}
+		}
+		n = next
+	}
+	return n
 }

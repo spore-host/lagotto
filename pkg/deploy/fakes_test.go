@@ -257,6 +257,20 @@ type fakeScheduler struct {
 	listInputs []*scheduler.ListSchedulesInput
 	deleted    []string
 	deleteErrs map[string]error
+
+	// beforeWrite, when set, runs once, just before the first CreateSchedule
+	// or UpdateSchedule is applied: the point another program (a `lagotto
+	// watch` arming the schedule) can act between a deploy's read and its
+	// write.
+	beforeWrite func()
+}
+
+// interleave runs and clears beforeWrite.
+func (f *fakeScheduler) interleave() {
+	if h := f.beforeWrite; h != nil {
+		f.beforeWrite = nil
+		h()
+	}
 }
 
 func (f *fakeScheduler) ListSchedules(_ context.Context, in *scheduler.ListSchedulesInput, _ ...func(*scheduler.Options)) (*scheduler.ListSchedulesOutput, error) {
@@ -326,6 +340,7 @@ func (f *fakeScheduler) GetSchedule(_ context.Context, in *scheduler.GetSchedule
 }
 
 func (f *fakeScheduler) CreateSchedule(_ context.Context, in *scheduler.CreateScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleOutput, error) {
+	f.interleave()
 	f.createCalls = append(f.createCalls, in)
 	f.log.add("CreateSchedule " + aws.ToString(in.GroupName))
 	if f.createErr != nil {
@@ -392,7 +407,24 @@ func (f *fakeScheduler) TagResource(_ context.Context, in *scheduler.TagResource
 }
 
 func (f *fakeScheduler) UpdateSchedule(_ context.Context, in *scheduler.UpdateScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.UpdateScheduleOutput, error) {
+	f.interleave()
 	f.updateCalls = append(f.updateCalls, in)
+	if f.schedules != nil {
+		// A full PUT, as in the service: the stored schedule becomes the input.
+		group := aws.ToString(in.GroupName)
+		if group == "" {
+			group = "default"
+		}
+		if f.schedules[group] == nil {
+			return nil, &schedulertypes.ResourceNotFoundException{Message: aws.String("no such schedule")}
+		}
+		f.schedules[group] = &scheduler.GetScheduleOutput{
+			Name: in.Name, Description: in.Description, ScheduleExpression: in.ScheduleExpression,
+			FlexibleTimeWindow: in.FlexibleTimeWindow, Target: in.Target, State: in.State,
+			ScheduleExpressionTimezone: in.ScheduleExpressionTimezone, KmsKeyArn: in.KmsKeyArn,
+			StartDate: in.StartDate, EndDate: in.EndDate, ActionAfterCompletion: in.ActionAfterCompletion,
+		}
+	}
 	return &scheduler.UpdateScheduleOutput{}, nil
 }
 

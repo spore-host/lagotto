@@ -56,10 +56,13 @@ import (
 const (
 	// NormalExpression is the poll cadence while any watch is active or any
 	// scheduled launch is pending. It is also the cadence `lagotto deploy`
-	// creates the schedule with (pkg/deploy).
+	// writes over a schedule it found (pkg/deploy, lagotto#348): only the
+	// poller, under the epoch guard, slows the schedule.
 	NormalExpression = "rate(5 minutes)"
 	// IdleExpression is the cadence of an idle poller: still ENABLED, so a
-	// watch armed by any lagotto version is polled within the hour.
+	// watch armed by any lagotto version is polled within the hour. It is
+	// also the cadence `lagotto deploy` creates the schedule with, ENABLED
+	// (pkg/deploy, lagotto#348: the poller is its region's idle backstop).
 	IdleExpression = "rate(1 hour)"
 	// IdleInterval is [IdleExpression]'s interval: how far apart an idle
 	// poller's runs are scheduled. The idle teardown's grace slack is a
@@ -175,8 +178,8 @@ type Result struct {
 // launches) and reports whether there is none; it runs AFTER the epoch is
 // read. An error from idle leaves the schedule as it is.
 //
-// A schedule found DISABLED (by a poller older than #323, or a fresh deploy)
-// is enabled when there is work. An idle poller that cannot read or
+// A schedule found DISABLED (by a poller older than #323, or a deploy older
+// than lagotto#348) is enabled when there is work. An idle poller that cannot read or
 // conditionally write the epoch does not slow down: without the guard it
 // could undo a concurrent arming.
 func Reconcile(ctx context.Context, sched ScheduleAPI, name string, ep Epoch, idle func(context.Context) (bool, error)) (Result, error) {

@@ -399,6 +399,8 @@ type mworld struct {
 	passes    []int
 	// pollerReport: the pollers run in report mode (the CLI in reap).
 	pollerReport bool
+	// mustDrain: see scenario.mustDrain.
+	mustDrain bool
 	// waitAdvances: see scenario.waitAdvances.
 	waitAdvances bool
 	creatorWait  time.Duration // the creators' WaitTimeout, with waitAdvances
@@ -444,8 +446,9 @@ type mworld struct {
 type regionSpec struct {
 	name string
 	// deployed: lagotto's tables, poller and schedule are there; enabled:
-	// the rate schedule is ENABLED (a watch armed it) rather than DISABLED
-	// (as deploy creates it: lagotto#348).
+	// the rate schedule is ENABLED (as deploy creates it since lagotto#348,
+	// or a watch armed it) rather than DISABLED (as a deploy before
+	// lagotto#348 left it, never watched).
 	deployed, enabled bool
 	// item: "absent", "idle" (25 h), "idling" (3 h: lagotto#344),
 	// "active", "stale" (a teardown whose holder died).
@@ -1325,8 +1328,8 @@ func (m *mworld) ensureIAM() {
 }
 
 // deployActor is `lagotto deploy` in region (both marks, the IAM, the
-// tables, the poller, its rate schedule DISABLED) and then a watch, which
-// arms the schedule.
+// tables, the poller, its rate schedule ENABLED: lagotto#348) and then a
+// watch, which arms the schedule.
 func (m *mworld) deployActor(region string) *actor { return m.deployActorFailing(region, false) }
 
 // deployActorFailing is deployActor; fails: it fails (an artifact fetch
@@ -1334,9 +1337,24 @@ func (m *mworld) deployActor(region string) *actor { return m.deployActorFailing
 // poller, and settles the region's jobs on the way out, as cmd's deploy
 // does on every path.
 func (m *mworld) deployActorFailing(region string, fails bool) *actor {
+	return m.deployActorWith(region, fails, true)
+}
+
+// deployOnlyActor is `lagotto deploy` in region with no watch after it
+// (lagotto#348): its poller's schedule as deploy left it.
+func (m *mworld) deployOnlyActor(region string) *actor {
+	return m.deployActorWith(region, false, false)
+}
+
+// deployActorWith is deployActor; fails as deployActorFailing; watch: a
+// watch follows the deploy.
+func (m *mworld) deployActorWith(region string, fails, watch bool) *actor {
 	name := "deploy " + region
-	if fails {
+	switch {
+	case fails:
 		name = "failing deploy " + region
+	case !watch:
+		name = "deploy (no watch) " + region
 	}
 	return &actor{name: name, noCrash: true, run: func(ctx context.Context) {
 		done, ok := m.mark(ctx, m.client(name), region, mDeploy)
@@ -1352,8 +1370,7 @@ func (m *mworld) deployActorFailing(region string, fails bool) *actor {
 			return
 		}
 		park(ctx, "deploy creates the region")
-		r := inventorytest.Deployed(region, acct)
-		r.Schedules[0].State = "DISABLED"
+		r := inventorytest.Deployed(region, acct) // its rate schedule ENABLED (lagotto#348)
 		old := m.regionFacts(region)
 		for _, s := range old.Schedules {
 			if s.Group == runtimeiam.TeardownScheduleGroup {
@@ -1366,7 +1383,9 @@ func (m *mworld) deployActorFailing(region string, fails bool) *actor {
 			}
 		}
 		m.src.SetRegion(r)
-		m.watchActor(region).run(ctx)
+		if watch {
+			m.watchActor(region).run(ctx)
+		}
 	}}
 }
 
@@ -1855,7 +1874,13 @@ func (m *mworld) finish() {
 		f := m.regionFacts(r)
 		it, ok := m.item(r)
 		if f.Function != nil || len(m.pendingJobs(r)) > 0 || (ok && m.client("model").InUse(it, CreatorMarkBound)) {
-			return // not drained: a never-watched poller (lagotto#348), or a watch --local region
+			// Not drained: a never-watched poller from before lagotto#348
+			// (DISABLED), or a watch --local region.
+			if m.mustDrain {
+				m.violate("lagotto#348: %s is not drained (function %t, jobs %v, item in use %t): its poller never removed it [%s]",
+					r, f.Function != nil, m.pendingJobs(r), ok && m.client("model").InUse(it, CreatorMarkBound), m.snapshot())
+			}
+			return
 		}
 	}
 	m.advance(time.Hour)
@@ -1902,6 +1927,9 @@ type scenario struct {
 	crashAfter string
 	// pollerReport: the pollers run in report mode, the CLI in reap.
 	pollerReport bool
+	// mustDrain: every region must end drained, so LIVENESS is checked: a
+	// region the drain leaves a poller in is a counterexample (lagotto#348).
+	mustDrain bool
 	// waitAdvances: a creator's wait for a lease takes time (CreatorWait).
 	waitAdvances bool
 }
@@ -1909,6 +1937,7 @@ type scenario struct {
 func (s scenario) build() (*mworld, []*actor) {
 	m := newMWorld(s.reap, s.global, s.specs...)
 	m.pollerReport = s.pollerReport
+	m.mustDrain = s.mustDrain
 	m.waitAdvances = s.waitAdvances
 	m.actors = s.actors(m)
 	return m, m.actors
@@ -2029,10 +2058,19 @@ func modelScenarios(long bool) []scenario {
 			actors: acts(cli("cli", 0)), maxCrash: 1, maxFail: 1, kinds: k},
 		scenario{name: "a dead regional item and the CLI", reap: true, specs: []regionSpec{{name: mA, item: "stale"}, empty(mB)},
 			actors: acts(cli("cli", 0), clock), maxPreempt: p, maxCrash: 1, maxFail: 1, kinds: k},
-		// What keeps the account-wide resources: a never-watched poller
-		// (lagotto#348), and a watch --local region.
-		scenario{name: "a never-watched poller", reap: true, specs: []regionSpec{{name: mA, deployed: true, item: "absent"}},
+		// What keeps the account-wide resources: a never-watched poller a
+		// deploy before lagotto#348 left DISABLED, which never runs, and a
+		// watch --local region.
+		scenario{name: "a never-watched poller from before lagotto#348 (DISABLED)", reap: true, specs: []regionSpec{{name: mA, deployed: true, item: "absent"}},
 			actors: acts(cli("cli", 0)), maxCrash: 1, maxFail: 1, kinds: k},
+		// lagotto#348: deploy creates the schedule ENABLED, so a region
+		// deployed and never watched has a poller that runs, judges it idle
+		// and, after the grace, removes it: LIVENESS holds once it has, with
+		// a CLI run before, and one during, the drain's poller runs.
+		scenario{name: "a never-watched poller (lagotto#348)", reap: true, mustDrain: true, specs: []regionSpec{{name: mA, deployed: true, enabled: true, item: "absent"}},
+			actors: acts(cli("cli", 0), tick(mA)), maxPreempt: p, maxCrash: 1, maxFail: 1, kinds: k},
+		scenario{name: "a deploy, never watched (lagotto#348)", reap: true, mustDrain: true, specs: []regionSpec{empty(mA)},
+			actors: acts(func(m *mworld) *actor { return m.deployOnlyActor(mA) }, tick(mA), cli("cli", 0)), maxPreempt: p, maxFail: 1, kinds: k},
 		scenario{name: "a watch --local region", reap: true, specs: []regionSpec{{name: mA, item: "active"}},
 			actors: acts(cli("cli", 0)), maxCrash: 1, maxFail: 1, kinds: k},
 		// `lagotto teardown` in a region (its item claimed as judged)

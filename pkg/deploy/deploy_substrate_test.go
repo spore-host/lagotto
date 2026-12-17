@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
 
+	"github.com/spore-host/lagotto/pkg/pollcadence"
 	"github.com/spore-host/lagotto/pkg/testutil"
 )
 
@@ -329,8 +330,8 @@ func TestSubstrate_Deploy_IsIdempotent(t *testing.T) {
 // TestSubstrate_Deploy_PreservesEnabledSchedule is the #154 central guarantee at
 // the Deploy level (EnsurePollerSchedule has its own narrower version):
 //
-//	lagotto deploy  → schedule created DISABLED
-//	lagotto watch   → enablePollSchedule flips it to ENABLED
+//	lagotto deploy  → schedule created ENABLED, hourly (lagotto#348)
+//	lagotto watch   → arms it (ENABLED)
 //	lagotto deploy  → MUST NOT turn the running poller back off
 func TestSubstrate_Deploy_PreservesEnabledSchedule(t *testing.T) {
 	d := substrateDeployer(t)
@@ -575,8 +576,9 @@ func TestDeploy_WiresTheTopicARNAndScheduleTarget(t *testing.T) {
 	if got := aws.ToString(target.RoleArn); got != schedulerInvokeRoleARN("us-east-1", "123456789012") {
 		t.Errorf("schedule role = %q, want the Scheduler invoke role %q", got, schedulerInvokeRoleARN("us-east-1", "123456789012"))
 	}
-	if sc.createCalls[0].State != schedulertypes.ScheduleStateDisabled {
-		t.Errorf("schedule created in state %q, want DISABLED (nothing is watching yet)", sc.createCalls[0].State)
+	if sc.createCalls[0].State != schedulertypes.ScheduleStateEnabled || aws.ToString(sc.createCalls[0].ScheduleExpression) != "rate(1 hour)" {
+		t.Errorf("schedule created %q at %q, want ENABLED at rate(1 hour), the idle cadence (lagotto#348)",
+			sc.createCalls[0].State, aws.ToString(sc.createCalls[0].ScheduleExpression))
 	}
 }
 
@@ -882,11 +884,11 @@ func TestSubstrate_EnsurePollerSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSchedule: %v", err)
 	}
-	if got.State != schedulertypes.ScheduleStateDisabled {
-		t.Errorf("State = %q, want DISABLED on create (nothing is watching yet)", got.State)
+	if got.State != schedulertypes.ScheduleStateEnabled {
+		t.Errorf("State = %q, want ENABLED on create (lagotto#348: the poller is the region's idle backstop)", got.State)
 	}
-	if aws.ToString(got.ScheduleExpression) != "rate(5 minutes)" {
-		t.Errorf("ScheduleExpression = %q", aws.ToString(got.ScheduleExpression))
+	if aws.ToString(got.ScheduleExpression) != "rate(1 hour)" {
+		t.Errorf("ScheduleExpression = %q, want the idle cadence (nothing is watched yet)", aws.ToString(got.ScheduleExpression))
 	}
 	if got.FlexibleTimeWindow == nil || got.FlexibleTimeWindow.Mode != schedulertypes.FlexibleTimeWindowModeOff {
 		t.Errorf("FlexibleTimeWindow = %+v, want Mode OFF", got.FlexibleTimeWindow)
@@ -911,8 +913,8 @@ func TestSubstrate_EnsurePollerSchedule(t *testing.T) {
 // TestSubstrate_EnsurePollerSchedule_PreservesEnabledState is the end-to-end form
 // of the #154 central guarantee, reproducing the real sequence:
 //
-//	lagotto deploy  → schedule created DISABLED
-//	lagotto watch   → enablePollSchedule flips it to ENABLED
+//	lagotto deploy  → schedule created ENABLED, hourly (lagotto#348)
+//	lagotto watch   → arms it (ENABLED)
 //	lagotto deploy  → MUST NOT turn the running poller back off
 func TestSubstrate_EnsurePollerSchedule_PreservesEnabledState(t *testing.T) {
 	d := substrateDeployer(t)
@@ -964,6 +966,70 @@ func TestSubstrate_EnsurePollerSchedule_PreservesEnabledState(t *testing.T) {
 	}
 	if after.State != schedulertypes.ScheduleStateEnabled {
 		t.Errorf("State = %q after a converging redeploy, want ENABLED preserved", after.State)
+	}
+}
+
+// TestSubstrate_EnsurePollerSchedule_SwitchesOnADisabledSchedule is lagotto#348
+// against a real wire protocol: a schedule an older deploy created DISABLED
+// (and no watch ever enabled), so the region's poller never ran and nothing
+// judged it idle, and one an older poller left DISABLED at the idle cadence.
+// A deploy now switches either on, at the normal cadence (the poller's first
+// run slows it again), and a re-run changes nothing.
+func TestSubstrate_EnsurePollerSchedule_SwitchesOnADisabledSchedule(t *testing.T) {
+	d := substrateDeployer(t)
+	fnARN := PollerFunctionARN("us-east-1", "123456789012")
+	roleARN := schedulerInvokeRoleARN("us-east-1", "123456789012")
+	mustEnsureScheduleGroup(t, d)
+	for _, expr := range []string{pollerScheduleExpression, pollcadence.IdleExpression} {
+		t.Run(expr, func(t *testing.T) { switchOnDisabled(t, d, fnARN, roleARN, expr) })
+	}
+}
+
+func switchOnDisabled(t *testing.T, d *Deployer, fnARN, roleARN, expr string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := d.deletePollerSchedule(ctx, ScheduleGroupName); err != nil {
+		t.Fatalf("clearing the schedule: %v", err)
+	}
+	// As a deploy before lagotto#348 created it (expr is the normal cadence),
+	// or as a poller older than #323 left it.
+	if _, err := d.sched.CreateSchedule(ctx, &scheduler.CreateScheduleInput{
+		Name:               aws.String(PollerScheduleName),
+		GroupName:          aws.String(ScheduleGroupName),
+		Description:        aws.String(pollerScheduleDescription),
+		ScheduleExpression: aws.String(expr),
+		FlexibleTimeWindow: &schedulertypes.FlexibleTimeWindow{Mode: schedulertypes.FlexibleTimeWindowModeOff},
+		Target:             &schedulertypes.Target{Arn: aws.String(fnARN), RoleArn: aws.String(roleARN)},
+		State:              schedulertypes.ScheduleStateDisabled,
+	}); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+
+	action, err := d.EnsurePollerSchedule(ctx, fnARN, roleARN)
+	if err != nil {
+		t.Fatalf("EnsurePollerSchedule: %v", err)
+	}
+	if !strings.Contains(action, actionEnabled) {
+		t.Errorf("action = %q, want it to say the schedule was switched on", action)
+	}
+	got, err := d.sched.GetSchedule(ctx, &scheduler.GetScheduleInput{Name: aws.String(PollerScheduleName), GroupName: aws.String(ScheduleGroupName)})
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	if got.State != schedulertypes.ScheduleStateEnabled || aws.ToString(got.ScheduleExpression) != pollerScheduleExpression {
+		t.Errorf("schedule %s at %s, want ENABLED at the normal cadence %s", got.State, aws.ToString(got.ScheduleExpression), pollerScheduleExpression)
+	}
+	if aws.ToString(got.Target.Arn) != fnARN {
+		t.Errorf("Target.Arn = %q", aws.ToString(got.Target.Arn))
+	}
+	// Re-runnable (see TestSubstrate_EnsurePollerSchedule on Substrate's
+	// dropped RoleArn: zero churn is asserted against the fake).
+	if _, err := d.EnsurePollerSchedule(ctx, fnARN, roleARN); err != nil {
+		t.Fatalf("second EnsurePollerSchedule: %v", err)
+	}
+	if again, err := d.sched.GetSchedule(ctx, &scheduler.GetScheduleInput{Name: aws.String(PollerScheduleName), GroupName: aws.String(ScheduleGroupName)}); err != nil ||
+		again.State != schedulertypes.ScheduleStateEnabled {
+		t.Errorf("after a re-run: %+v %v", again, err)
 	}
 }
 
@@ -1046,8 +1112,8 @@ func mustEnsureScheduleGroup(t *testing.T, d *Deployer) {
 // TestSubstrate_EnsurePollerSchedule_MovesItOutOfTheDefaultGroup is the #324
 // move against a real wire protocol: a poller schedule a pre-#324 deploy left
 // in the default group, ENABLED and slowed to the idle cadence, ends up in
-// lagotto's group alone, with its state and cadence, and a re-run changes
-// nothing.
+// lagotto's group alone, ENABLED at the normal cadence (the poller slows it
+// again: lagotto#348), and a re-run changes nothing.
 func TestSubstrate_EnsurePollerSchedule_MovesItOutOfTheDefaultGroup(t *testing.T) {
 	d := substrateDeployer(t)
 	ctx := context.Background()
@@ -1080,9 +1146,9 @@ func TestSubstrate_EnsurePollerSchedule_MovesItOutOfTheDefaultGroup(t *testing.T
 	if err != nil {
 		t.Fatalf("GetSchedule in %s: %v", ScheduleGroupName, err)
 	}
-	if moved.State != schedulertypes.ScheduleStateEnabled || aws.ToString(moved.ScheduleExpression) != "rate(1 hour)" {
-		t.Errorf("moved schedule is %s at %s, want ENABLED at rate(1 hour): the move must keep state and cadence",
-			moved.State, aws.ToString(moved.ScheduleExpression))
+	if moved.State != schedulertypes.ScheduleStateEnabled || aws.ToString(moved.ScheduleExpression) != pollerScheduleExpression {
+		t.Errorf("moved schedule is %s at %s, want ENABLED at %s: the move keeps the state, and writes the normal cadence",
+			moved.State, aws.ToString(moved.ScheduleExpression), pollerScheduleExpression)
 	}
 
 	if action, err := d.EnsurePollerSchedule(ctx, fnARN, roleARN); err != nil || strings.Contains(action, "moved") {

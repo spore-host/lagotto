@@ -15,11 +15,23 @@ import (
 )
 
 const (
-	// pollerScheduleExpression is the poll cadence, matching the template.
+	// pollerScheduleExpression is the cadence deploy writes over a schedule
+	// it found (an update, a switch-on, a move): the normal one, which never
+	// slows a watch armed since deploy read it (lagotto#348). Only the poller
+	// slows the schedule, under pollcadence's epoch guard.
 	pollerScheduleExpression = pollcadence.NormalExpression
+	// pollerScheduleCreateExpression is the cadence a new schedule starts at
+	// (lagotto#348), as in the template: the idle one, since nothing is
+	// watched yet (with no schedule, a watch is armed for no hosted poller,
+	// so none can have set the normal one). The first watch sets it.
+	pollerScheduleCreateExpression = pollcadence.IdleExpression
 	// pollerScheduleDescription matches the template's Description.
 	pollerScheduleDescription = "Polls for EC2 capacity matching active lagotto watches"
 )
+
+// actionEnabled is what EnsurePollerSchedule adds to its action for a
+// schedule it found DISABLED and switched on (lagotto#348).
+const actionEnabled = "enabled (it was DISABLED, so no poller ran there, and nothing judged the region idle: lagotto#348)"
 
 // EnsurePollerSchedule get-or-creates the lagotto-capacity-poller EventBridge
 // Scheduler schedule and converges it, returning ActionCreated,
@@ -29,18 +41,34 @@ const (
 // THE CENTRAL GUARANTEE OF THIS FUNCTION: `lagotto deploy` must never be able to
 // turn off a running poller.
 //
-// The schedule's State is owned OUT OF BAND, not by deploy: arming a watch
-// (pkg/arm, from watch/extend/update) sets it ENABLED, and a poller older
-// than #323 flipped it back to DISABLED when it went idle. A CloudFormation
-// stack that declares `State: DISABLED` is therefore permanently drifted from
-// reality, and any deploy that reasserted the template value would silently
-// stop an active watch's poller. So: DISABLED is used ONLY on create (nothing
-// is watching yet), and every update path passes through the CURRENT state
-// verbatim.
+// And it never leaves one off (lagotto#348). The poller is also the region's
+// idle backstop (pkg/idle): only a poller that runs judges its region idle,
+// and once it has been idle for the grace, removes it. So deploy writes
+// ENABLED, always, and nothing else: a new schedule is created ENABLED at the
+// idle cadence (pollcadence.IdleExpression, hourly: nothing is watched yet),
+// and one found DISABLED is switched on. Before lagotto#348 deploy created it
+// DISABLED, and only a watch enabled it, so a region deployed and never
+// watched had a poller that never ran, and nothing ever removed it; a poller
+// older than #323 also disabled its schedule when it went idle. Since deploy
+// never writes DISABLED, a deploy whose read of the state is stale (a watch
+// enabled the schedule in between) cannot switch off the poller it armed.
+// A CloudFormation stack that declares `State: DISABLED` is permanently
+// drifted from reality either way.
 //
-// The cadence is shared the same way (#323): an idle poller slows the
-// schedule to pollcadence.IdleExpression and arming a watch sets it back to
-// the normal one. Deploy treats either as current and keeps the one it finds.
+// The cadence is shared out of band (#323): an idle poller slows the
+// schedule to pollcadence.IdleExpression, under the epoch guard that lets it
+// see a watch armed meanwhile, and arming a watch sets it back to the normal
+// one. Deploy treats either as current, so a schedule that differs in
+// nothing else is left alone. But a schedule deploy writes, it writes at the
+// normal cadence (pollerScheduleExpression), whatever it read: an update, a
+// switch-on and a move alike. Its read may be stale, and keeping a cadence
+// read before a `lagotto watch` armed the schedule would slow that watch to
+// hourly (lagotto#348 review: a DISABLED schedule at rate(1 hour), read by a
+// deploy, armed by a watch, then switched on by the deploy at rate(1 hour)).
+// So a deploy never slows a watch. When there is nothing to poll, the
+// poller's next run (within 5 minutes) slows it to hourly again. Only a
+// create starts at the idle cadence: with no schedule, no watch was armed
+// against it.
 //
 // # Schedule groups (#324)
 //
@@ -55,8 +83,8 @@ const (
 // fire. While Options.HoldScheduleMove is set the schedule stays in (or is
 // created in) the default group.
 //
-// Convergence compares only the non-State fields; when they all match, it issues
-// no API call at all.
+// Convergence compares the fields deploy owns, and the state only for
+// whether it is ENABLED; when they all match, it issues no API call at all.
 func (d *Deployer) EnsurePollerSchedule(ctx context.Context, fnARN, roleARN string) (string, error) {
 	inGroup, err := d.getPollerSchedule(ctx, schedgroup.Name)
 	if err != nil {
@@ -132,13 +160,21 @@ func (d *Deployer) getPollerSchedule(ctx context.Context, group string) (*schedu
 	return out, nil
 }
 
-// convergePollerSchedule updates cur when a field deploy owns differs.
+// convergePollerSchedule updates cur when a field deploy owns differs, or
+// it is not ENABLED (lagotto#348).
 func (d *Deployer) convergePollerSchedule(ctx context.Context, cur *scheduler.GetScheduleOutput, fnARN, roleARN string) (string, error) {
-	if !scheduleDiffers(cur, fnARN, roleARN) {
+	differs, off := scheduleDiffers(cur, fnARN, roleARN), cur.State != schedulertypes.ScheduleStateEnabled
+	if !differs && !off {
 		return ActionUnchanged, nil
 	}
 	if err := d.updatePollerSchedule(ctx, cur, fnARN, roleARN); err != nil {
 		return "", err
+	}
+	switch {
+	case differs && off:
+		return ActionConfigUpdated + ", " + actionEnabled, nil
+	case off:
+		return actionEnabled, nil
 	}
 	return ActionConfigUpdated, nil
 }
@@ -169,14 +205,21 @@ func (d *Deployer) movePollerSchedule(ctx context.Context, old *scheduler.GetSch
 		return "", fmt.Errorf("%w (schedule group %s now has the poller schedule too, so both fire until a re-run of 'lagotto deploy' deletes the old one)",
 			err, schedgroup.Name)
 	}
-	return fmt.Sprintf("moved from schedule group %s to %s (%s)", schedgroup.Default, schedgroup.Name, old.State), nil
+	moved := fmt.Sprintf("moved from schedule group %s to %s (%s)", schedgroup.Default, schedgroup.Name, old.State)
+	if old.State != schedulertypes.ScheduleStateEnabled {
+		moved += ", " + actionEnabled
+	}
+	return moved, nil
 }
 
 // movedScheduleInput is the CreateSchedule that copies old into lagotto's
-// group, converged onto the desired target and description. The state and
-// cadence are old's (they are not deploy's to decide), and so is every
-// optional setting UpdateSchedule would round-trip. A start date already past
-// is dropped: Scheduler refuses one on create.
+// group, converged onto the desired target and description, and ENABLED (one
+// found DISABLED is switched on: lagotto#348). The cadence is the normal one,
+// as for any schedule deploy writes over (EnsurePollerSchedule): a watch
+// armed after deploy read old set old's cadence, and the copy must not undo
+// it; an idle poller slows the copy again. Every optional setting
+// UpdateSchedule would round-trip is old's. A start date already past is dropped: Scheduler refuses
+// one on create.
 func movedScheduleInput(old *scheduler.GetScheduleOutput, fnARN, roleARN string, now func() time.Time) *scheduler.CreateScheduleInput {
 	target := &schedulertypes.Target{Arn: aws.String(fnARN), RoleArn: aws.String(roleARN)}
 	if old.Target != nil {
@@ -188,10 +231,10 @@ func movedScheduleInput(old *scheduler.GetScheduleOutput, fnARN, roleARN string,
 		Name:                       aws.String(PollerScheduleName),
 		GroupName:                  aws.String(schedgroup.Name),
 		Description:                aws.String(pollerScheduleDescription),
-		ScheduleExpression:         aws.String(currentCadence(old)),
+		ScheduleExpression:         aws.String(pollerScheduleExpression),
 		FlexibleTimeWindow:         &schedulertypes.FlexibleTimeWindow{Mode: schedulertypes.FlexibleTimeWindowModeOff},
 		Target:                     target,
-		State:                      old.State,
+		State:                      schedulertypes.ScheduleStateEnabled,
 		ScheduleExpressionTimezone: old.ScheduleExpressionTimezone,
 		KmsKeyArn:                  old.KmsKeyArn,
 		StartDate:                  old.StartDate,
@@ -207,25 +250,26 @@ func movedScheduleInput(old *scheduler.GetScheduleOutput, fnARN, roleARN string,
 	return in
 }
 
-// createPollerSchedule creates the schedule DISABLED in group. It reports
-// created=false (with a nil error) when the schedule already existed —
-// EventBridge Scheduler answers a raced create with ConflictException, which
-// is a signal to fall through to the update path rather than an error to
-// surface.
+// createPollerSchedule creates the schedule in group, ENABLED at the idle
+// cadence (lagotto#348). It reports created=false (with a nil error) when the
+// schedule already existed — EventBridge Scheduler answers a raced create
+// with ConflictException, which is a signal to fall through to the update
+// path rather than an error to surface.
 func (d *Deployer) createPollerSchedule(ctx context.Context, group, fnARN, roleARN string) (bool, error) {
 	_, err := d.sched.CreateSchedule(ctx, &scheduler.CreateScheduleInput{
 		Name:               aws.String(PollerScheduleName),
 		GroupName:          aws.String(group),
 		Description:        aws.String(pollerScheduleDescription),
-		ScheduleExpression: aws.String(pollerScheduleExpression),
+		ScheduleExpression: aws.String(pollerScheduleCreateExpression),
 		FlexibleTimeWindow: &schedulertypes.FlexibleTimeWindow{Mode: schedulertypes.FlexibleTimeWindowModeOff},
 		Target: &schedulertypes.Target{
 			Arn:     aws.String(fnARN),
 			RoleArn: aws.String(roleARN),
 		},
-		// DISABLED on create only: nothing is watching yet, so the poller must not
-		// start billing invocations. `lagotto watch` enables it.
-		State: schedulertypes.ScheduleStateDisabled,
+		// ENABLED at the idle cadence (lagotto#348): nothing is watched yet,
+		// so it runs hourly (24 invocations a day), as the region's idle
+		// backstop. The first `lagotto watch` sets it to every 5 minutes.
+		State: schedulertypes.ScheduleStateEnabled,
 	})
 	if err == nil {
 		return true, nil
@@ -238,9 +282,10 @@ func (d *Deployer) createPollerSchedule(ctx context.Context, group, fnARN, roleA
 }
 
 // scheduleDiffers reports whether any field deploy owns differs from the desired
-// value. State is deliberately NOT compared — it is not deploy's to decide.
+// value. State is not compared here: deploy only ever switches a schedule on
+// (convergePollerSchedule), never off. Either cadence is current (#323).
 func scheduleDiffers(cur *scheduler.GetScheduleOutput, fnARN, roleARN string) bool {
-	if aws.ToString(cur.ScheduleExpression) != currentCadence(cur) {
+	if expr := aws.ToString(cur.ScheduleExpression); expr != pollcadence.NormalExpression && expr != pollcadence.IdleExpression {
 		return true
 	}
 	if aws.ToString(cur.Description) != pollerScheduleDescription {
@@ -253,15 +298,6 @@ func scheduleDiffers(cur *scheduler.GetScheduleOutput, fnARN, roleARN string) bo
 		return true
 	}
 	return aws.ToString(cur.Target.Arn) != fnARN || aws.ToString(cur.Target.RoleArn) != roleARN
-}
-
-// currentCadence is the expression deploy converges cur to: the idle cadence
-// when the poller has slowed to it (#323), else the normal one.
-func currentCadence(cur *scheduler.GetScheduleOutput) string {
-	if pollcadence.IsIdle(cur) {
-		return pollcadence.IdleExpression
-	}
-	return pollerScheduleExpression
 }
 
 // updatePollerSchedule issues the UpdateSchedule. UpdateSchedule is a full PUT,
@@ -282,15 +318,17 @@ func (d *Deployer) updatePollerSchedule(ctx context.Context, cur *scheduler.GetS
 		target.DeadLetterConfig = cur.Target.DeadLetterConfig
 	}
 	_, err := d.sched.UpdateSchedule(ctx, &scheduler.UpdateScheduleInput{
-		Name:               aws.String(PollerScheduleName),
-		Description:        aws.String(pollerScheduleDescription),
-		ScheduleExpression: aws.String(currentCadence(cur)),
+		Name:        aws.String(PollerScheduleName),
+		Description: aws.String(pollerScheduleDescription),
+		// The normal cadence, never the one read (EnsurePollerSchedule): a
+		// watch armed since the read set it, and must not be slowed.
+		ScheduleExpression: aws.String(pollerScheduleExpression),
 		FlexibleTimeWindow: &schedulertypes.FlexibleTimeWindow{Mode: schedulertypes.FlexibleTimeWindowModeOff},
 		Target:             target,
-		// NEVER a literal DISABLED here. See EnsurePollerSchedule's doc comment:
-		// the state belongs to `watch`/`extend`/the poller, and reasserting the
-		// template's DISABLED would stop a live poller mid-watch.
-		State: cur.State,
+		// ENABLED, always, and never cur.State (lagotto#348). See
+		// EnsurePollerSchedule's doc comment: deploy never switches the poller
+		// off, and a state read before a watch enabled the schedule would.
+		State: schedulertypes.ScheduleStateEnabled,
 		// Round-trip the rest so an UpdateSchedule (a full PUT) doesn't drop it.
 		ScheduleExpressionTimezone: cur.ScheduleExpressionTimezone,
 		GroupName:                  cur.GroupName,
