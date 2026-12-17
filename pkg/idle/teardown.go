@@ -16,6 +16,7 @@ import (
 
 	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/inventory"
+	"github.com/spore-host/lagotto/pkg/pollcadence"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
 	"github.com/spore-host/lagotto/pkg/schedgroup"
 )
@@ -27,6 +28,49 @@ const DefaultGrace = 24 * time.Hour
 // GraceEnv overrides [DefaultGrace] in the poller: a Go duration ("30m").
 // For live checks of the report; lagotto deploy does not set it.
 const GraceEnv = deploy.IdleGraceEnv
+
+// GraceSlack is how far short of the grace a run may measure its region's
+// idleness and still take the grace as passed (lagotto#356): a tenth of the
+// idle cadence's interval (pollcadence.IdleInterval, an hour), so six
+// minutes, and never more than maxGraceSlack. A grace under two slacks gets
+// half its length (Config.slack).
+//
+// The default grace is a whole number of the idle cadence's runs (24), so
+// the run that should report is the one a grace after the run that started
+// the idle clock. Each of the two takes its time from the lifecycle clock
+// when it observes, which lands some way after its scheduled invocation:
+// EventBridge's delivery, a cold start, the poll, the cadence update, the
+// inventory reads and the torn-down check before the Observe, and the
+// second's backoff of each throttled read retried. So the second can
+// measure less than the grace by the first's delay less its own: a first
+// run that observed 70 s late and a run a grace later 3 s late measure
+// 23h58m53s. Judged to the grace, the teardown (in report mode, the report)
+// then came a whole run, an hour, late. A tenth of the run interval takes
+// minutes of those delays and still leaves the run before (23 h at the
+// default grace) waiting.
+//
+// Tied to the idle cadence rather than to the poller's schedule as it
+// stands: a region whose grace ends is idle, and an idle poller runs at
+// that cadence (pkg/pollcadence). The alternative, dating the idle clock
+// from the scheduled invocation time, would need that time in the
+// schedule's input (which `lagotto deploy`, the template and older
+// deployments' schedules do not carry), and the lifecycle library stamps
+// and judges idleness by its client's clock, the one that also dates the
+// leases, which cannot be set back to the scheduled time for the stamp
+// alone.
+const GraceSlack = min(pollcadence.IdleInterval/10, maxGraceSlack)
+
+// maxGraceSlack caps GraceSlack: a slower idle cadence would not make the
+// grace looser than ten minutes.
+const maxGraceSlack = 10 * time.Minute
+
+// slack is the grace's GraceSlack: six minutes, or half a grace shorter
+// than twelve.
+func (c Config) slack() time.Duration { return min(GraceSlack, c.Grace/2) }
+
+// due is how long the region must have been idle for a run to take the
+// grace as passed: the grace less its slack.
+func (c Config) due() time.Duration { return c.Grace - c.slack() }
 
 // GraceFrom reads the grace period from getenv. An unset value is
 // [DefaultGrace]; an invalid or non-positive one is too, with a warning.
@@ -63,7 +107,9 @@ func ReadVerdict(ctx context.Context, rs inventory.RegionSource, region string, 
 // Config is one region's idle teardown.
 type Config struct {
 	Region, AccountID string
-	// Grace is how long the region must be idle. Default DefaultGrace.
+	// Grace is how long the region must be idle, less GraceSlack (a run
+	// up to six minutes short of it takes it as passed). Default
+	// DefaultGrace.
 	Grace time.Duration
 	// Reap deletes. False is report mode, the only mode this release's
 	// poller runs (lagotto#328 turns reap on), which deletes nothing but,
@@ -502,8 +548,10 @@ func tick(ctx context.Context, cfg Config, d Deps) Result {
 		res.Outcome = OutcomeActive
 		return res
 	}
-	logf("%s", line)
-	if idleFor < cfg.Grace {
+	// A run within GraceSlack of the grace takes it as passed (lagotto#356),
+	// and the line says so: idle_for is rounded to the second.
+	logf("%s slack=%s", line, cfg.slack())
+	if idleFor < cfg.due() {
 		res.Outcome = OutcomeWaiting
 		return res
 	}
@@ -522,8 +570,10 @@ func tick(ctx context.Context, cfg Config, d Deps) Result {
 	return teardown(ctx, cfg, d, lease, res)
 }
 
-// claim takes the region's teardown lease. A throttled claim (which DynamoDB
-// did not apply) is tried again. Any other failure is not: the claim may
+// claim takes the region's teardown lease, once the region has been idle for
+// the grace less its slack (Config.due), as the verdict judged it. A
+// throttled claim (which DynamoDB did not apply) is tried again. Any other
+// failure is not: the claim may
 // have been applied all the same, and a retry would then find this poller's
 // own lease and be refused. So after any failure it reads the item, and a
 // live lease in this run's owner name (Config.Owner, unique to the poller's
@@ -534,7 +584,7 @@ func claim(ctx context.Context, cfg Config, d Deps) (*lifecycle.Lease, error) {
 	var lease *lifecycle.Lease
 	err := retryOp(ctx, cfg, func() error {
 		var err error
-		lease, err = d.Lifecycle.Claim(ctx, Tool, cfg.Region, cfg.Grace)
+		lease, err = d.Lifecycle.Claim(ctx, Tool, cfg.Region, cfg.due())
 		if err != nil && !isThrottle(err) {
 			return &final{err}
 		}

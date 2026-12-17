@@ -56,6 +56,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rate schedule is DISABLED, which never runs, now blocks with a blocker of
   its own that says so, in either mode. Reap mode and `lagotto teardown
   --iam-roles` are unchanged: they go ahead only once no poller is left.
+- **The poller's idle teardown no longer reports a run late** (#356). The
+  idle poller runs once an hour, and the default 24 h grace is 24 of those
+  runs, but each run stamps or measures the region's idle time some way after
+  its scheduled time (EventBridge's delivery, a cold start, the poll and the
+  reads before it, throttled retries), so the run a grace after the one that
+  started the idle clock could measure it idle for a little under 24 h (a
+  first run 70 s late and a later one 3 s late: `idle_for=23h58m53s`) and
+  wait another hour. A run within six minutes of the grace (a tenth of the
+  idle cadence's hour; half the grace, for a `LAGOTTO_IDLE_GRACE` under 12
+  minutes) now takes it as passed, for the verdict and for the lease claim
+  alike, and the poller's idle `idle-verdict` lines end with `slack=6m0s`.
+  Once lagotto#328 turns deletion on, the same goes for the teardown.
 
 ### Security
 
@@ -65,7 +77,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CPU in `httputil.ReverseProxy` and HTTP/2 when forwarding many trailers),
   both reachable from the poller's and the CLI's HTTP clients. The `x/net`
   bump brings `golang.org/x/crypto` v0.60.0, `x/sync` v0.25.0, `x/sys`
-  v0.50.0, `x/term` v0.48.0 and `x/text` v0.44.0.
+  v0.50.0, `x/term` v0.48.0 and `x/text` v0.44.0. Both `go.mod` files name
+  the toolchain (`toolchain go1.27.5`), as CI and the release workflow do, so
+  a local build or `make test` with an older Go fetches 1.27.5 (with the
+  default `GOTOOLCHAIN=auto`). The root `go.mod` also lists
+  `golang.org/x/crypto/openpgp` v0.1.0-deprecated (indirect): x/crypto
+  v0.60.0 moved that package into a module of its own, and the tests of
+  spawn's `pkg/plugin` reach it through sigstore-go's `pkg/testing/ca` and
+  rekor's `pkg/pki/pgp`, so `go mod tidy` records it (the poller's module
+  gets it through the root's). No lagotto package or test imports it, and
+  neither binary contains it.
 
 ## [0.74.0] - 2026-11-26
 

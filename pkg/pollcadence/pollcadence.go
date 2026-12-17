@@ -44,6 +44,7 @@ package pollcadence
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
@@ -60,6 +61,10 @@ const (
 	// IdleExpression is the cadence of an idle poller: still ENABLED, so a
 	// watch armed by any lagotto version is polled within the hour.
 	IdleExpression = "rate(1 hour)"
+	// IdleInterval is [IdleExpression]'s interval: how far apart an idle
+	// poller's runs are scheduled. The idle teardown's grace slack is a
+	// tenth of it (pkg/idle, lagotto#356).
+	IdleInterval = time.Hour
 )
 
 // ScheduleAPI is the slice of EventBridge Scheduler the cadence needs.

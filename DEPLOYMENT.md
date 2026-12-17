@@ -638,6 +638,20 @@ non-positive value is ignored with a warning and 24 h is used. `lagotto deploy`
 does not set the variable, and a deploy that changes the function's
 configuration drops one you set by hand. Any activity restarts the clock.
 
+A run that measures the region idle for up to **six minutes short** of the
+grace takes it as passed (lagotto#356): a tenth of the idle poller's hourly
+interval, or half the grace for one under 12 minutes. The default grace is a
+whole number of those runs, and each run stamps or measures the idle time when
+it gets to it, some way after its scheduled time: EventBridge's delivery, a
+cold start, the poll and the reads before it, and any retries. A first run 70 s
+late and a run a grace later 3 s late measure `23h58m53s`; judged to the
+grace, the teardown came a run, an hour, late. Each idle `idle-verdict` line
+ends with the slack:
+
+```text
+idle-verdict region=<r> active=false idle_for=23h58m53s grace=24h0m0s slack=6m0s
+```
+
 ### What happens once the grace has passed
 
 Each poller removes **its own region only**. It never deletes, schedules the

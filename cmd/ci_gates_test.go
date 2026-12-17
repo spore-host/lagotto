@@ -298,6 +298,52 @@ func TestDependabotCoversEveryAction(t *testing.T) {
 	}
 }
 
+// TestToolchainMatchesTheWorkflows: every go.mod names the toolchain CI and
+// the release build with (`toolchain goX.Y.Z`, each workflow's setup-go
+// `go-version`), so a local build or `make test` uses the same Go and the
+// CHANGELOG's "built and tested with Go X.Y.Z" holds for both. A Go security
+// release (GO-2026-7051 and GO-2026-7052 were fixed in go1.27.5) is then one
+// change in each place, and missing one fails here.
+func TestToolchainMatchesTheWorkflows(t *testing.T) {
+	versions := map[string][]string{} // go-version -> workflows using it
+	re := regexp.MustCompile(`(?m)^\s*go-version:\s*['"]?([^'"\s]+)['"]?\s*$`)
+	files, err := filepath.Glob(dotGithub("workflows/*.y*ml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range re.FindAllStringSubmatch(string(data), -1) {
+			versions[m[1]] = append(versions[m[1]], filepath.Base(f))
+		}
+	}
+	if len(versions) != 1 {
+		t.Fatalf("the workflows' go-version values differ, or there are none: %v", versions)
+	}
+	var want string
+	for v := range versions {
+		want = "go" + v
+	}
+	tc := regexp.MustCompile(`(?m)^toolchain\s+(\S+)\s*$`)
+	for _, m := range goModules(t) {
+		path := filepath.Join(repoRoot(), filepath.FromSlash(m), "go.mod")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := "none"
+		if m := tc.FindStringSubmatch(string(data)); m != nil {
+			got = m[1]
+		}
+		if got != want {
+			t.Errorf("%s: toolchain %s; want %s, the workflows' go-version", path, got, want)
+		}
+	}
+}
+
 // TestDependabotCoversEveryGoModule: nested modules pin their OWN deps, so a
 // single "/" gomod entry silently leaves them unmanaged.
 //
