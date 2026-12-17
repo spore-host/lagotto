@@ -16,6 +16,7 @@ import (
 
 	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/inventory"
+	"github.com/spore-host/lagotto/pkg/pollcadence"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
 	"github.com/spore-host/lagotto/pkg/schedgroup"
 )
@@ -29,18 +30,42 @@ const DefaultGrace = 24 * time.Hour
 const GraceEnv = deploy.IdleGraceEnv
 
 // GraceSlack is how far short of the grace a run may measure its region's
-// idleness and still count the grace as passed (lagotto#356). The default
-// grace is a whole number of the idle cadence's ticks (24 at rate(1 hour)),
-// and the run that starts the idle clock and the one a grace later fire a
-// few hundred milliseconds to a few seconds apart, in either direction.
-// Judged to the millisecond, the teardown (in report mode, the report)
-// landed at 24 h or at 25 h at random. A minute is far more than that
-// jitter and far less than a tick. A grace under two minutes gets half its
-// length.
-const GraceSlack = time.Minute
+// idleness and still take the grace as passed (lagotto#356): a tenth of the
+// idle cadence's interval (pollcadence.IdleInterval, an hour), so six
+// minutes, and never more than maxGraceSlack. A grace under two slacks gets
+// half its length (Config.slack).
+//
+// The default grace is a whole number of the idle cadence's runs (24), so
+// the run that should report is the one a grace after the run that started
+// the idle clock. Each of the two takes its time from the lifecycle clock
+// when it observes, which lands some way after its scheduled invocation:
+// EventBridge's delivery, a cold start, the poll, the cadence update, the
+// inventory reads and the torn-down check before the Observe, and the
+// second's backoff of each throttled read retried. So the second can
+// measure less than the grace by the first's delay less its own: a first
+// run that observed 70 s late and a run a grace later 3 s late measure
+// 23h58m53s. Judged to the grace, the teardown (in report mode, the report)
+// then came a whole run, an hour, late. A tenth of the run interval takes
+// minutes of those delays and still leaves the run before (23 h at the
+// default grace) waiting.
+//
+// Tied to the idle cadence rather than to the poller's schedule as it
+// stands: a region whose grace ends is idle, and an idle poller runs at
+// that cadence (pkg/pollcadence). The alternative, dating the idle clock
+// from the scheduled invocation time, would need that time in the
+// schedule's input (which `lagotto deploy`, the template and older
+// deployments' schedules do not carry), and the lifecycle library stamps
+// and judges idleness by its client's clock, the one that also dates the
+// leases, which cannot be set back to the scheduled time for the stamp
+// alone.
+const GraceSlack = min(pollcadence.IdleInterval/10, maxGraceSlack)
 
-// slack is the grace's GraceSlack: a minute, or half a grace shorter than
-// two.
+// maxGraceSlack caps GraceSlack: a slower idle cadence would not make the
+// grace looser than ten minutes.
+const maxGraceSlack = 10 * time.Minute
+
+// slack is the grace's GraceSlack: six minutes, or half a grace shorter
+// than twelve.
 func (c Config) slack() time.Duration { return min(GraceSlack, c.Grace/2) }
 
 // due is how long the region must have been idle for a run to take the
@@ -82,8 +107,8 @@ func ReadVerdict(ctx context.Context, rs inventory.RegionSource, region string, 
 // Config is one region's idle teardown.
 type Config struct {
 	Region, AccountID string
-	// Grace is how long the region must be idle, give or take GraceSlack
-	// (a run up to a minute short of it counts it as passed). Default
+	// Grace is how long the region must be idle, less GraceSlack (a run
+	// up to six minutes short of it takes it as passed). Default
 	// DefaultGrace.
 	Grace time.Duration
 	// Reap deletes. False is report mode, the only mode this release's

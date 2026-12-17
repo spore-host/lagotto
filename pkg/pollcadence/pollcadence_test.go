@@ -3,6 +3,7 @@ package pollcadence
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -117,6 +118,20 @@ func wantSchedule(t *testing.T, f *fakeSchedule, expr string) {
 
 // TestReconcileIdleSlowsActiveRestores: idle switches the schedule to the idle
 // cadence (still ENABLED), and activity switches it back.
+// TestIdleIntervalIsTheIdleExpression: IdleInterval is IdleExpression's
+// rate, which the idle teardown's grace slack is a tenth of (lagotto#356).
+func TestIdleIntervalIsTheIdleExpression(t *testing.T) {
+	var n int
+	var unit string
+	if _, err := fmt.Sscanf(IdleExpression, "rate(%d %s", &n, &unit); err != nil {
+		t.Fatalf("%q: %v", IdleExpression, err)
+	}
+	per := map[string]time.Duration{"minute)": time.Minute, "minutes)": time.Minute, "hour)": time.Hour, "hours)": time.Hour, "day)": 24 * time.Hour, "days)": 24 * time.Hour}[unit]
+	if per == 0 || time.Duration(n)*per != IdleInterval {
+		t.Errorf("IdleExpression %q is not IdleInterval %s", IdleExpression, IdleInterval)
+	}
+}
+
 func TestReconcileIdleSlowsActiveRestores(t *testing.T) {
 	ctx := context.Background()
 	sched := liveSchedule(NormalExpression, schedulertypes.ScheduleStateEnabled)

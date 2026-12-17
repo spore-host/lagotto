@@ -67,6 +67,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   claim alike, and the poller's idle `idle-verdict` lines end with
   `slack=1m0s`. Once lagotto#328 turns deletion on, the same goes for the
   teardown.
+- **The poller's idle teardown no longer reports a run late** (#356). The
+  idle poller runs once an hour, and the default 24 h grace is 24 of those
+  runs, but each run stamps or measures the region's idle time some way after
+  its scheduled time (EventBridge's delivery, a cold start, the poll and the
+  reads before it, throttled retries), so the run a grace after the one that
+  started the idle clock could measure it idle for a little under 24 h (a
+  first run 70 s late and a later one 3 s late: `idle_for=23h58m53s`) and
+  wait another hour. A run within six minutes of the grace (a tenth of the
+  idle cadence's hour; half the grace, for a `LAGOTTO_IDLE_GRACE` under 12
+  minutes) now takes it as passed, for the verdict and for the lease claim
+  alike, and the poller's idle `idle-verdict` lines end with `slack=6m0s`.
+  Once lagotto#328 turns deletion on, the same goes for the teardown.
 
 ### Security
 

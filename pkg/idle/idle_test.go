@@ -306,11 +306,14 @@ func TestClaimOnlyAfterGrace(t *testing.T) {
 }
 
 // TestGraceSlack is lagotto#356: the run a whole number of ticks after the
-// one that started the idle clock fires a little earlier in its second, so
-// it measures the region idle for just under the grace. Within GraceSlack
-// of the grace it reports (and claims) on time, rather than a tick later;
-// further short, it waits. The idle line says the slack.
+// one that started the idle clock can measure the region idle for a little
+// under the grace. Within GraceSlack (six minutes, a tenth of the idle
+// cadence's hour) of the grace it reports (and claims) on time, rather than
+// a tick later; further short, it waits. The idle line says the slack.
 func TestGraceSlack(t *testing.T) {
+	if GraceSlack != 6*time.Minute {
+		t.Fatalf("GraceSlack %s; want a tenth of the idle cadence's hour", GraceSlack)
+	}
 	for _, tc := range []struct {
 		name  string
 		short time.Duration // how far short of the grace the run measures
@@ -332,18 +335,57 @@ func TestGraceSlack(t *testing.T) {
 			if r.Outcome != tc.want || r.Err != nil {
 				t.Fatalf("%s short of the grace: %+v\n%s", tc.short, r, h.log())
 			}
-			want := "active=false idle_for=" + (24*time.Hour - tc.short).Round(time.Second).String() + " grace=24h0m0s slack=1m0s"
+			want := "active=false idle_for=" + (24*time.Hour - tc.short).Round(time.Second).String() + " grace=24h0m0s slack=6m0s"
 			if !strings.Contains(h.log(), want) {
 				t.Errorf("the idle line does not give the slack (%q):\n%s", want, h.log())
 			}
 		})
 	}
-	// A grace under two minutes (a live check's LAGOTTO_IDLE_GRACE) gets
+	// A grace under two slacks (a live check's LAGOTTO_IDLE_GRACE) gets
 	// half its length.
-	for grace, want := range map[time.Duration]time.Duration{24 * time.Hour: time.Minute, 2 * time.Minute: time.Minute,
-		time.Minute: 30 * time.Second, 30 * time.Second: 15 * time.Second} {
+	for grace, want := range map[time.Duration]time.Duration{24 * time.Hour: 6 * time.Minute, 12 * time.Minute: 6 * time.Minute,
+		10 * time.Minute: 5 * time.Minute, time.Minute: 30 * time.Second} {
 		if c := (Config{Grace: grace}); c.slack() != want || c.due() != grace-want {
 			t.Errorf("grace %s: slack %s, due %s; want slack %s", grace, c.slack(), c.due(), want)
+		}
+	}
+}
+
+// TestGraceSlackLateFirstRun is lagotto#356 as the poller meets it: the
+// hourly runs are scheduled on the hour, but each observes some way after
+// its scheduled time (delivery, a cold start, the reads before the Observe,
+// throttled retries). The run that starts the idle clock observes 70 s
+// late, and the run 24 h later 3 s late, so that run measures 23h58m53s:
+// short of the grace by more than the minute #356 first allowed, which
+// waited a whole run more and reported at 25 h. Every run before it waits;
+// it reports, and its claim takes the lease.
+func TestGraceSlackLateFirstRun(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	scheduled := h.clock() // run 0's scheduled time
+	runAt := func(k int, late time.Duration) Result {
+		t.Helper()
+		h.advance(scheduled.Add(time.Duration(k)*time.Hour + late).Sub(h.clock()))
+		return Tick(ctx, h.cfg(false), h.deps())
+	}
+	if r := runAt(0, 70*time.Second); r.Outcome != OutcomeWaiting || r.Err != nil {
+		t.Fatalf("run 0: %+v", r)
+	}
+	for k := 1; k < 24; k++ {
+		if r := runAt(k, 3*time.Second); r.Outcome != OutcomeWaiting || r.Err != nil {
+			t.Fatalf("run %d, idle for %s: %+v\n%s", k, r.IdleFor, r, h.log())
+		}
+	}
+	r := runAt(24, 3*time.Second)
+	if r.IdleFor != 24*time.Hour-67*time.Second {
+		t.Fatalf("run 24 measured %s idle; want 23h58m53s", r.IdleFor)
+	}
+	if r.Outcome != OutcomeReported || r.Err != nil {
+		t.Fatalf("run 24, 67 s short of the grace, did not report: %+v\n%s", r, h.log())
+	}
+	for _, want := range []string{"idle_for=23h58m53s grace=24h0m0s slack=6m0s", "claim=ok"} {
+		if !strings.Contains(h.log(), want) {
+			t.Errorf("no %q in the log:\n%s", want, h.log())
 		}
 	}
 }
