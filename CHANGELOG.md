@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **In reap mode, a creator that cannot take the teardown lease is refused**
+  (#363). `setup`, `deploy`, `watch` (and `watch --local`) and `launch` mark
+  their region and lagotto's global scope before they create anything; a
+  caller whose IAM predates the lease table `spore-host-lifecycle` gets an
+  AccessDenied there. This release's teardowns only report, so such a caller
+  is still warned (`Continuing without the teardown lease (lagotto#326)`, as
+  before) and carries on: nothing changes now. Once lagotto#328 turns deletion
+  on (the poller's idle teardown or the last mile's account-wide one, read
+  from the same switches), it exits non-zero having created nothing, since a
+  creator with no mark is invisible to a teardown, which could delete what it
+  makes: `refusing to <what>: the teardown lease table is not accessible in
+  <region>: ... Nothing was created. ... An administrator's 'lagotto setup'
+  updates the lagotto-cli-user policy to grant it. Then run this again`.
+  `setup` is refused the same way, and is to be run with an administrator's
+  credentials. The poller's own scheduled launches still warn. DEPLOYMENT.md's
+  report-mode section records the decision.
+
 ### Fixed
 
 - **The account-wide teardown no longer takes an older lagotto's creator for

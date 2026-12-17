@@ -959,6 +959,25 @@ idle-teardown REPORT region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<
 
 Read them in the poller's log group, `/aws/lambda/lagotto-capacity-poller`.
 
+**A creator without the lease (lagotto#363).** A creating command (`setup`,
+`deploy`, `watch`, `watch --local`, `launch`) whose IAM predates the lease table
+`spore-host-lifecycle` cannot mark its region or the global scope (an
+AccessDenied). In report mode, this release's, it warns (`Continuing without
+the teardown lease`) and carries on: nothing is deleted, so a creator the
+teardowns cannot see is harmless. In reap mode (lagotto#328), it refuses: it
+exits non-zero having created nothing, and ends a region mark it made first.
+With no mark a creator restarts no grace, and a teardown's re-check before
+each delete stops only on a mark, so the teardown could delete what it makes;
+a lease that cannot be read already counts as in use, and one that cannot be
+written must not be created under. The refusal names the fix, spore.host's own
+provisioning: an administrator's `lagotto setup` updates the `lagotto-cli-user`
+policy to grant the lease to every caller it is attached to. `setup` itself
+holds the lease before it changes anything, so it is refused too, and is run
+with an administrator's credentials, as its IAM changes need. The poller's own
+creations (a scheduled launch) still warn: while a poller is deployed the
+account-wide teardown does not run, and its region's teardown needs the same
+table to claim the lease.
+
 ### What stays
 
 The poller's teardown leaves, and logs as `phase=kept`:

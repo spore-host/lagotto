@@ -53,7 +53,8 @@ const (
 // past the lease's staleness, so a killed teardown's is taken over): it
 // refuses the command if it keeps the lease that long (non-zero exit,
 // nothing created). A caller whose IAM predates the lease table is warned on
-// errOut and carries on, as before lagotto#326, for either scope.
+// errOut and carries on, as before lagotto#326, for either scope; in reap
+// mode it is refused instead (leaseRequired, lagotto#363).
 //
 // done ends the command's global mark (lifecycle MarkDone): call it when the
 // command has finished, so the global scope is idle from then, as read (unless
@@ -78,7 +79,7 @@ func markCreating(ctx context.Context, cfg aws.Config, owner, region, what strin
 	if err != nil {
 		return done, fmt.Errorf("refusing to %s: %w. Nothing was created", what, err)
 	}
-	if done, err = markScopes(ctx, c, region, what, errOut); err != nil {
+	if done, err = markScopes(ctx, c, region, what, idle.LeaseFix, errOut); err != nil {
 		return done, err
 	}
 	if kind == creatorLocal || kind == creatorDeploy {
@@ -93,18 +94,42 @@ func markCreating(ctx context.Context, cfg aws.Config, owner, region, what strin
 	return done, nil
 }
 
+// leaseRequired reports whether a creator that cannot mark its lease (its
+// IAM predates the lease table: idle.ErrLeaseUnavailable) is refused rather
+// than warned (lagotto#363): in reap mode, while this release's poller
+// (idle.PollerReap) or its last mile (lastMileAccountWideReap) deletes. A
+// creator with no mark is invisible to those teardowns. It restarts no
+// grace, a teardown's re-check before each delete stops only on a mark, and
+// a failed read of the lease already counts as in use, so a creator that
+// cannot write it must not create. In report mode nothing is deleted: it is
+// warned and carries on, as before lagotto#326. A seam for tests.
+var leaseRequired = func() bool { return idle.PollerReap || lastMileAccountWideReap }
+
+// leaseUnavailable is a creator's answer to idle.ErrLeaseUnavailable: in
+// reap mode the refusal, whose fix names how the caller gains the lease;
+// otherwise the warning on errOut, and nil.
+func leaseUnavailable(err error, what, fix string, errOut io.Writer) error {
+	if leaseRequired() {
+		return idle.LeaseRefusal(err, what, fix)
+	}
+	_, _ = fmt.Fprintln(errOut, idle.LeaseWarning(err))
+	return nil
+}
+
 // markScopes marks region, then the global scope, each refreshed while it
 // runs (keepMark) and ended by done (on a refusal too, so a creator that has
 // returned leaves its region in use only as far as what it made is). A
 // caller whose IAM predates the lease table is warned and carries on, for
-// either scope.
-func markScopes(ctx context.Context, c *lifecycle.Client, region, what string, errOut io.Writer) (done func(), err error) {
+// either scope, or in reap mode refused, with fix (leaseUnavailable).
+func markScopes(ctx context.Context, c *lifecycle.Client, region, what, fix string, errOut io.Writer) (done func(), err error) {
 	done = func() {}
 	endRegion := func() {}
 	token, err := idle.Mark(ctx, c, region, what)
 	switch {
 	case errors.Is(err, idle.ErrLeaseUnavailable):
-		_, _ = fmt.Fprintln(errOut, idle.LeaseWarning(err))
+		if err := leaseUnavailable(err, what, fix, errOut); err != nil {
+			return done, err
+		}
 	case err != nil:
 		// A mark that committed though its answer was lost is ended too
 		// (one that did not commit is not there to end).
@@ -116,7 +141,7 @@ func markScopes(ctx context.Context, c *lifecycle.Client, region, what string, e
 	}
 	// The global scope is marked even when the region's table was not
 	// reachable: the account-wide teardown reads it on its own.
-	endGlobal, err := markGlobalWith(ctx, c, what, errOut)
+	endGlobal, err := markGlobalWith(ctx, c, what, fix, errOut)
 	done = func() { endRegion(); endGlobal() }
 	if err != nil {
 		done()
@@ -162,18 +187,24 @@ func markGlobal(ctx context.Context, cfg aws.Config, owner, what string, errOut 
 	if err != nil {
 		return func() {}, fmt.Errorf("refusing to %s: %w. Nothing was created", what, err)
 	}
-	return markScopes(ctx, c, home, what, errOut)
+	return markScopes(ctx, c, home, what, setupLeaseFix, errOut)
 }
 
-func markGlobalWith(ctx context.Context, c *lifecycle.Client, what string, errOut io.Writer) (func(), error) {
+// setupLeaseFix is setup's own fix when it cannot mark its lease in reap
+// mode (lagotto#363): the lagotto-cli-user policy it writes grants the lease
+// to lagotto's other commands, but setup has to hold it before it changes
+// anything, as its caller, an administrator.
+const setupLeaseFix = "'lagotto setup' grants the lease to lagotto's other commands (the lagotto-cli-user policy), but holds it " +
+	"itself before it changes anything: run it with an account administrator's credentials, as its IAM changes need."
+
+func markGlobalWith(ctx context.Context, c *lifecycle.Client, what, fix string, errOut io.Writer) (func(), error) {
 	noop := func() {}
 	if _, err := c.RegionFor(lifecycle.ScopeGlobal); err != nil {
 		return noop, nil // no global scope outside aws and aws-us-gov (lagotto#347): the account-wide teardown takes no lease there
 	}
 	token, err := idle.Mark(ctx, c, lifecycle.ScopeGlobal, what)
 	if errors.Is(err, idle.ErrLeaseUnavailable) {
-		_, _ = fmt.Fprintln(errOut, idle.LeaseWarning(err))
-		return noop, nil
+		return noop, leaseUnavailable(err, what, fix, errOut)
 	}
 	if err != nil {
 		endMark(c, lifecycle.ScopeGlobal, token, io.Discard) // a mark whose answer was lost

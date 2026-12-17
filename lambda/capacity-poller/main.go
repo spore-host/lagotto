@@ -48,12 +48,14 @@ var (
 	idleDeps *idle.Deps
 )
 
-// reapIdle is the idle teardown's mode. false is report mode: the poller
-// takes the lease, plans and re-checks the whole teardown (its own removal
-// included) and logs it, and deletes nothing. lagotto#328 turns reap on, after
-// the report has been read on real accounts. It is a constant on purpose: no
-// environment variable or flag turns deletion on in this release.
-const reapIdle = false
+// reapIdle is the idle teardown's mode, idle.PollerReap (which the CLI reads
+// too: in reap mode its creators refuse without the lease, lagotto#363).
+// false is report mode: the poller takes the lease, plans and re-checks the
+// whole teardown (its own removal included) and logs it, and deletes nothing.
+// lagotto#328 turns reap on, after the report has been read on real accounts.
+// It is a constant on purpose: no environment variable or flag turns deletion
+// on in this release.
+const reapIdle = idle.PollerReap
 
 // leaseWaitTimeout bounds how long the poller waits on a teardown's lease
 // before it gives up firing a scheduled launch (the CLI waits 10 minutes; a

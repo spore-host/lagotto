@@ -120,11 +120,14 @@ func NewClient(cfg aws.Config, owner string, opts ...func(*lifecycle.Options)) (
 }
 
 // ErrLeaseUnavailable is what [MarkActive] reports when it could not reach the
-// lease table because the caller's IAM predates it (an AccessDenied). The
-// caller warns and carries on, as a lagotto from before lagotto#326 did:
-// refusing would break every watch until an administrator re-ran `lagotto
-// setup`. lagotto#328, which turns on deletion, is where this becomes a
-// refusal.
+// lease table because the caller's IAM predates it (an AccessDenied). In
+// report mode the caller warns and carries on ([LeaseWarning]), as a lagotto
+// from before lagotto#326 did: nothing is deleted, and refusing would break
+// every watch until an administrator re-ran `lagotto setup`. In reap mode
+// (lagotto#328 turns deletion on) a CLI creator refuses instead
+// ([LeaseRefusal], lagotto#363): with no mark it restarts no grace, and a
+// teardown's re-check before each delete stops only on a mark, so a teardown
+// could delete what it makes.
 var ErrLeaseUnavailable = errors.New("the teardown lease table is not accessible")
 
 // TeardownInProgressError is [MarkActive]'s refusal: a lagotto teardown held
@@ -229,11 +232,25 @@ func markErr(err error, region, what string) error {
 	return fmt.Errorf("refusing to %s: could not mark lagotto active in the spore-host-lifecycle table in %s: %w. Nothing was created", what, region, err)
 }
 
+// LeaseFix is how a CLI creator's caller gains the lease: the
+// lagotto-cli-user policy `lagotto setup` writes grants it (lagotto#326), so
+// an administrator's re-run updates every caller it is attached to.
+const LeaseFix = "An administrator's 'lagotto setup' updates the lagotto-cli-user policy to grant it."
+
+// LeaseRefusal is a CLI creator's refusal in reap mode when [Mark] reported
+// [ErrLeaseUnavailable] (lagotto#363): it exits non-zero having created
+// nothing. fix says how its caller gains the lease ([LeaseFix], for every
+// creator but `lagotto setup`).
+func LeaseRefusal(err error, what, fix string) error {
+	return fmt.Errorf("refusing to %s: %w. Nothing was created. lagotto removes what is idle (reap mode), and a "+
+		"command without the teardown lease is invisible to its teardowns, which could delete what it makes "+
+		"(lagotto#363). %s Then run this again", what, err, fix)
+}
+
 // LeaseWarning is what a creator prints when [MarkActive] reported
-// [ErrLeaseUnavailable].
+// [ErrLeaseUnavailable] in report mode.
 func LeaseWarning(err error) string {
-	return fmt.Sprintf("warning: %v.\n  Continuing without the teardown lease (lagotto#326). An administrator's 'lagotto setup' "+
-		"updates the lagotto-cli-user policy to grant it.", err)
+	return fmt.Sprintf("warning: %v.\n  Continuing without the teardown lease (lagotto#326). %s", err, LeaseFix)
 }
 
 func isAccessDenied(err error) bool {

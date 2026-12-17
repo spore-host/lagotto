@@ -61,6 +61,21 @@ func TestMarkGlobal(t *testing.T) {
 	if _, err := markGlobal(ctx, aws.Config{}, "alice", "x", &out); err != nil || !strings.Contains(out.String(), "Continuing without the teardown lease") {
 		t.Errorf("denied: %v %q", err, out.String())
 	}
+	// In reap mode setup is refused instead (lagotto#363), with its own fix:
+	// it holds the lease before it writes the policy that grants it.
+	t.Run("reap mode", func(t *testing.T) {
+		inReapMode(t)
+		var out bytes.Buffer
+		_, err := markGlobal(ctx, aws.Config{}, "alice", "set up lagotto's IAM", &out)
+		if !errors.Is(err, idle.ErrLeaseUnavailable) || out.Len() != 0 {
+			t.Fatalf("denied in reap mode: %v %q", err, out.String())
+		}
+		for _, want := range []string{"refusing to set up lagotto's IAM", "Nothing was created", "lagotto#363", setupLeaseFix} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("setup's refusal lacks %q: %v", want, err)
+			}
+		}
+	})
 
 	installFakeLeases(t, lifecycletest.New(), func(o *lifecycle.Options) { o.ControlRegion = "" })
 	if done, err := markGlobal(ctx, aws.Config{}, "alice", "x", &bytes.Buffer{}); err != nil {
