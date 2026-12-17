@@ -241,3 +241,48 @@ func TestFreshClaimLostAnswerIsFinished(t *testing.T) {
 		}
 	}
 }
+
+// TestFinishOwnSaysWhatBecameOfIt: a lease that is gone already is said so;
+// a finish that fails gives the lease back; one whose give-back fails too
+// goes stale, and says so.
+func TestFinishOwnSaysWhatBecameOfIt(t *testing.T) {
+	ctx := context.Background()
+	nosleep := func(context.Context, time.Duration) error { return nil }
+	for _, tc := range []struct {
+		name  string
+		claim bool
+		fail  map[string]bool // table ops that fail
+		want  string
+		held  bool // the lease is left
+	}{
+		{"no lease", false, nil, "it was gone already", false},
+		{"the finish fails", true, map[string]bool{"DeleteItem": true}, "it could not be finished", false},
+		{"the give-back fails too", true, map[string]bool{"DeleteItem": true, "UpdateItem": true}, "goes stale in 20 min", true},
+	} {
+		tb := lifecycletest.New()
+		c, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return tb, nil }, Owner: "lagotto teardown --plan"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := c.Observe(ctx, Tool, "us-west-2", false); err != nil {
+			t.Fatal(err)
+		}
+		if tc.claim {
+			if _, err := c.Claim(ctx, Tool, "us-west-2", 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tb.Err = func(op string, _ any) error {
+			if tc.fail[op] {
+				return errors.New("InternalServerError")
+			}
+			return nil
+		}
+		got := finishOwn(ctx, c, "us-west-2", nosleep)
+		tb.Err = nil
+		it, ok, gerr := c.Get(ctx, Tool, "us-west-2")
+		if !strings.Contains(got, tc.want) || gerr != nil || !ok || (it.Lease != nil) != tc.held {
+			t.Errorf("%s: %q; item %v %+v %v", tc.name, got, ok, it, gerr)
+		}
+	}
+}

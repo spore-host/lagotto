@@ -309,6 +309,59 @@ func TestTeardownPlanReapGiveUpSaysWhatHoldsATable(t *testing.T) {
 	}
 }
 
+// TestTableHolds: what keeps a table from being closed, as the warning says
+// it: the items in it, none (another caller is closing it), no ACTIVE table,
+// or a list that failed.
+func TestTableHolds(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		set  func(t *testing.T, c *lifecycle.Client, tb *lifecycletest.Fake)
+		want string
+	}{
+		{"items", func(t *testing.T, c *lifecycle.Client, _ *lifecycletest.Fake) {
+			if err := c.MarkActive(ctx, tags.ToolSpawn, "us-west-2"); err != nil {
+				t.Fatal(err)
+			}
+		}, "it holds spawn#us-west-2"},
+		{"none", func(t *testing.T, c *lifecycle.Client, _ *lifecycletest.Fake) {
+			// A table whose only item was finished.
+			if _, _, err := c.Observe(ctx, inventory.Tool, "us-west-2", false); err != nil {
+				t.Fatal(err)
+			}
+			l, err := c.Claim(ctx, inventory.Tool, "us-west-2", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := l.Finish(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}, "it holds no item"},
+		{"no table", func(*testing.T, *lifecycle.Client, *lifecycletest.Fake) {}, "it is not ACTIVE"},
+		{"a failed list", func(t *testing.T, c *lifecycle.Client, tb *lifecycletest.Fake) {
+			if err := c.MarkActive(ctx, tags.ToolSpawn, "us-west-2"); err != nil {
+				t.Fatal(err)
+			}
+			tb.Err = func(op string, _ any) error {
+				if op == "Scan" {
+					return errors.New("AccessDenied: dynamodb:Scan")
+				}
+				return nil
+			}
+		}, "it could not be listed: "},
+	} {
+		tb := lifecycletest.New()
+		c, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return tb, nil }, Owner: "alice"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc.set(t, c, tb)
+		if got := tableHolds(ctx, c, "us-west-2"); !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestTeardownPlanReapActiveRegionRefused: a plan step in a region where
 // something is in use cannot take the lease there, so the run is refused.
 func TestTeardownPlanReapActiveRegionRefused(t *testing.T) {
