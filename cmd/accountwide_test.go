@@ -83,9 +83,7 @@ func TestMarkGlobal(t *testing.T) {
 		}
 		wants := []string{"refusing to set up lagotto's IAM", "Nothing was created", "lagotto#363",
 			"'lagotto setup' takes the lease itself before it changes anything", tc.arn, "then run 'lagotto setup' again"}
-		for _, a := range append(append([]string(nil), cliiam.LeaseActions...), cliiam.LeaseSentinelAction) {
-			wants = append(wants, a)
-		}
+		wants = append(append(wants, cliiam.LeaseActions...), cliiam.LeaseSentinelAction)
 		for _, want := range wants {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: setup's refusal lacks %q: %v", tc.region, want, err)
