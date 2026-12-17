@@ -56,17 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rate schedule is DISABLED, which never runs, now blocks with a blocker of
   its own that says so, in either mode. Reap mode and `lagotto teardown
   --iam-roles` are unchanged: they go ahead only once no poller is left.
-- **The poller's idle teardown no longer reports a tick late at random**
-  (#356). The idle poller runs once an hour, and the default 24 h grace is 24
-  of those runs, but the run a grace after the one that started the idle
-  clock could fire a few hundred milliseconds earlier in its second, measure
-  the region idle for just under 24 h, and wait another hour: its log read
-  `idle_for=24h0m0s grace=24h0m0s` (rounded) and no report followed. A run
-  within a minute of the grace now takes it as passed (half the grace, for a
-  `LAGOTTO_IDLE_GRACE` under two minutes), for the verdict and for the lease
-  claim alike, and the poller's idle `idle-verdict` lines end with
-  `slack=1m0s`. Once lagotto#328 turns deletion on, the same goes for the
-  teardown.
 - **The poller's idle teardown no longer reports a run late** (#356). The
   idle poller runs once an hour, and the default 24 h grace is 24 of those
   runs, but each run stamps or measures the region's idle time some way after
