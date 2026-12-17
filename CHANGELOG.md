@@ -88,7 +88,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CPU in `httputil.ReverseProxy` and HTTP/2 when forwarding many trailers),
   both reachable from the poller's and the CLI's HTTP clients. The `x/net`
   bump brings `golang.org/x/crypto` v0.60.0, `x/sync` v0.25.0, `x/sys`
-  v0.50.0, `x/term` v0.48.0 and `x/text` v0.44.0.
+  v0.50.0, `x/term` v0.48.0 and `x/text` v0.44.0. Both `go.mod` files name
+  the toolchain (`toolchain go1.27.5`), as CI and the release workflow do, so
+  a local build or `make test` with an older Go fetches 1.27.5 (with the
+  default `GOTOOLCHAIN=auto`). The root `go.mod` also lists
+  `golang.org/x/crypto/openpgp` v0.1.0-deprecated (indirect): x/crypto
+  v0.60.0 moved that package into a module of its own, and the tests of
+  spawn's `pkg/plugin` reach it through sigstore-go's `pkg/testing/ca` and
+  rekor's `pkg/pki/pgp`, so `go mod tidy` records it (the poller's module
+  gets it through the root's). No lagotto package or test imports it, and
+  neither binary contains it.
 
 ## [0.74.0] - 2026-11-26
 
