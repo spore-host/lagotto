@@ -89,24 +89,36 @@ func idleAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e lif
 // that died left is taken over by the idle write itself (lifecycle
 // SetIdleIfUnchanged); a live closer's refuses it (ErrTableClosing).
 func ClaimJudged(ctx context.Context, lc *lifecycle.Client, scope string, acceptOlder bool) (*lifecycle.Lease, error) {
+	l, _, err := claimJudged(ctx, lc, scope, acceptOlder, sleep)
+	return l, err
+}
+
+// ClaimJudgedFresh is ClaimJudged, and also reports whether it found no
+// lagotto item in scope (fresh). The item it then claims is its own making,
+// and so, when the region had no lifecycle table, is the table: a caller that
+// gives up removes them (Lease.Finish, then CloseTableIfEmpty) rather than
+// leave them behind (lagotto#377). fresh is reported for a claim that failed
+// too, whose idle write may have made the table before it failed.
+func ClaimJudgedFresh(ctx context.Context, lc *lifecycle.Client, scope string, acceptOlder bool) (*lifecycle.Lease, bool, error) {
 	return claimJudged(ctx, lc, scope, acceptOlder, sleep)
 }
 
-func claimJudged(ctx context.Context, lc *lifecycle.Client, scope string, acceptOlder bool, sleep func(context.Context, time.Duration) error) (*lifecycle.Lease, error) {
+func claimJudged(ctx context.Context, lc *lifecycle.Client, scope string, acceptOlder bool, sleep func(context.Context, time.Duration) error) (*lifecycle.Lease, bool, error) {
 	it, ok, err := lc.Get(ctx, Tool, scope)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// An absent item is judged absent: it is made IDLE (with its table)
 	// only if it still is, and claimed.
 	if why := WhyInUse(lc, it); why != "" && (!acceptOlder || !untimedOnly(lc, it)) {
-		return nil, &lifecycle.NotClaimableError{Tool: Tool, Scope: scope, Reason: "in use: " + why}
+		return nil, false, &lifecycle.NotClaimableError{Tool: Tool, Scope: scope, Reason: "in use: " + why}
 	}
 	e, err := idleAsJudged(ctx, lc, scope, lifecycle.ExpectOf(it, ok))
 	if err != nil {
-		return nil, err
+		return nil, !ok, err
 	}
-	return claimAsJudged(ctx, lc, scope, e, sleep)
+	l, err := claimAsJudged(ctx, lc, scope, e, sleep)
+	return l, !ok, err
 }
 
 // finishIfDead finishes scope's lagotto item, as judged, when it is there

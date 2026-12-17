@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **lagotto is built on libs v0.59.0 (both modules), whose delete guard
+- **lagotto is built on libs v0.60.0 (both modules), whose delete guard
   refuses what is in use and what a CloudFormation stack owns** (libs#99,
   libs#100). `lagotto footprint` now reports a resource in use (class
   `active`) `deletable: false` with the reason `in use`. It said `deletable:
@@ -40,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A `stack-id` tag with no `stack-name` tag now names a stack for
     lagotto's region rule as well, as it does for the guard, so lagotto
     reads that stack before it judges the region.
+  - Recording a scope idle, when that has to create the region's lifecycle
+    table, now waits for the new table to take writes, backing off up to the
+    client's wait timeout (libs#103). It gave up after three immediate
+    not-founds. So `lagotto teardown --plan --mode reap` in a region with no
+    table could fail to take the region's lease ("no table:
+    ResourceNotFoundException"), and so could the account-wide teardown
+    recording the global scope idle (lagotto#377).
 - **`lagotto teardown --plan` says `refused` for a step left for now, and
   `kept` only for one left for good** (libs#99). An account-wide step that
   the account-wide teardown left because something is in use was `kept`. That
@@ -61,6 +68,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without committing, and its next run tries again. A refusal among the
   final deletes (its own schedule and group) rolls the jobs back, as a failed
   delete does.
+- **A `lagotto teardown --plan --mode reap` that gives up no longer leaves
+  the lifecycle table it made** (#377). To take a region's lease, the run
+  creates the region's `spore-host-lifecycle` table if it has none, and the
+  item it claims. When it then gave up, because a later region was in use or
+  a claim failed, it released its leases, which left an `ACTIVE` item in that
+  table. A claim that failed after it made the table left the table empty.
+  Nothing else would remove either. A run that gives up now finishes each
+  lease whose item it made, rather than releasing it, and removes the table
+  if no tool is left in it. It also removes the table a failed claim made,
+  whether the run gives up or, with `--i-understand-no-lease`, goes on
+  without a lease. A region whose item was there before the run is released
+  as before.
 
 ## [0.76.0] - 2026-12-17
 

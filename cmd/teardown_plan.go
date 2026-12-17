@@ -224,6 +224,10 @@ type regionLease struct {
 	region string
 	lease  *lifecycle.Lease
 	real   bool
+	// fresh: the claim found no lagotto item there, so the item it claimed
+	// (and the table, if the region had none) is this run's own making
+	// (idle.ClaimJudgedFresh). The stand-in's is the failed claim's.
+	fresh bool
 }
 
 // reapWithLeases runs a reap plan under the real teardown lease (lagotto#326)
@@ -243,6 +247,13 @@ type regionLease struct {
 // steps). Once a region's steps are done its lease is finished, and its
 // lifecycle table closed if no tool is left in it, when nothing of lagotto's
 // is left there; otherwise it is released, and the grace period starts over.
+//
+// A run that gives up leaves no lifecycle state it made (lagotto#377): in a
+// region where its claim found no item, it finishes the lease it took there
+// (rather than releasing it, which would leave an IDLE item behind) and
+// closes the region's table if that leaves it empty. A claim that failed
+// may have made the table before it failed, so that table is closed too, if
+// empty, whether the run gives up or goes on without a lease.
 func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.Plan, live *fp.Report, deleter fp.Deleter, errOut io.Writer) (*fp.Result, error) {
 	byRegion := map[string][]fp.Resource{}
 	var regions []string
@@ -271,33 +282,55 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 		return nil, fmt.Errorf("not deleting anything: %w", err)
 	}
 	var leases []regionLease
-	giveBack := func() {
+	// closeTable closes region's lifecycle table if no tool is left in it.
+	closeTable := func(region string) {
+		rctx, cancel := freshCtx(ctx)
+		defer cancel()
+		if _, err := c.CloseTableIfEmpty(rctx, region); err != nil {
+			_, _ = fmt.Fprintf(errOut, "warning: could not remove the empty %s table in %s: %v\n", lifecycle.TableName, region, err)
+		}
+	}
+	// giveBack ends every lease taken, and failed is the region whose claim
+	// failed, fresh when it found no item there.
+	giveBack := func(failed string, failedFresh bool) {
 		for _, l := range leases {
-			if l.real {
-				rctx, cancel := freshCtx(ctx)
-				_ = l.lease.Release(rctx)
-				cancel()
+			if !l.real {
+				if l.fresh {
+					closeTable(l.region)
+				}
+				continue
 			}
+			rctx, cancel := freshCtx(ctx)
+			if !l.fresh || l.lease.Finish(rctx) != nil {
+				_ = l.lease.Release(rctx)
+			}
+			cancel()
+			if l.fresh {
+				closeTable(l.region)
+			}
+		}
+		if failedFresh {
+			closeTable(failed)
 		}
 	}
 	for _, region := range regions {
-		l, err := claimRegion(ctx, c, region, active[region])
+		l, fresh, err := claimRegion(ctx, c, region, active[region])
 		if err != nil {
 			if !teardownNoLease {
-				giveBack()
+				giveBack(region, fresh)
 				return nil, fmt.Errorf("not deleting anything: could not take the teardown lease in %s: %w. "+
 					"Run --mode report to see what is in use, and try again once nothing is", region, err)
 			}
 			_, _ = fmt.Fprintf(errOut, "warning: no teardown lease in %s (%v); --%s: deleting there without one, so nothing stops a concurrent deploy or watch\n",
 				region, err, noLeaseFlag)
 			if l, err = unfencedLease(ctx); err != nil {
-				giveBack()
+				giveBack(region, fresh)
 				return nil, fmt.Errorf("not deleting anything: %w", err)
 			}
-			leases = append(leases, regionLease{region: region, lease: l})
+			leases = append(leases, regionLease{region: region, lease: l, fresh: fresh})
 			continue
 		}
-		leases = append(leases, regionLease{region: region, lease: l, real: true})
+		leases = append(leases, regionLease{region: region, lease: l, real: true, fresh: fresh})
 	}
 
 	byARN := map[string]fp.Action{}
@@ -325,6 +358,9 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 	// Each region's lease: finished when nothing of lagotto's is left there.
 	for _, l := range leases {
 		if !l.real {
+			if l.fresh {
+				closeTable(l.region) // the table the failed claim may have made
+			}
 			continue
 		}
 		if regionCleared(live, l.region, byARN) {
@@ -332,9 +368,7 @@ func reapWithLeases(ctx context.Context, cfg aws.Config, acct string, plan *fp.P
 				errs = append(errs, err)
 				continue
 			}
-			if _, err := c.CloseTableIfEmpty(ctx, l.region); err != nil {
-				_, _ = fmt.Fprintf(errOut, "warning: could not remove the empty %s table in %s: %v\n", lifecycle.TableName, l.region, err)
-			}
+			closeTable(l.region)
 			continue
 		}
 		rctx, cancel := freshCtx(ctx)
@@ -443,12 +477,13 @@ func keptOutcome(k inventory.Kept) (fp.Outcome, string) {
 // the footprint says something there is in use, or the region's item is
 // (idle.ClaimJudged: a creator's live mark, a hold, a live lease), and
 // claimed only if the item is still exactly what was read, so a creator's
-// mark is never erased.
-func claimRegion(ctx context.Context, c *lifecycle.Client, region string, active bool) (*lifecycle.Lease, error) {
+// mark is never erased. It also reports whether the claim found no item
+// there (idle.ClaimJudgedFresh), whether or not it was taken.
+func claimRegion(ctx context.Context, c *lifecycle.Client, region string, active bool) (*lifecycle.Lease, bool, error) {
 	if active {
-		return nil, fmt.Errorf("something of lagotto's in %s is in use", region)
+		return nil, false, fmt.Errorf("something of lagotto's in %s is in use", region)
 	}
-	return idle.ClaimJudged(ctx, c, region, true)
+	return idle.ClaimJudgedFresh(ctx, c, region, true)
 }
 
 // regionCleared reports whether every resource of lagotto's in region, per
