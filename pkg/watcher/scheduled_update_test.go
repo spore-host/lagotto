@@ -53,3 +53,50 @@ func TestUpdateScheduledLaunchConfig(t *testing.T) {
 		t.Errorf("missing table: %v, %v", got, err)
 	}
 }
+
+// TestFailScheduledLaunchOnlyWhileToFire (lagotto#363 review): a launch is
+// marked failed only while it is still to fire. One cancelled, launched or
+// failed meanwhile keeps its status and reason, and one deleted or aged out
+// is not recreated; neither is an error.
+func TestFailScheduledLaunchOnlyWhileToFire(t *testing.T) {
+	env := testutil.SubstrateServer(t)
+	ctx := context.Background()
+	store := watcher.NewStore(env.AWSConfig, "sf-watches", "sf-history")
+	store.SetScheduledTable("sf-scheduled")
+	if _, err := store.EnsureScheduledTable(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for status, fails := range map[watcher.ScheduledLaunchStatus]bool{
+		watcher.ScheduledPending:   true,
+		watcher.ScheduledRetrying:  true,
+		watcher.ScheduledCancelled: false,
+		watcher.ScheduledLaunched:  false,
+		watcher.ScheduledFailed:    false,
+	} {
+		id := "o/sl-" + string(status)
+		if err := store.PutScheduledLaunch(ctx, &watcher.ScheduledLaunch{ScheduleID: id, Status: status, Region: "us-east-1", LastError: "before"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.FailScheduledLaunch(ctx, id, "refused"); err != nil {
+			t.Errorf("%s: %v", status, err)
+		}
+		got, err := store.GetScheduledLaunch(ctx, id)
+		if err != nil || got == nil {
+			t.Fatalf("%s: %+v, %v", status, got, err)
+		}
+		want, why := status, "before"
+		if fails {
+			want, why = watcher.ScheduledFailed, "refused"
+		}
+		if got.Status != want || got.LastError != why {
+			t.Errorf("%s: now %s (%q), want %s (%q)", status, got.Status, got.LastError, want, why)
+		}
+	}
+	// Deleted (or aged out): not recreated.
+	if err := store.FailScheduledLaunch(ctx, "o/sl-gone", "refused"); err != nil {
+		t.Errorf("a missing launch: %v", err)
+	}
+	if got, err := store.GetScheduledLaunch(ctx, "o/sl-gone"); err != nil || got != nil {
+		t.Errorf("a missing launch was recreated: %+v, %v", got, err)
+	}
+}

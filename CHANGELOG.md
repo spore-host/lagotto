@@ -27,7 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anything, so its own credentials need the lease grant: its refusal names
   the six `dynamodb:` actions on
   `arn:<partition>:dynamodb:*:<account>:table/spore-host-lifecycle`. A
-  refused scheduled launch keeps the refusal on its record (`failed`). Any
+  refused scheduled launch keeps the refusal on its record (`failed`). A
+  launch `lagotto cancel` cancelled is no longer marked or written when its
+  schedule still fires, and any launch's failure is recorded only while it
+  is still pending or retrying: one cancelled, launched or failed meanwhile
+  keeps its status, and a record deleted or aged out is not recreated. Any
   other failure to mark refuses, as before, after retries. DEPLOYMENT.md
   records the decision.
 

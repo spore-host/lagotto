@@ -23,7 +23,9 @@ import (
 // launch's GetItem, the UpdateItem recording its outcome, and the lease
 // table's TransactWriteItems (the mark), which IAM refuses when denied.
 type fakeDynamo struct {
-	denied  bool
+	denied bool
+	// status is the scheduled launch's; "" is pending.
+	status  string
 	mu      sync.Mutex
 	updates []string
 	marks   int
@@ -36,7 +38,11 @@ func (f *fakeDynamo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch op := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), "DynamoDB_20120810."); op {
 	case "GetItem":
-		_, _ = io.WriteString(w, `{"Item":{"schedule_id":{"S":"o/sl-1"},"status":{"S":"pending"},"region":{"S":"us-east-1"}}}`)
+		status := f.status
+		if status == "" {
+			status = "pending"
+		}
+		_, _ = io.WriteString(w, `{"Item":{"schedule_id":{"S":"o/sl-1"},"status":{"S":"`+status+`"},"region":{"S":"us-east-1"}}}`)
 	case "UpdateItem":
 		f.updates = append(f.updates, string(body))
 		_, _ = io.WriteString(w, `{}`)
@@ -111,5 +117,23 @@ func TestScheduledLaunchRefusedWithoutTheLease(t *testing.T) {
 	f.denied = false
 	if err := markActive(context.Background(), "fire scheduled launch o/sl-2"); err != nil {
 		t.Errorf("with the lease: %v", err)
+	}
+}
+
+// TestCancelledScheduledLaunchIsLeftAlone (lagotto#363 review): a launch
+// `lagotto cancel` marked cancelled, whose schedule still fired, is neither
+// marked nor recorded, even when the mark would be refused: it stays
+// cancelled, with no write at all.
+func TestCancelledScheduledLaunchIsLeftAlone(t *testing.T) {
+	f := &fakeDynamo{denied: true, status: string(watcher.ScheduledCancelled)}
+	logs := installPoller(t, f)
+	if err := handleScheduledLaunch(context.Background(), "o/sl-1"); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if f.marks != 0 || len(f.updates) != 0 {
+		t.Errorf("a cancelled launch was marked (%d) or written (%v)", f.marks, f.updates)
+	}
+	if !strings.Contains(logs.String(), "was cancelled — not launching") {
+		t.Errorf("log: %s", logs.String())
 	}
 }

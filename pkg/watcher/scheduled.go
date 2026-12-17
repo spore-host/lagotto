@@ -155,20 +155,31 @@ func (s *Store) UpdateScheduledLaunchConfig(ctx context.Context, sl *ScheduledLa
 	return nil
 }
 
-// FailScheduledLaunch marks a launch failed and records why (#309).
+// FailScheduledLaunch marks a launch failed and records why (#309), but only
+// while it is still to fire (pending, or retrying at a boundary): a launch
+// cancelled, launched or failed meanwhile keeps its status, and one deleted
+// or aged out is not recreated (lagotto#363 review). Either is no error:
+// there was nothing left to fail.
 func (s *Store) FailScheduledLaunch(ctx context.Context, id, reason string) error {
 	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:                &s.scheduledTable,
 		Key:                      map[string]types.AttributeValue{"schedule_id": &types.AttributeValueMemberS{Value: id}},
 		UpdateExpression:         aws.String("SET #s = :s, updated_at = :u, last_error = :e"),
+		ConditionExpression:      aws.String("attribute_exists(schedule_id) AND #s IN (:pending, :retrying)"),
 		ExpressionAttributeNames: map[string]string{"#s": "status"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":s": &types.AttributeValueMemberS{Value: string(ScheduledFailed)},
-			":u": &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)},
-			":e": &types.AttributeValueMemberS{Value: reason},
+			":s":        &types.AttributeValueMemberS{Value: string(ScheduledFailed)},
+			":u":        &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)},
+			":e":        &types.AttributeValueMemberS{Value: reason},
+			":pending":  &types.AttributeValueMemberS{Value: string(ScheduledPending)},
+			":retrying": &types.AttributeValueMemberS{Value: string(ScheduledRetrying)},
 		},
 	})
-	if err != nil {
+	var ccf *types.ConditionalCheckFailedException
+	switch {
+	case errors.As(err, &ccf):
+		return nil
+	case err != nil:
 		return fmt.Errorf("mark scheduled launch %s failed: %w", id, err)
 	}
 	return nil

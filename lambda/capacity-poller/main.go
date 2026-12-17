@@ -223,6 +223,13 @@ func handleScheduledLaunch(ctx context.Context, id string) error {
 		log.Printf("scheduled launch %s not found (already cancelled/aged out) — nothing to do", id)
 		return nil
 	}
+	if sl.Status == watcher.ScheduledCancelled {
+		// `lagotto cancel` marked it cancelled (#279) and a schedule it raced
+		// with still fired: nothing to launch, mark or record (lagotto#363
+		// review).
+		log.Printf("Scheduled launch %s was cancelled — not launching", id)
+		return nil
+	}
 	if spawner == nil {
 		return fmt.Errorf("scheduled launch %s: spawner unavailable", id)
 	}

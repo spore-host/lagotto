@@ -1015,6 +1015,9 @@ nothing. The poller logs `refusing to fire scheduled launch <id>: ... An
 administrator's 'lagotto setup' writes the poller role's lagotto-runtime-policy,
 which grants it ('lagotto deploy' does not write that policy).` and keeps the
 same text on the launch's record (status `failed`), where its owner reads it.
+The record is written only while the launch is still pending or retrying. A
+launch cancelled meanwhile is left as it is, and is not even marked. A record
+deleted or aged out is not recreated.
 
 ### What stays
 
