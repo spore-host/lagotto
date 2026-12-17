@@ -1054,7 +1054,11 @@ region idle, from the start. A stack created or updated from a template older
 than lagotto#348 declares it DISABLED: its poller runs only once a watch has
 enabled it, so nothing judges a region that was never watched idle, and
 `lagotto doctor` warns about it. Update the stack with this release's template
-(step 3 below, with the same stack name). Once the stack has the schedule,
+(step 3 below, with the same stack name). Where doctor finds the stack, it
+offers that update, or deleting the stack, and not a `lagotto deploy`, which
+would change the stack's resources outside CloudFormation; with watches
+active, `lagotto extend` and `lagotto watch` come first, since they re-enable
+the schedule at once. Once the stack has the schedule,
 watches and the poller change its cadence and state; CloudFormation leaves that
 drift alone, but a later stack update that changes the schedule writes
 `rate(1 hour)` again. A watch active then is polled within the hour, and its

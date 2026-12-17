@@ -538,9 +538,13 @@ func TestEvaluate_ScheduleStateSilentDeathSaysWhatIsHappening(t *testing.T) {
 
 // TestEvaluate_ScheduleStateDisabledByAStack (lagotto#348): a stack created
 // or updated from a template older than lagotto#348 declares the schedule
-// DISABLED. With the stack found, the first fix is to update it with this
-// release's template, which declares it ENABLED; either way the detail says
-// so, for a stack doctor was not told the name of.
+// DISABLED. With the stack found, its own fixes are offered: update it with
+// this release's template, which declares the schedule ENABLED, or delete
+// it. With watches active they follow `lagotto extend` and `lagotto watch`,
+// which re-enable the schedule at once (lagotto#348 review); a lagotto deploy
+// or deploy --teardown never is, since either would change or delete the
+// stack's resources outside CloudFormation. Either way the detail names the
+// old template, for a stack doctor was not told the name of.
 func TestEvaluate_ScheduleStateDisabledByAStack(t *testing.T) {
 	for _, active := range []int{0, 2} {
 		for _, stack := range []bool{true, false} {
@@ -549,13 +553,33 @@ func TestEvaluate_ScheduleStateDisabledByAStack(t *testing.T) {
 			st.ActiveWatches = active
 			st.LegacyStack, st.LegacyStackStatus = stack, "UPDATE_COMPLETE"
 			c := find(t, Evaluate(st), CheckScheduleState)
-			if len(c.Fix) == 0 {
-				t.Fatalf("active=%d stack=%t: no fix", active, stack)
+			fixes := strings.Join(c.Fix, "\n")
+			var want []string // each fix's start, in order
+			if active > 0 {
+				want = append(want, "lagotto extend <watch-id>", "lagotto watch …")
 			}
-			update := strings.Contains(c.Fix[0], "aws cloudformation deploy --stack-name lagotto") &&
-				strings.Contains(c.Fix[0], "declares the schedule ENABLED")
-			if update != stack {
-				t.Errorf("active=%d stack=%t: first fix %q", active, stack, c.Fix[0])
+			if stack {
+				want = append(want, "aws cloudformation deploy --stack-name lagotto --template-file lagotto-stack.yaml",
+					"aws cloudformation delete-stack --stack-name lagotto --region "+testRegion)
+			} else {
+				want = append(want, "lagotto deploy --region <region>")
+				if active == 0 {
+					want = append(want, "lagotto deploy --teardown --region <region>")
+				}
+			}
+			if len(c.Fix) != len(want) {
+				t.Errorf("active=%d stack=%t: fixes\n%s\nwant %d starting %q", active, stack, fixes, len(want), want)
+				continue
+			}
+			for i, w := range want {
+				if !strings.HasPrefix(c.Fix[i], w) {
+					t.Errorf("active=%d stack=%t: fix %d %q, want it to start %q", active, stack, i, c.Fix[i], w)
+				}
+			}
+			if stack && (strings.Contains(fixes, "lagotto deploy") || strings.Contains(fixes, "migrate-from-cloudformation") ||
+				!strings.Contains(fixes, "declares the schedule ENABLED") || !strings.Contains(fixes, "list-stack-resources") ||
+				!strings.Contains(fixes, "then run 'lagotto teardown'")) {
+				t.Errorf("active=%d: a stack region's fixes:\n%s", active, fixes)
 			}
 			if body := strings.Join(c.Detail, "\n"); !strings.Contains(body, "CloudFormation template older than lagotto#348 declares") {
 				t.Errorf("active=%d stack=%t: the detail does not name the old template:\n%s", active, stack, body)

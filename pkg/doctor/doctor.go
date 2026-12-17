@@ -1083,9 +1083,14 @@ func evalScheduleState(st State) (Check, bool) {
 		c.Fix = []string{
 			"lagotto extend <watch-id> --ttl <duration>   # re-enables the schedule",
 			"lagotto watch …                              # arming any watch also enables it",
-			"lagotto deploy --region <region>             # a deploy switches it on too (lagotto#348)",
 		}
-		c.Fix = append(stackScheduleFix(st), c.Fix...)
+		if fix := stackScheduleFix(st); fix != nil {
+			// The watches are polled again at once; the stack's own fixes
+			// keep the schedule so (lagotto#348).
+			c.Fix = append(c.Fix, fix...)
+		} else {
+			c.Fix = append(c.Fix, "lagotto deploy --region <region>             # a deploy switches it on too (lagotto#348)")
+		}
 	default:
 		c.Status = StatusWarn
 		c.Summary = "schedule is DISABLED and no watches are active, so no poller runs here and nothing judges the region idle or removes lagotto from it"
@@ -1097,20 +1102,30 @@ func evalScheduleState(st State) (Check, bool) {
 			"lagotto deploy --region <region>             # switches the schedule on (lagotto#348)",
 			"lagotto deploy --teardown --region <region>  # or remove the poller from this region",
 		}
-		c.Fix = append(stackScheduleFix(st), c.Fix...)
+		if fix := stackScheduleFix(st); fix != nil {
+			c.Fix = fix
+		}
 	}
 	return c, true
 }
 
-// stackScheduleFix is the fix for a DISABLED schedule a CloudFormation stack
-// declares: update the stack with this release's template, which declares it
-// ENABLED (lagotto#348). Empty when no stack was found (or none looked for);
-// the Detail names the template for a stack of another name.
+// stackScheduleFix is the stack's fix for a DISABLED schedule where doctor
+// found the CloudFormation stack (lagotto#348): update the stack with this
+// release's template, which declares the schedule ENABLED, or delete the
+// stack. It follows the watch commands that re-enable the schedule at once,
+// with active watches, and is the whole fix without. A deploy and a deploy
+// --teardown are not offered: they would change or delete the stack's
+// resources outside CloudFormation. Nil when no stack was found (or none
+// looked for); the Detail names the template for a stack of another name.
 func stackScheduleFix(st State) []string {
 	if st.LegacyStackName == "" || st.LegacyStackErr != nil || !st.LegacyStack {
 		return nil
 	}
-	return []string{fmt.Sprintf("aws cloudformation deploy --stack-name %s --template-file lagotto-stack.yaml …   # this release's template declares the schedule ENABLED (lagotto#348)", st.LegacyStackName)}
+	return []string{
+		fmt.Sprintf("aws cloudformation deploy --stack-name %s --template-file lagotto-stack.yaml …   # this release's template declares the schedule ENABLED (lagotto#348)", st.LegacyStackName),
+		fmt.Sprintf("aws cloudformation delete-stack --stack-name %s --region %s   # or remove the region: check 'aws cloudformation list-stack-resources --stack-name %s --region %s' first, then run 'lagotto teardown'",
+			st.LegacyStackName, st.Region, st.LegacyStackName, st.Region),
+	}
 }
 
 // evalLegacyStack reports a leftover CloudFormation stack, reusing pkg/deploy's
