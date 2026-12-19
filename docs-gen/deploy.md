@@ -14,8 +14,9 @@ schedule off, so it can't stop a running poller.
 
 The poller schedule is created ENABLED at the idle cadence, once an hour (about
 720 invocations a month): the poller is also the region's idle backstop, which
-judges the region idle and, after the grace, removes lagotto there (lagotto#348;
-in this release it only reports that). The first 'lagotto watch' sets it to every 5 minutes. When no
+judges the region idle and, after the 24 h grace, removes lagotto there, itself
+included (lagotto#348, lagotto#328); a deploy restarts that grace. The first
+'lagotto watch' sets it to every 5 minutes. When no
 active watches or pending scheduled launches remain, the poller slows it back to
 once an hour rather than disabling it, and arming a watch sets it back to every
 5 minutes (lagotto#323). A schedule an older lagotto left DISABLED (deployed,

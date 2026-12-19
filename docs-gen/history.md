@@ -22,11 +22,10 @@ existing file is never overwritten). It reads and changes nothing else.
 
 Export before lagotto is torn down: the match history is not kept as user
 data. Once nothing lagotto manages has been active in a region for the grace
-period (24 h), the poller's idle teardown removes the region's tables, the
-match history included, whatever they hold (in this release it only reports
-what it would remove; lagotto#328 turns removal on). 'lagotto teardown --plan
-... --mode reap' deletes them too, and 'lagotto teardown --force' deletes them
-when they still hold records.
+period (24 h), the poller's idle teardown deletes the region's tables, the
+match history included, whatever they hold (lagotto#328). 'lagotto teardown
+--plan ... --mode reap' deletes them too, and 'lagotto teardown --force'
+deletes them when they still hold records.
 
 It makes one DynamoDB call, dynamodb:Scan on the history table, which the
 lagotto-cli-user policy does not grant (its item access is owner-scoped and a

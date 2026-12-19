@@ -214,8 +214,8 @@ again. So a re-deploy of a *running* poller leaves it running, hunting or idle.
 
 **A deploy switches on a schedule it finds DISABLED** (lagotto#348). The poller
 is also its region's idle backstop: only a poller that runs judges its region
-idle, and after the grace removes lagotto there (in this release it only reports
-it). Before lagotto#348, `deploy` created the schedule DISABLED and only a watch
+idle, and after the grace removes lagotto there (lagotto#328). Before
+lagotto#348, `deploy` created the schedule DISABLED and only a watch
 enabled it, so a region deployed and never watched had a poller that never ran,
 and nothing ever removed it. Now a new schedule is created ENABLED at
 `rate(1 hour)` (about 720 invocations a month), and a re-deploy switches a
@@ -317,25 +317,30 @@ training jobs running for a watch, part of the idle verdict) and
 `scheduler:ListSchedules`. It does not read the authorized instance roles, the
 invoke role or `lagotto-cli-user`, which it leaves to `lagotto teardown`.
 
-**Report mode.** In this release the poller's idle teardown only reports. On
-every run it judges its region: active while a watch is active, a scheduled
-launch is pending or retrying, a hold watch holds a capacity reservation, or a
-SageMaker job runs for a watch; any read that fails counts as active. It
-records the verdict in `spore-host-lifecycle` and never touches its schedule's
-cadence. Once the region has been idle for `LAGOTTO_IDLE_GRACE` (24 h unless
-that variable is set on the function, as a Go duration such as `30m`), it
-claims the teardown lease, re-reads the region, builds the whole teardown plan,
-re-checks every step against the live account and logs it, and gives the lease
-back. It deletes nothing (the one exception: a region torn down while the
-run observed, below). The log lines start `idle-verdict` and
-`idle-teardown REPORT`; the last one of a report is
-`idle-teardown REPORT region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<k> lease=released`.
-The plan names, as `phase=one-shot`, the jobs that would remove what the poller
-cannot remove from inside itself: its function at +1 h 32 min and its log group
-at +1 h 47 min (deleted earlier, Lambda's last log flush recreates it
-untagged). Everything account-wide is listed as `phase=kept`, left for the CLI.
-`lagotto deploy` does not set `LAGOTTO_IDLE_GRACE`, and a deploy that changes
-the function's configuration drops a variable set by hand.
+**Reap mode (lagotto#328).** On every run the poller's idle teardown judges
+its region: active while a watch is active, a scheduled launch is pending or
+retrying, a hold watch holds a capacity reservation, or a SageMaker job runs
+for a watch; any read that fails counts as active. It records the verdict in
+`spore-host-lifecycle` and never touches its schedule's cadence. Once the
+region has been idle for `LAGOTTO_IDLE_GRACE` (24 h unless that variable is
+set on the function, as a Go duration such as `30m`), it claims the teardown
+lease, re-reads the region, builds the whole teardown plan, re-checks every
+step against the live account, and removes the region: it deletes the three
+tables, the artifact bucket and the topic; creates, as `phase=one-shot`, the
+jobs that remove what it cannot remove from inside itself (its function
+at +1 h 32 min, and its log group at +1 h 47 min, since deleted earlier,
+Lambda's last log flush recreates it untagged); then deletes its own rate schedule and
+the `lagotto` group, finishes the lease, and closes the region's lifecycle
+table if no tool's item is left in it. Everything account-wide is listed as
+`phase=kept`, left for the CLI. The log lines start `idle-verdict` and
+`idle-teardown REAP`; the last one of a run that removed its region is
+`idle-teardown REAP region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<k> lease=finished`.
+A poller from v0.77.0 or earlier runs the same plan in report mode
+(`idle-teardown REPORT`, ending `lease=released`) and deletes nothing, but
+for a region torn down while the run observed (below). A deploy, like a watch
+or a launch, marks the region active and so restarts the grace. `lagotto
+deploy` does not set `LAGOTTO_IDLE_GRACE`, and a deploy that changes the
+function's configuration drops a variable set by hand.
 
 **The lease.** `lagotto deploy`, `watch` (and `watch --local`) and `launch`,
 and the poller before it fires a scheduled launch, first mark lagotto active in
@@ -630,8 +635,10 @@ spore.host keeps in an account while it is set up are exactly two pieces of
 spawn's account setup: the permissions boundary
 `spore-host/spawn-instance-boundary` and the user lifecycle policy
 `spore-host/spawn-user-lifecycle`, both removed only by
-`spawn setup-account --remove`. This section is the whole path, end to end. **In this release the poller only reports it; nothing is deleted**
-(lagotto#328 turns deletion on).
+`spawn setup-account --remove`. This section is the whole path, end to end.
+**Each poller deletes its own region once the grace has passed** (lagotto#328).
+The account-wide IAM it leaves for the CLI, whose lazy last mile still only
+reports it (libs#79); `lagotto teardown --iam-roles` removes it.
 
 ### Who decides that a region is idle
 
@@ -772,10 +779,10 @@ item, finished as it read it (refused while it is in use: a creator's fresh
 mark, a hold, another run's live lease), and then the table, closed if no
 tool is left in it. An item that was there before the run (the one `deploy
 --teardown` keeps, with its idle history, or a stranded teardown's) and a
-table the run did not make are left, for the account-wide teardown. It does
-this in report mode as well, the one thing report mode deletes: they are the
-run's own writes. A run whose own verdict is active (a watch it saw, a read
-that failed) reads it again, since the teardown may have removed what it saw;
+table the run did not make are left, for the account-wide teardown. A poller
+in report mode (v0.77.0 or earlier) does this as well, the one thing report
+mode deletes: they are the run's own writes. A run whose own verdict is
+active (a watch it saw, a read that failed) reads it again, since the teardown may have removed what it saw;
 while it is still active the run leaves the item, ACTIVE, for the account-wide
 teardown to judge. A run killed in between leaves a dead item, which the
 account-wide teardown finishes. Each run reads its region's schedules twice
@@ -923,16 +930,16 @@ cost nothing while they wait.
 
 **In this release the last mile only reports it** (with `--verbose`, as
 `debug: lastmile: account-wide REPORT ...` lines on stderr): it writes and
-deletes nothing, and `SPORE_LASTMILE=reap` still reports (libs#79 and
-lagotto#328 turn it on). `lagotto teardown --iam-roles` and `--plan --mode
-reap` delete.
+deletes nothing, and `SPORE_LASTMILE=reap` still reports (libs#79 turns it
+on). `lagotto teardown --iam-roles` and `--plan --mode reap` delete.
 
-**The last mile's report is a forecast** (lagotto#344). In report mode no
-poller removes its region, and each poller's report gives its lease back
-ACTIVE, which restarts its region's grace, so idle regions whose graces end
-hours apart are never all past them at once: a report that waited for every
-poller to be gone would never show the plan. So the last mile counts a region
-whose poller will remove it (lagotto's function, its rate schedule ENABLED, no
+**The last mile's report is a forecast** (lagotto#344). A report that waited
+for every poller to be gone would show the plan only once the last poller had
+removed its region. With pollers in report mode (v0.77.0 or earlier) it would
+never show it: no such poller removes its region, and each report gives its
+lease back ACTIVE, which restarts its region's grace, so idle regions whose
+graces end hours apart are never all past them at once. So the last mile
+counts a region whose poller will remove it (lagotto's function, its rate schedule ENABLED, no
 one-shot job pending, nothing in use there, its lifecycle item not in use) as
 pending, not as a blocker, and reports the plan reap mode makes once those
 pollers have run:
@@ -942,27 +949,35 @@ debug: lastmile: account-wide REPORT outcome=would-delete type=AWS::IAM::Role na
 debug: lastmile: account-wide REPORT outcome=would-remove-after-pollers why="nothing else needs them: they go once the pollers have removed their regions" pending="us-east-1: its poller would remove the region once idle for 24h0m0s (idle for 3h0m0s); us-west-2: its poller would remove the region once idle for 24h0m0s (its idle time starts at its next run)"
 ```
 
-A region whose item is not IDLE (its poller has just reported, or has not run
-yet) has no idle time to give. A poller whose rate schedule is DISABLED never
-runs, so never removes its region: it blocks, and says so, as does everything
+A region whose item is not IDLE (its poller has not run yet, or, in report
+mode, has just reported) has no idle time to give. A poller whose rate
+schedule is DISABLED never runs, so never removes its region: it blocks, and says so, as does everything
 else above (a region in use, a creator running, the global scope's own
 grace). Reap mode, and `lagotto teardown --iam-roles`' check before it
 deletes, do not forecast: they go ahead only once no poller is left.
 
-### Report mode (this release)
+### Reap mode (this release) and the poller's log
 
-The poller runs steps 1 to 7 as a report: it claims the lease, re-checks,
-plans, re-checks every step against the live account, logs each one, and gives
-the lease back. It creates no job and deletes nothing, writes nothing
-account-wide, and it never finishes the lease or closes the table, so the next
-report is a grace period later. The lines start `idle-verdict` and
-`idle-teardown REPORT`; each job is a `phase=one-shot` line with its `offset=`
+The poller runs steps 1 to 8 (lagotto#328). The lines start `idle-verdict` and
+`idle-teardown REAP`; each job is a `phase=one-shot` line with its `offset=`
 and `at=`, each account-wide resource a `phase=kept` line (`left for the CLI`),
-and the last line of a report is
+and the last line of a run that removed its region is
 
 ```text
-idle-teardown REPORT region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<k> lease=released
+idle-teardown REAP region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<k> lease=finished
 ```
+
+`would_delete` counts what the run deleted and what it handed to a job. A run
+that stops short ends `lease=released` (it committed nothing, and the poller
+stays to try again) or `lease=held` (it stopped after its commit; step 8).
+
+A poller from v0.77.0 or earlier runs steps 1 to 7 as a report: it claims the
+lease, re-checks, plans, re-checks every step against the live account, logs
+each one, and gives the lease back. It creates no job and deletes nothing,
+writes nothing account-wide, and it never finishes the lease or closes the
+table, so the next report is a grace period later. Its lines say
+`idle-teardown REPORT`, and the last ends `lease=released`. Deploying this
+release over it turns reap on, and restarts the region's grace.
 
 Read them in the poller's log group, `/aws/lambda/lagotto-capacity-poller`.
 
@@ -975,17 +990,18 @@ launch it fires.
 A creator whose IAM refuses it that table is refused. That means an
 AccessDenied, from a `lagotto-cli-user` or `lagotto-runtime-policy` written
 before lagotto#326, or from a caller without the grant. The refusal holds in
-every mode, this release's report mode included: the creator exits non-zero
-having created nothing, and ends any region mark it made first.
+every mode, report and reap: the creator exits non-zero having created
+nothing, and ends any region mark it made first.
 
 A creator with no mark is invisible to lagotto's teardowns. It restarts no
 grace, and their re-check before each delete stops only on a mark. Those
-teardowns delete today, report mode or not:
+teardowns delete:
 
 - `lagotto teardown --iam-roles` and `lagotto teardown --plan <file> --mode
   reap` remove account-wide resources at once, with no grace.
-- The poller's idle teardown will delete once lagotto#328 turns reap on, and an
-  older CLI has no way to know when that happens.
+- The poller's idle teardown deletes its region once the grace has passed
+  (lagotto#328), and an older CLI has no way to know whether the region's
+  poller reaps.
 
 Any other failure to mark (a throttle, a 5xx, the network) refuses as it did
 before, after the SDK's and lifecycle's own retries.

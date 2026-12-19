@@ -48,12 +48,38 @@ var (
 	idleDeps *idle.Deps
 )
 
-// reapIdle is the idle teardown's mode. false is report mode: the poller
-// takes the lease, plans and re-checks the whole teardown (its own removal
-// included) and logs it, and deletes nothing. lagotto#328 turns reap on, after
-// the report has been read on real accounts. It is a constant on purpose: no
-// environment variable or flag turns deletion on in this release.
-const reapIdle = false
+// reapIdle is the idle teardown's mode: reap (lagotto#328). Once nothing
+// lagotto manages has been active in the poller's region for the grace
+// (24 h, or LAGOTTO_IDLE_GRACE), the poller takes the region's teardown
+// lease, re-checks the region and every step against the live account, and
+// removes lagotto from its region:
+//
+//   - it deletes the region's three tables (lagotto-watches,
+//     lagotto-match-history and lagotto-scheduled-launches, whatever they
+//     hold), any per-launch lagotto-launch-sl-* schedule left behind, the
+//     artifact bucket lagotto-lambda-<account>-<region> and the topic
+//     lagotto-capacity-alerts;
+//   - it hands its own function and log group, which it cannot delete from
+//     inside itself, to one-shot EventBridge Scheduler jobs in the
+//     lagotto-teardown group, run as the invoke role: the function at +92 m
+//     (idle.FunctionOffset, after its next hourly run) and the log group at
+//     +107 m (idle.LogGroupOffset, after the function's last log flush).
+//     Creating the function's job commits the region's removal;
+//   - it then deletes its own rate schedule lagotto-capacity-poller and the
+//     schedule group lagotto, finishes its lease, and closes the region's
+//     spore-host-lifecycle table if no tool's item is left in it.
+//
+// It leaves everything account-wide for the CLI (lagotto#340): its own role,
+// the Scheduler invoke role, lagotto-instance-role and its profile, the
+// profiles of authorized roles, and lagotto-cli-user. It leaves the
+// lagotto-teardown group too, which holds the jobs. The CLI's last mile only
+// reports those (libs#79); `lagotto teardown --iam-roles` and `lagotto
+// teardown --plan` remove them.
+//
+// Report mode (false), which deleted nothing, ran from lagotto#326 until its
+// reports had been read on real accounts. It is a constant on purpose: no
+// environment variable or flag turns deletion on or off.
+const reapIdle = true
 
 // leaseWaitTimeout bounds how long the poller waits on a teardown's lease
 // before it gives up firing a scheduled launch (the CLI waits 10 minutes; a
@@ -148,13 +174,20 @@ func setup() {
 		log.Printf("Warning: %s", warn)
 	}
 	opts := inventory.Options{WatchesTable: watchesTable, HistoryTable: historyTable, ScheduledTable: scheduledTable}
-	idleCfg = idle.Config{Region: region, AccountID: acct, Grace: grace, Reap: reapIdle, Options: opts, Logf: log.Printf, Owner: owner}
+	idleCfg = pollerIdleConfig(region, acct, grace, opts, owner)
 	idleDeps = &idle.Deps{
 		Lifecycle: leases,
 		Source:    inventory.NewPollerAWSSource(cfg, acct),
 		Deleters:  idle.PollerDeleters(cfg, acct, watchesTable, historyTable, scheduledTable),
 		Scheduler: schedulerClient,
 	}
+}
+
+// pollerIdleConfig is the poller's idle teardown of region, in reapIdle's
+// mode, logging to the function's log. owner is its lease owner, the one its
+// lifecycle client writes.
+func pollerIdleConfig(region, acct string, grace time.Duration, opts inventory.Options, owner string) idle.Config {
+	return idle.Config{Region: region, AccountID: acct, Grace: grace, Reap: reapIdle, Options: opts, Logf: log.Printf, Owner: owner}
 }
 
 // accountFromARN is the account field of an ARN, or "".
@@ -450,21 +483,22 @@ func handlePoll(ctx context.Context) error {
 	if err != nil {
 		log.Printf("Warning: %v", err)
 	}
-	// The idle verdict and, after the grace period, the report-mode teardown
-	// (lagotto#326). It never touches the schedule's cadence, and never fails
-	// the poll: everything it does is logged.
+	// The idle verdict and, after the grace period, the region's teardown
+	// (lagotto#326; reap, lagotto#328: see reapIdle). It never touches the
+	// schedule's cadence, and never fails the poll: everything it does is
+	// logged.
 	idleTick(ctx)
 	if res.Outcome != pollcadence.Idle {
 		return nil
 	}
 
-	// Table auto-deletion is opt-in via AUTO_DELETE_TABLES (#59). A poller
-	// deployed by `lagotto deploy` is deliberate, persistent infra and
-	// REFERENCES the CLI-owned tables by name — it must not delete them out from
-	// under itself when they idle to empty (the user tears down explicitly with
-	// `lagotto deploy --teardown` / `lagotto teardown`). The env var is left
-	// unset by the stack, so a deployed poller only slows its schedule when
-	// idle and never deletes data tables.
+	// AUTO_DELETE_TABLES (#59) is an older opt-in, set on the function by
+	// hand: `lagotto deploy` and the stack leave it unset. It deletes the
+	// CLI-owned tables alone, as soon as they are empty, with no grace and no
+	// teardown lease, and leaves the poller running against tables that are
+	// gone (its idle tick then still runs, lagotto#373). Without it the tables
+	// go with the rest of the region in the idle teardown above, after the
+	// grace and under the lease.
 	if getEnv("AUTO_DELETE_TABLES", "") == "true" {
 		empty, err := store.TablesEmpty(ctx)
 		if err != nil {

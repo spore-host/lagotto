@@ -640,11 +640,15 @@ DISABLED (by a poller older than lagotto#323) while watches are active.
 lagotto removes what it created once nothing it manages has been active for
 24 h (leave no trace, [spore-host#752](https://github.com/spore-host/spore-host/issues/752)).
 The deployed poller judges its own region; once it has been idle for the grace
-period (`LAGOTTO_IDLE_GRACE` on the function, default 24 h) the poller plans the
-removal of its tables, bucket, topic and schedules, and hands its own function,
-role and log group to one-shot EventBridge Scheduler jobs in the
-`lagotto-teardown` group. **In this release it only reports** (lagotto#328 turns
-deletion on). **The match history goes with the tables**, so keep it first:
+period (`LAGOTTO_IDLE_GRACE` on the function, default 24 h) the poller deletes
+its region's tables, artifact bucket and topic, hands its own function and log
+group to one-shot EventBridge Scheduler jobs in the `lagotto-teardown` group,
+and then deletes its own schedule and the `lagotto` schedule group
+(lagotto#328). A watch, a launch or a redeploy in the region restarts the grace.
+The account-wide IAM (the poller's roles, `lagotto-instance-role` and
+`lagotto-cli-user`) is left for the CLI; its lazy last mile only reports it for
+now (libs#79), so remove it with `lagotto teardown --iam-roles`. **The match
+history goes with the tables**, so keep it first:
 
 ```bash
 lagotto history export --out lagotto-match-history.jsonl   # every owner's rows, JSON Lines
@@ -653,8 +657,8 @@ lagotto footprint --all-regions                            # what lagotto has, a
 
 [DEPLOYMENT.md](DEPLOYMENT.md#idle-teardown-what-lagotto-removes-when-nothing-is-active)
 has the whole path: the lease, the order things are removed in, the
-self-removal jobs and their offsets, what stays (the Scheduler invoke role and
-the `lagotto-teardown` groups, which the CLI's lazy last mile reports;
+self-removal jobs and their offsets, what stays (the account-wide IAM and the
+`lagotto-teardown` groups, which the CLI's lazy last mile reports;
 `SPORE_LASTMILE=off` turns it off), and how to tear down by hand with
 `lagotto teardown --plan`.
 
