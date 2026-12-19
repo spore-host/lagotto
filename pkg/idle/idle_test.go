@@ -534,7 +534,7 @@ func TestReportGuardStillApplies(t *testing.T) {
 	}
 }
 
-// ---- reap mode (lagotto#328; never enabled by this release's poller) --------
+// ---- reap mode (lagotto#328: the poller's mode) -----------------------------
 
 // TestReapHandsOffItsOwnRemoval: deletes the direct phase, never its own
 // function or log group and nothing account-wide, creates the jobs (the

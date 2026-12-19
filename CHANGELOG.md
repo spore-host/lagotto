@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The poller's idle teardown now deletes: after the 24 h idle grace, the
+  poller removes lagotto's resources in its region** (#328, part of
+  spore-host/spore-host#752). From #326 through v0.77.0 it ran in report
+  mode, logging what it would remove and deleting nothing. Now, once nothing
+  lagotto manages has been active in its region for the grace (24 h, or
+  `LAGOTTO_IDLE_GRACE` on the function), the poller takes the region's
+  teardown lease, re-checks the region and every step against the live
+  account, and then:
+  - deletes the region's three tables, `lagotto-watches`,
+    `lagotto-match-history` and `lagotto-scheduled-launches`, whatever they
+    hold, with any per-launch `lagotto-launch-sl-*` schedule left behind;
+    the artifact bucket `lagotto-lambda-<account>-<region>`; and the alerts
+    topic `lagotto-capacity-alerts`;
+  - hands its own function `lagotto-capacity-poller` and its log group
+    `/aws/lambda/lagotto-capacity-poller` to one-shot EventBridge Scheduler
+    jobs in the `lagotto-teardown` group. They run as the Scheduler invoke
+    role, the function's at +92 min and the log group's at +107 min, and
+    delete themselves;
+  - deletes its own rate schedule `lagotto-capacity-poller` and the
+    `lagotto` schedule group, last;
+  - finishes its lease, and closes the region's `spore-host-lifecycle`
+    table if no spore.host tool has an item left in it.
+
+  Its log lines read `idle-teardown REAP`, and a run that removed its
+  region ends `lease=finished`. There is no switch to turn reap off; to wait
+  longer, set `LAGOTTO_IDLE_GRACE`.
+
+  **The match history goes with the tables.** To keep it, run `lagotto
+  history export --region <region> --out <file>` first.
+
+  **What remains is the CLI's.** The poller leaves the account-wide IAM
+  (`lagotto-capacity-poller-role`, `lagotto-capacity-poller-scheduler-invoke`,
+  `lagotto-instance-role` and its instance profile, the profiles of roles
+  authorized with `--instance-role`, and `lagotto-cli-user`; #340) and each
+  region's `lagotto-teardown` group, which holds its jobs. The CLI's lazy
+  last mile still only reports them, under `SPORE_LASTMILE=reap` too
+  (libs#79). Remove them with `lagotto teardown --iam-roles` and, once the
+  jobs have run, `lagotto teardown --plan`. Nothing is removed in a region a
+  CloudFormation stack owns (#348), or in a region with no poller (where only
+  `watch --local` ran).
+
+  **Redeploying a poller restarts the grace.** `lagotto deploy`, like
+  `watch` and `launch`, marks lagotto active in the region, so the 24 h
+  starts again from the deploy (`lagotto setup` does the same in its home
+  region). A poller from v0.77.0 or earlier keeps reporting until it is
+  redeployed. In an account whose `lagotto-runtime-policy` predates v0.76.0,
+  run `lagotto setup` first: without the #372 grants, a reap stops before
+  the poller's self-removal.
+
 ## [0.77.0] - 2026-12-17
 
 ### Changed

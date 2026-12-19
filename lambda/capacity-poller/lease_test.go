@@ -120,14 +120,12 @@ func installPoller(t *testing.T, f *fakeDynamo) *bytes.Buffer {
 
 // TestScheduledLaunchRefusedWithoutTheLease is lagotto#363: a scheduled
 // launch whose mark IAM refuses (a runtime policy that predates the lease
-// table) is refused, in this release's report mode too: it launches
+// table) is refused, whatever the idle teardown's mode (it was refused in
+// report mode as well, before lagotto#328 turned reap on): it launches
 // nothing, logs the refusal with the fix (an administrator's `lagotto
 // setup`, since `lagotto deploy` does not write the poller's policy), and
 // keeps it on the launch's record, which is how its owner learns why.
 func TestScheduledLaunchRefusedWithoutTheLease(t *testing.T) {
-	if reapIdle {
-		t.Fatal("the poller reaps: this test is to show the refusal does not wait for reap mode")
-	}
 	f := &fakeDynamo{denied: true}
 	logs := installPoller(t, f)
 	// A one-shot's refusal, once recorded, returns no error, so Lambda does

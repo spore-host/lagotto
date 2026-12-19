@@ -111,10 +111,10 @@ type Config struct {
 	// up to six minutes short of it takes it as passed). Default
 	// DefaultGrace.
 	Grace time.Duration
-	// Reap deletes. False is report mode, the only mode this release's
-	// poller runs (lagotto#328 turns reap on), which deletes nothing but,
-	// in a region torn down while the run observed, the lifecycle item and
-	// the empty table its own observation made again (lagotto#350).
+	// Reap deletes: the poller's mode (lagotto#328). False is report mode,
+	// the poller's through v0.77.0, which deletes nothing but, in a region
+	// torn down while the run observed, the lifecycle item and the empty
+	// table its own observation made again (lagotto#350).
 	Reap    bool
 	Options inventory.Options
 	// Now is the clock. Default time.Now.

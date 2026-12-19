@@ -39,17 +39,18 @@ lagotto-scheduled-launches. 'lagotto deploy' creates all three with the poller;
 local 'lagotto poll --daemon'). 'watch', 'launch' and 'setup' create none in a
 region with no poller (lagotto#325).
 
-Nothing deletes these tables automatically yet. A deployed poller's idle
-teardown (lagotto#326) plans their removal once nothing lagotto manages has been
-active in its region for 24 h, but in this release it only reports
-(lagotto#328 turns deletion on), and once no watch is active the poller only
-slows its schedule to once an hour. A poller whose function has
-AUTO_DELETE_TABLES=true set by hand deletes them once they are empty, provided
-'lagotto setup' has been re-run with a lagotto that includes lagotto#325, which
-grants the poller dynamodb:DeleteTable (before that the poller was denied and
-only logged a warning); 'lagotto deploy' never sets it. Until then, run this to
-remove them. The match history is deleted with them: keep it with 'lagotto
-history export' first.
+A deployed poller deletes these tables itself (lagotto#326, lagotto#328): once
+nothing lagotto manages has been active in its region for 24 h, its idle
+teardown removes them, whatever they hold, with the rest of lagotto in that
+region (the artifact bucket, the topic, the poller's schedule and, by one-shot
+jobs, the poller and its log group). A watch, a launch or a redeploy there
+restarts the 24 h. In a region with no poller (where only 'lagotto watch
+--local' ran) nothing deletes them automatically. AUTO_DELETE_TABLES=true, set
+on the poller's function by hand ('lagotto deploy' never sets it), is an older
+opt-in that deletes the tables alone as soon as they are empty, with no grace
+and no teardown lease, and leaves the poller running. Run this to remove them
+sooner, or where there is no poller. The match history is deleted with them:
+keep it with 'lagotto history export' first.
 
 It deletes nothing in a region a CloudFormation stack owns (lagotto#348): one
 where any of lagotto's resources, the poller function, its topic or log group,

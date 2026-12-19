@@ -13,13 +13,16 @@
 // waits while a teardown holds the lease there, so a teardown that is
 // deleting can never race a creator.
 //
-// # Report mode
+// # Reap and report
 //
-// This release only reports. The poller computes the verdict, takes the
-// lease, builds the full teardown plan, re-checks every step against the
-// live account and logs what it would delete and how it would remove itself,
-// and gives the lease back. It deletes nothing: [Config.Reap] is false in the
-// poller, and lagotto#328 turns it on.
+// The poller reaps ([Config.Reap], lagotto#328). It computes the verdict,
+// takes the lease, builds the full teardown plan, re-checks every step
+// against the live account, deletes its region's own resources, hands its
+// own function and log group to one-shot jobs, deletes its rate schedule and
+// schedule group last, and finishes the lease. It touches nothing
+// account-wide: that is the CLI's (accountwide.go). Report mode, the
+// poller's through v0.77.0, runs the same plan, logs what it would delete
+// and how it would remove itself, and gives the lease back.
 package idle
 
 import (
@@ -125,11 +128,11 @@ func NewClient(cfg aws.Config, owner string, opts ...func(*lifecycle.Options)) (
 // ([LeaseRefusal], lagotto#363), the CLI's and the poller's, in every mode.
 // With no mark it is invisible to lagotto's teardowns: it restarts no grace,
 // and their re-check before each delete stops only on a mark. Those
-// teardowns delete in report mode too: `lagotto teardown --iam-roles` and
-// `lagotto teardown --plan ... --mode reap` remove account-wide resources at
-// once, with no grace, and the poller's idle teardown does once lagotto#328
-// turns reap on (which an older CLI cannot know). Any other failure to mark
-// refuses as well, after lifecycle's own retries.
+// teardowns delete: `lagotto teardown --iam-roles` and `lagotto teardown
+// --plan ... --mode reap` remove account-wide resources at once, with no
+// grace, and the poller's idle teardown removes its region after the grace
+// (lagotto#328; an older CLI cannot know whether the region's poller reaps).
+// Any other failure to mark refuses as well, after lifecycle's own retries.
 var ErrLeaseUnavailable = errors.New("the teardown lease table is not accessible")
 
 // TeardownInProgressError is [MarkActive]'s refusal: a lagotto teardown held
