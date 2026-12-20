@@ -83,6 +83,14 @@ var impliedRules = concatRules(
 		// guide, "Deleting object versions"). DeleteObjects authorizes each
 		// ObjectIdentifier, so one carrying a VersionId needs it (#264).
 		{Op: "s3:DeleteObjects", Field: "Delete.Objects.VersionId", Actions: []string{"s3:DeleteObjectVersion"}},
+		// DeleteScheduleGroup deletes the group's schedules with it, and is
+		// also authorized as scheduler:DeleteSchedule on them: allowed on
+		// schedule-group/lagotto-teardown* alone it is refused ("not
+		// authorized to perform: scheduler:DeleteSchedule on resource:
+		// ...:schedule/lagotto-teardown"), and with scheduler:DeleteSchedule
+		// on schedule/lagotto-teardown* as well it answers not found (seen
+		// live in the dev account, libs#79). Name is the group's.
+		{Op: "scheduler:DeleteScheduleGroup", Field: "Name", Actions: []string{"scheduler:DeleteSchedule"}},
 	},
 )
 

@@ -2,11 +2,9 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +21,6 @@ import (
 	"github.com/spore-host/lagotto/pkg/awscfg"
 	"github.com/spore-host/lagotto/pkg/idle"
 	"github.com/spore-host/lagotto/pkg/inventory"
-	"github.com/spore-host/lagotto/pkg/runtimeiam"
 )
 
 // The lazy CLI last mile (libs#78, part of leave-no-trace
@@ -31,15 +28,28 @@ import (
 // post-run hook spends at most lastMileBudget checking, with the caller's own
 // credentials, whether lagotto left something behind that no backstop will
 // remove: a teardown whose holder died (a stale spore-host-lifecycle lease),
-// the residue every region shares once no lagotto lifecycle item is left, an
+// lagotto's account-wide resources and the lagotto-teardown schedule groups
+// once nothing needs them (the account-wide teardown, lagotto#340, #382), an
 // empty spore-host-lifecycle table, and a lagotto item in a region with no
-// poller (`watch --local`, lagotto#328), which nothing will ever observe idle.
+// poller (`watch --local`), which nothing will ever observe idle.
 //
-// It only reports, and never gets in the way of the command:
+// It reports, or with reap switched on (lastMileReapEnabled, libs#79) also
+// removes, and never gets in the way of the command:
 //
-//   - It changes nothing. libs/lastmile runs in report mode (SPORE_LASTMILE=reap
-//     still reports until libs#79), and on top of that the lifecycle client it
-//     is given refuses every DynamoDB write and its Deleter refuses Delete.
+//   - In report mode (this release's only mode) it changes nothing:
+//     libs/lastmile runs in report mode, the lifecycle client it is given
+//     refuses every DynamoDB write (readOnlyLifecycle), and its Deleter
+//     refuses Delete (reportOnlyDeleter). SPORE_LASTMILE=reap reports too,
+//     and says so, until lastMileReapEnabled is switched on.
+//   - In reap mode (lastMileReapEnabled; SPORE_LASTMILE=report or off still
+//     turn it down) both are replaced: the lifecycle client writes
+//     (lastMileTable) and the Deleter is lagotto's own (lastMileDeleter).
+//     lastmile.Run then closes the empty lifecycle tables; it tears no scope
+//     down (NoTeardown: each region is its poller's, the global scope the
+//     account-wide teardown's). The account-wide teardown removes what is
+//     lagotto's and not needed. Neither claims a lease it cannot finish:
+//     each first checks, changing nothing, that the caller may make every
+//     write and delete (libs#79; idle.AccountWideConfig.FinishCheck).
 //   - It writes nothing to stdout, and nothing at all unless --verbose, when
 //     its lines go to stderr prefixed "debug: ". A read the caller is not
 //     allowed (lagotto-cli-user grants none of its reads) is one such line,
@@ -51,9 +61,9 @@ import (
 //   - It makes no STS call: the account is the one the command's own
 //     GetCallerIdentity reported (awscfg.CallerAccount); a command that made
 //     none skips it. And between checks (every 6 h per account) it makes no
-//     AWS call at all: lastMileMaybeDue reads the rate-limit state first. A
+//     AWS call at all: lastmile.Due reads the rate-limit state first. A
 //     check the budget cut off resumes an hour later, not on the next
-//     command (lastMileRetryAfter).
+//     command (lastmile's back-off, Options.RetryAfter).
 //
 // Regions are every region enabled for the account (ec2:DescribeRegions,
 // which lagotto-cli-user grants): the residue may be judged removable only
@@ -61,11 +71,11 @@ import (
 // `lagotto footprint --all-regions` reads the same set. Listing only the
 // regions where lagotto's tables or schedules exist would need those same
 // per-region reads just to build the list. The cost, once per 6 h per
-// account, is one DescribeRegions and about three DynamoDB reads per region
-// (the lagotto item, a scan of the table, the residue re-read), plus one
-// footprint of every region, only when a stale lease is found or no lagotto
-// item is left anywhere; all of it inside the budget, and a region the budget
-// cuts off is checked an hour later.
+// account, is one DescribeRegions and about two DynamoDB reads per region
+// (the lagotto item, a scan of the table), then the account-wide teardown's
+// read of every region's item and one footprint of every region; all of it
+// inside the budget, and a region the budget cuts off is checked an hour
+// later.
 
 // lastMileSkip are the top-level commands after which the last mile does not
 // run, and why.
@@ -81,8 +91,18 @@ var lastMileSkip = map[string]string{
 	"gen-docs":                      "it builds the command reference offline (make check-docs)",
 }
 
+// lastMileReapEnabled is the one switch that lets the last mile reap
+// (libs#79). Off in this release: the last mile reports. Switched on, an
+// unset SPORE_LASTMILE is reap (SPORE_LASTMILE=report or off still turn it
+// down), the last mile's lifecycle client writes and its Deleter deletes, and
+// the account-wide teardown removes what nothing needs, each claiming only
+// what it can finish.
+const lastMileReapEnabled = false
+
 // Seams. Tests replace them; production uses the values here.
 var (
+	// lastMileReap is lastMileReapEnabled, for the tests of either setting.
+	lastMileReap      = lastMileReapEnabled
 	lastMileRun       = lastmile.Run
 	lastMileBudget    = lastmile.DefaultBudget
 	lastMileAccount   = awscfg.CallerAccount
@@ -103,7 +123,14 @@ var (
 		it, _, err := newAWSSource(cfg, account).Region(region).Poller(ctx)
 		return it != nil, err
 	}
+	// lastMileDeleters are the deleters of reap mode's Deleter.
+	lastMileDeleters = func(cfg aws.Config, account string) inventory.Deleters { return newTeardownDeleters(cfg, account) }
 )
+
+// lastMileInFlight counts the last mile's runs still going, the one the hook
+// stopped waiting for included: the process exits under it, but a test waits
+// it out before its seams change under it.
+var lastMileInFlight sync.WaitGroup
 
 // lastMileSlack is how much longer than its budget the hook waits before it
 // stops waiting.
@@ -114,9 +141,16 @@ const lastMileSlack = 250 * time.Millisecond
 // default 30 s, as 1/lastMileReserve).
 const lastMileReserve = 3
 
+// lastMileLeaseReserve is the end of the budget the account-wide teardown's
+// deletes leave to its lease's end (Release or Suspend), and the most each
+// lease end may take, its retries included (AccountWideConfig.LeaseEnd), so
+// that a run its deadline cuts off gives the global lease back before the
+// hook stops waiting for it (lastMileSlack after the deadline), and the
+// process exits.
+const lastMileLeaseReserve = 2 * time.Second
+
 // errLastMileReportOnly is what the last mile's lifecycle client and Deleter
-// return for any write: lagotto's last mile is report-only (libs#79 and
-// lagotto#328 decide when it may reap).
+// return for any write in report mode: they write and delete nothing.
 var errLastMileReportOnly = errors.New("lagotto's last mile is report-only: it writes and deletes nothing")
 
 // lastMileHook is the root command's PersistentPostRunE. It always returns
@@ -142,7 +176,7 @@ func runLastMile(cmd *cobra.Command) {
 	if _, skip := lastMileSkip[lastMileCommandName(cmd)]; skip {
 		return
 	}
-	mode := lastmile.ModeFromEnv()
+	mode, asked := lastMileMode()
 	if mode == lastmile.ModeOff {
 		return
 	}
@@ -156,13 +190,18 @@ func runLastMile(cmd *cobra.Command) {
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	done := make(chan struct{})
+	lastMileInFlight.Add(1)
 	go func() {
+		defer lastMileInFlight.Done()
 		defer close(done)
 		defer func() {
 			if p := recover(); p != nil {
 				log.printf("lastmile: internal error (recovered): %v", p)
 			}
 		}()
+		if asked != mode {
+			log.printf("lastmile: %s=%s asked for %s mode, but reap is not switched on in this release; reporting", lastmile.EnvVar, asked, asked)
+		}
 		lastMile(ctx, mode, log.printf)
 	}()
 	timer := time.NewTimer(budget + lastMileSlack)
@@ -172,6 +211,22 @@ func runLastMile(cmd *cobra.Command) {
 	case <-timer.C:
 		log.printf("lastmile: not finished within its %s budget; not waiting for it", budget)
 	}
+}
+
+// lastMileMode is the mode the last mile runs in, and the one SPORE_LASTMILE
+// asked for. With reap switched on (lastMileReap) an unset SPORE_LASTMILE is
+// reap, and report or off turn it down; off, reap is reported only. An
+// unknown value is report either way: a typo never reaps.
+func lastMileMode() (mode, asked lastmile.Mode) {
+	if lastMileReap {
+		m := lastmile.ModeFromEnvDefault(lastmile.ModeReap)
+		return m, m
+	}
+	asked = lastmile.ModeFromEnv()
+	if asked == lastmile.ModeReap {
+		return lastmile.ModeReport, asked
+	}
+	return asked, asked
 }
 
 // lastMile is the work: build the options and run lastmile.Run.
@@ -186,9 +241,8 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 		logf("lastmile: skipped: %v", err)
 		return
 	}
-	if !lastMileMaybeDue(statePath, account, lastMileNow()) {
-		logf("lastmile: skipped: rate-limited (checked within the last %s, or cut off by its budget within the last %s)",
-			lastmile.DefaultMinInterval, lastMileRetryAfter)
+	if due, why := lastMileDue(account, mode, statePath); !due {
+		logf("lastmile: skipped: %s", why)
 		return
 	}
 	cfg, err := awscfg.Load(ctx, "")
@@ -216,7 +270,8 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 		logf("lastmile: skipped: list the account's regions: %v", err)
 		return
 	}
-	lc, seen, err := newLastMileLifecycle(cfg, control)
+	reap := mode == lastmile.ModeReap
+	lc, seen, err := newLastMileLifecycle(cfg, control, reap)
 	if err != nil {
 		logf("lastmile: skipped: %v", err)
 		return
@@ -225,6 +280,9 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 		return gatherFootprint(ctx, cfg, account, inventory.Scope{AllRegions: true})
 	}}
 	o := lastMileOptions(account, regions, lc, live)
+	if reap {
+		o.Deleter = lastMileDeleter{live: live, deleters: lastMileDeleters(cfg, account)}
+	}
 	o.Mode, o.StatePath, o.Logf, o.Now = mode, statePath, logf, lastMileNow
 	if deadline, ok := ctx.Deadline(); ok {
 		left := time.Until(deadline)
@@ -238,26 +296,41 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 	logf("%s", res.Summary())
 	if res.Ran {
 		lastMilePollerless(ctx, cfg, account, seen.list(), logf)
-		lastMileAccountWide(ctx, mode, cfg, account, regions, lc, live, logf)
+		lastMileAccountWide(ctx, reap, cfg, account, regions, lc, live, logf)
 	}
 }
 
+// lastMileDue reports, from the state file alone, whether lastmile.Run has
+// anything to check for lagotto in account, and why not: a run that is not
+// due costs no AWS call (not even the DescribeRegions Regions needs). With no
+// Regions, lastmile.Due reads the global scope, which every run checks last,
+// and it backs off for an hour after a run its budget cut off.
+func lastMileDue(account string, mode lastmile.Mode, statePath string) (bool, string) {
+	return lastmile.Due(lastmile.Options{Tool: tags.ToolLagotto, Account: account, Mode: mode, StatePath: statePath, Now: lastMileNow})
+}
+
 // lastMileOptions are the lastmile.Options for lagotto in account: everything
-// but the mode, state path, logger, clock and budget.
+// but the mode, state path, logger, clock and budget. The Deleter is report
+// mode's (reportOnlyDeleter); reap mode replaces it (lastMile).
 //
-// The residue is what outlives every region's teardown: in each region the
-// lagotto-teardown schedule group the poller's self-removal jobs run from.
-// Nothing account-wide is listed: lagotto's account-wide resources (the
-// Scheduler invoke role among them) are the account-wide teardown's alone
-// (lastMileAccountWide, lagotto#340), which runs after lastmile.Run and
-// checks every region's poller, jobs and lifecycle item before it would
-// delete one. The spore-host-lifecycle tables lagotto leaves, including the one
-// a `watch --local` makes in a region without a poller, are not listed: they
+// No scope is lastmile's to tear down (NoTeardown, every region and the
+// global scope): each region is its poller's, which resumes a teardown of it
+// whose holder died, and the global scope is the account-wide teardown's
+// (lastMileAccountWide, lagotto#340), which runs after lastmile.Run and checks
+// every region's poller, jobs and lifecycle item before it deletes anything.
+// So lastmile only reports a stale lease, and its idle check is off anyway.
+//
+// No residue is listed: lagotto's account-wide resources (the Scheduler
+// invoke role among them) and each region's lagotto-teardown schedule group,
+// which the poller's self-removal jobs run from and so the poller cannot
+// remove, are the account-wide teardown's (lagotto#382). The
+// spore-host-lifecycle tables lagotto leaves, including the one a `watch
+// --local` makes in a region without a poller, are not listed either: they
 // are the suite's (managed-by=spore-host), so lagotto's delete guard refuses
-// them, and lastmile already reports each empty one in every region of
-// Regions, to be closed with CloseTableIfEmpty, which re-checks every tool's
-// items under its sentinel. While the poller-less region's lagotto item
-// remains, lastMilePollerless says so.
+// them, and lastmile already reports (and in reap mode closes) each empty
+// one in every region of Regions with CloseTableIfEmpty, which re-checks
+// every tool's items under its sentinel. While the poller-less region's
+// lagotto item remains, lastMilePollerless says so.
 //
 // FullVisibility is false: the CLI cannot see every user's watches, so it
 // never judges lagotto idle; the poller in each region does.
@@ -270,22 +343,9 @@ func lastMileOptions(account string, regions []string, lc *lifecycle.Client, liv
 		Footprint:      live.get,
 		Deleter:        reportOnlyDeleter{live: live},
 		Patterns:       inventory.Patterns(footprintOptions()),
-		Residue:        lastMileResidue(account, regions),
+		NoTeardown:     append(append([]string(nil), regions...), lifecycle.ScopeGlobal),
 		FullVisibility: false,
 	}
-}
-
-// lastMileResidue is lagotto's residue in account (see lastMileOptions).
-func lastMileResidue(account string, regions []string) []fp.Resource {
-	var out []fp.Resource
-	for _, r := range regions {
-		out = append(out, fp.Resource{
-			ARN: inventory.ScheduleGroupARN(r, account, runtimeiam.TeardownScheduleGroup), Type: inventory.TypeScheduleGroup,
-			Region: r, Name: runtimeiam.TeardownScheduleGroup, Ownership: fp.OwnershipTagged, Class: fp.ClassResidue,
-			Tags: map[string]string{tags.ManagedBy: string(tags.ToolLagotto)},
-		})
-	}
-	return out
 }
 
 // lastMileControlRegion is the region holding the global scope's lifecycle
@@ -353,39 +413,94 @@ func (d reportOnlyDeleter) Describe(ctx context.Context, r fp.Resource) (fp.Reso
 
 func (reportOnlyDeleter) Delete(context.Context, fp.Resource) error { return errLastMileReportOnly }
 
-// newLastMileLifecycle is the last mile's lifecycle client: reads only, each
-// region's lifecycle table through lastMileLifecycleAPI, with the global
-// scope in control. seen collects the regions where it read a lagotto item.
-func newLastMileLifecycle(cfg aws.Config, control string) (*lifecycle.Client, *lagottoItemRegions, error) {
+// lastMileDeleter is reap mode's Deleter: lagotto's own
+// (inventory.NewDeleter), re-checking against the live footprint, with its
+// probes (a footprint.Prober, so lastmile claims only what it may delete).
+// lastmile.Run deletes nothing of lagotto's with it today (NoTeardown covers
+// every scope), but it is the real one: a scope lagotto lets lastmile tear
+// down deletes through it.
+type lastMileDeleter struct {
+	live     *lastMileFootprint
+	deleters inventory.Deleters
+}
+
+func (d lastMileDeleter) byType(ctx context.Context) (fp.ByType, error) {
+	rep, err := d.live.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return inventory.NewDeleter(rep, d.deleters), nil
+}
+
+func (d lastMileDeleter) Describe(ctx context.Context, r fp.Resource) (fp.Resource, error) {
+	b, err := d.byType(ctx)
+	if err != nil {
+		return fp.Resource{}, err
+	}
+	return b.Describe(ctx, r)
+}
+
+func (d lastMileDeleter) Delete(ctx context.Context, r fp.Resource) error {
+	b, err := d.byType(ctx)
+	if err != nil {
+		return err
+	}
+	return b.Delete(ctx, r)
+}
+
+func (d lastMileDeleter) CanDelete(ctx context.Context, r fp.Resource) error {
+	b, err := d.byType(ctx)
+	if err != nil {
+		return err
+	}
+	return b.CanDelete(ctx, r)
+}
+
+// newLastMileLifecycle is the last mile's lifecycle client: each region's
+// lifecycle table through lastMileLifecycleAPI, with the global scope in
+// control; reads only (readOnlyLifecycle), or with reap reads and writes
+// (lastMileTable). seen collects the regions where it read a lagotto item.
+func newLastMileLifecycle(cfg aws.Config, control string, reap bool) (*lifecycle.Client, *lagottoItemRegions, error) {
 	seen := &lagottoItemRegions{}
+	owner := "lagotto last mile (report)"
+	if reap {
+		owner = runOwner(lastMileOwner)
+	}
 	c, err := lifecycle.New(lifecycle.Options{
 		DynamoDB: func(region string) (lifecycle.API, error) {
 			a, err := lastMileLifecycleAPI(cfg, region)
 			if err != nil {
 				return nil, err
 			}
-			return readOnlyLifecycle{API: a, region: region, seen: seen}, nil
+			t := lastMileTable{API: a, region: region, seen: seen}
+			if reap {
+				return t, nil
+			}
+			return readOnlyLifecycle{t}, nil
 		},
 		ControlRegion: control,
-		Owner:         "lagotto last mile (report)",
+		Owner:         owner,
 		Now:           lastMileNow,
 	})
 	return c, seen, err
 }
 
-// readOnlyLifecycle passes the lifecycle table's reads through and refuses
-// its writes, so the last mile changes nothing even if lastmile tried. It
-// also records each region whose lagotto item a GetItem returned, and once
-// IAM has refused one read it refuses the rest itself: a caller without the
-// grant (lagotto-cli-user) costs one denied request per run, not one per
-// region.
-type readOnlyLifecycle struct {
+// lastMileTable is the last mile's view of one region's lifecycle table:
+// reads and writes pass through. It records each region whose lagotto item a
+// GetItem returned, and once IAM has refused one read it refuses the rest
+// itself: a caller without the grant (lagotto-cli-user) costs one denied
+// request per run, not one per region. Reap mode's client uses it as it is.
+type lastMileTable struct {
 	lifecycle.API
 	region string
 	seen   *lagottoItemRegions
 }
 
-func (r readOnlyLifecycle) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+// readOnlyLifecycle is lastMileTable with every write refused, so the last
+// mile in report mode changes nothing even if lastmile tried.
+type readOnlyLifecycle struct{ lastMileTable }
+
+func (r lastMileTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	if err := r.seen.deniedErr(); err != nil {
 		return nil, err
 	}
@@ -402,7 +517,7 @@ func (r readOnlyLifecycle) GetItem(ctx context.Context, in *dynamodb.GetItemInpu
 	return out, err
 }
 
-func (r readOnlyLifecycle) Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
+func (r lastMileTable) Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
 	if err := r.seen.deniedErr(); err != nil {
 		return nil, err
 	}
@@ -411,7 +526,7 @@ func (r readOnlyLifecycle) Scan(ctx context.Context, in *dynamodb.ScanInput, opt
 	return out, err
 }
 
-func (r readOnlyLifecycle) DescribeTable(ctx context.Context, in *dynamodb.DescribeTableInput, opts ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
+func (r lastMileTable) DescribeTable(ctx context.Context, in *dynamodb.DescribeTableInput, opts ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
 	if err := r.seen.deniedErr(); err != nil {
 		return nil, err
 	}
@@ -495,8 +610,10 @@ func (s *lagottoItemRegions) list() []string {
 
 // lastMilePollerless reports each of regions (where a lagotto lifecycle item
 // is) that has no poller: nothing will ever observe lagotto idle there, so
-// the item stays, and with it the residue and the region's lifecycle table
-// (lagotto#328: `watch --local` in a poller-less region).
+// the item stays, and with it the account-wide resources and the region's
+// lifecycle table (`watch --local` in a poller-less region), until the
+// account-wide teardown finds it dead (nothing in use there) or `lagotto
+// teardown --plan` removes it.
 func lastMilePollerless(ctx context.Context, cfg aws.Config, account string, regions []string, logf func(string, ...any)) {
 	for _, region := range regions {
 		key := lifecycle.ItemKey(tags.ToolLagotto, region)
@@ -506,62 +623,10 @@ func lastMilePollerless(ctx context.Context, cfg aws.Config, account string, reg
 			logf("lastmile: %s: could not tell whether lagotto's poller runs in %s: %v", key, region, err)
 		case !ok:
 			logf("lastmile: %s: no lagotto poller in %s (a 'watch --local' region), so nothing will tear lagotto down there; "+
-				"the item keeps lagotto's residue and the %s table until 'lagotto teardown --plan' (lagotto#328)",
+				"the item keeps lagotto's account-wide resources and the %s table until it is dead (nothing in use there) or 'lagotto teardown --plan'",
 				key, region, lifecycle.TableName)
 		}
 	}
-}
-
-// lastMileRetryAfter is how long after a run the budget cut off the next one
-// waits. lastmile.Run alone would retry on the very next invocation, so an
-// account whose check never fits the budget would hold every command for the
-// whole budget; this bounds that to one wait an hour.
-const lastMileRetryAfter = time.Hour
-
-// lastMileMaybeDue reports whether lastmile.Run could have anything to check
-// for lagotto in account, from the rate-limit state file alone, so that a run
-// that is not due costs no AWS call (not even the DescribeRegions Regions
-// needs). It reads the format libs/lastmile documents (version 1).
-//
-// It is not due within lastMileRetryAfter of a run the budget cut off (the
-// scope it was in is marked incomplete, with the attempt's time). Otherwise
-// it is due unless the global scope, which every run checks last, was checked
-// to the end within the minimum interval; a region that falls due before it
-// waits at most until then. Anything it cannot read is due, and lastmile.Run
-// makes the exact decision.
-func lastMileMaybeDue(path, account string, now time.Time) bool {
-	f, err := os.Open(path) // #nosec G304 -- the caller's own lastmile state file
-	if err != nil {
-		return true
-	}
-	defer func() { _ = f.Close() }()
-	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	if err != nil {
-		return true
-	}
-	var st struct {
-		Version int `json:"version"`
-		Runs    map[string]struct {
-			LastRun     time.Time `json:"last_run"`
-			LastAttempt time.Time `json:"last_attempt"`
-			Incomplete  string    `json:"incomplete"`
-		} `json:"runs"`
-	}
-	if json.Unmarshal(b, &st) != nil || st.Version != 1 {
-		return true
-	}
-	prefix := string(tags.ToolLagotto) + "/" + account + "/"
-	for key, rec := range st.Runs {
-		if strings.HasPrefix(key, prefix) && rec.Incomplete != "" &&
-			!rec.LastAttempt.After(now) && now.Sub(rec.LastAttempt) < lastMileRetryAfter {
-			return false
-		}
-	}
-	rec, ok := st.Runs[prefix+lifecycle.ScopeGlobal]
-	if !ok || rec.Incomplete != "" || rec.LastRun.IsZero() || rec.LastRun.After(now) {
-		return true
-	}
-	return now.Sub(rec.LastRun) >= lastmile.DefaultMinInterval
 }
 
 // lastMileLog writes the last mile's lines to w (stderr under --verbose, else

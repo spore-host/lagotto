@@ -93,8 +93,12 @@ func teardownSteps() []teardownStep {
 				regional("scheduler", "schedule/default/lagotto-launch-sl-1"),
 			},
 		}},
+		// DeleteScheduleGroup is also authorized as DeleteSchedule on the
+		// group's schedules, which it deletes with it (libs#79; iamcoverage's
+		// implied rules).
 		{region("DeleteScheduleGroup"), map[string][]string{
 			"scheduler:DeleteScheduleGroup": {regional("scheduler", "schedule-group/lagotto")},
+			"scheduler:DeleteSchedule":      {regional("scheduler", "schedule/lagotto/lagotto-capacity-poller")},
 			"scheduler:ListSchedules":       any,
 		}},
 		// The one-shot jobs, and the lease heartbeat run before each.

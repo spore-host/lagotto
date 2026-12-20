@@ -163,6 +163,11 @@ func TestApplyImplied(t *testing.T) {
 	if got := applyImplied(foundOp{key: "ec2:DescribeInstances", actions: []string{"ec2:DescribeInstances"}}); len(got.actions) != 1 {
 		t.Errorf("a rule-less op gained actions: %v", got.actions)
 	}
+	// DeleteScheduleGroup deletes the group's schedules with it (libs#79).
+	if got := applyImplied(foundOp{key: "scheduler:DeleteScheduleGroup", actions: []string{"scheduler:DeleteScheduleGroup"}}); !reflect.DeepEqual(got.actions,
+		[]string{"scheduler:DeleteScheduleGroup", "scheduler:DeleteSchedule"}) {
+		t.Errorf("DeleteScheduleGroup implied = %v", got.actions)
+	}
 
 	// A rule naming a field the input type lacks is an error, not a skip.
 	in := types.NewPointer(types.NewNamed(types.NewTypeName(0, nil, "RunInstancesInput", nil),

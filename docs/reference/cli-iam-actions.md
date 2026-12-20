@@ -22,6 +22,10 @@ How to read it:
   `ec2:RunInstances` also needs `ec2:CreateTags` (tags) and `iam:PassRole`
   (an instance profile), `scheduler:CreateSchedule` needs `iam:PassRole` on the
   role the schedule assumes (`lagotto-capacity-poller-scheduler-invoke`), and so on.
+  `scheduler:DeleteScheduleGroup` also needs `scheduler:DeleteSchedule` on the
+  group's schedules, because it deletes them with it: grant it on
+  `schedule/<group>*` (`schedule/lagotto-teardown*` for the teardown jobs' group)
+  as well as the group itself (`schedule-group/<group>*`).
 - **It names actions, not resources.** Grant `iam:PassRole` on the specific
   roles, not on `*`.
 - `sts:GetCallerIdentity` needs no permission and is omitted.
@@ -31,16 +35,20 @@ How to read it:
 What runs outside every command's own code: startup, the root command's
 persistent pre-run (the `--account` guard) and its post-run, the last mile
 (libs#78), which after a command succeeds reports what lagotto left behind.
-The last mile only reads, and a read your identity is not allowed is skipped
-silently (one debug line under `--verbose`), so none of these is needed for
-any command to work. `lagotto-cli-user` deliberately does not grant its reads
-of the `spore-host-lifecycle` table or of the footprint: they serve an
-administrator's report. The delete and write actions below are the static
-over-approximation of the shared teardown executor (`footprint.Execute`), which
-the last mile runs in report mode only, with no lease; its lifecycle client
-and deleter also refuse every write, so it never makes one of them. The same
-holds for lagotto's account-wide teardown (lagotto#340), whose reap path is
-compiled in but switched off in this release.
+In this release the last mile only reads, and a read your identity is not
+allowed is skipped silently (one debug line under `--verbose`), so none of
+these is needed for any command to work. `lagotto-cli-user` deliberately does
+not grant its reads of the `spore-host-lifecycle` table or of the footprint:
+they serve an administrator's report. The delete and write actions below are
+the static over-approximation of the shared teardown executor
+(`footprint.Execute`) and of lagotto's account-wide teardown (lagotto#340),
+whose reap paths are compiled in but switched off in this release (libs#79):
+the last mile runs in report mode, and its lifecycle client and deleter refuse
+every write, so it never makes one of them. Once reap is switched on, the last
+mile makes them only after it has checked, changing nothing, that each would
+be allowed (each is first made on a name that cannot exist, or under a
+condition that cannot hold); a refusal, or an answer it cannot read, and it
+claims and deletes nothing.
 
 - `cloudformation:DescribeStacks`
 - `dynamodb:ConditionCheckItem`

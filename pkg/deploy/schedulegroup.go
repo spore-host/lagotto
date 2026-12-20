@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
@@ -17,6 +18,7 @@ import (
 	"github.com/spore-host/libs/tags/schedulertags"
 
 	"github.com/spore-host/lagotto/pkg/managedtags"
+	"github.com/spore-host/lagotto/pkg/permprobe"
 	"github.com/spore-host/lagotto/pkg/schedgroup"
 )
 
@@ -101,4 +103,36 @@ func (d *Deployer) deleteGroupIfEmpty(ctx context.Context, name string) (bool, e
 		return false, fmt.Errorf("delete schedule group %s: %w", name, err)
 	}
 	return true, nil
+}
+
+// maxScheduleGroupName is EventBridge Scheduler's limit on a group's name.
+const maxScheduleGroupName = 64
+
+// CanDeleteScheduleGroup checks, changing nothing, that the caller may make
+// every call DeleteScheduleGroup makes on group name (libs#79): each is sent
+// on a group that cannot exist, named with name as its prefix (package
+// permprobe). nil: every one is allowed; an error wrapping
+// permission.ErrDenied: IAM refused one; any other error: it cannot tell.
+// Like DeleteScheduleGroup it refuses a name that is not one of lagotto's.
+func (d *Deployer) CanDeleteScheduleGroup(ctx context.Context, name string) error {
+	if !IsScheduleGroup(name) {
+		return fmt.Errorf("delete schedule group %s: not one of lagotto's (%s)", name, strings.Join(ScheduleGroups, ", "))
+	}
+	group := aws.String(permprobe.Name(name, maxScheduleGroupName))
+	return permprobe.Run(
+		permprobe.Call{Action: "scheduler:ListSchedules", Read: true, NotFound: permprobe.NotFoundScheduler, Do: func() error {
+			_, err := d.sched.ListSchedules(ctx, &scheduler.ListSchedulesInput{GroupName: group, MaxResults: aws.Int32(1)})
+			return err
+		}},
+		// The real DeleteScheduleGroup, not a cheaper call: it is also
+		// authorized as scheduler:DeleteSchedule on the group's schedules
+		// (it deletes them with it; seen live, libs#79), and only the real
+		// call is refused when a caller has DeleteScheduleGroup but not
+		// that. Do not replace it with a probe of DeleteScheduleGroup's
+		// own action alone.
+		permprobe.Call{Action: "scheduler:DeleteScheduleGroup", NotFound: permprobe.NotFoundScheduler, Do: func() error {
+			_, err := d.sched.DeleteScheduleGroup(ctx, &scheduler.DeleteScheduleGroupInput{Name: group})
+			return err
+		}},
+	)
 }
