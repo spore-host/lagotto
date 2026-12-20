@@ -89,8 +89,11 @@ func newLMWorld(t *testing.T) *lmWorld {
 	restore(&gatherFootprint)
 	restore(&footprintNow)
 	restore(&verbose)
+	restore(&lastMileReap)
+	restore(&lastMileDeleters)
 
 	verbose = false
+	lastMileReap = false
 	lastMileAccount = func() string { return lmAccount }
 	lastMileStatePath = func() (string, error) { return filepath.Join(w.dir, ".spore-host", "lifecycle.json"), nil }
 	lastMileNow = w.clock
@@ -369,27 +372,52 @@ func TestLastMileOff(t *testing.T) {
 	}
 }
 
-// TestLastMileModes: unset and report run in report mode; reap is passed on
-// (lastmile runs it as report until libs#79) and still writes nothing.
+// TestLastMileModes (libs#79): with reap switched off (this release), unset,
+// report, reap and anything else run in report mode and write nothing, and a
+// reap asked for says it was turned down; with it switched on, unset and reap
+// are reap, report is report, and a typo is report, never reap. Either way a
+// stale lease in a poller's region is left to the poller (NoTeardown).
 func TestLastMileModes(t *testing.T) {
 	for _, tc := range []struct {
-		env  string
-		want lastmile.Mode
-	}{{"", lastmile.ModeReport}, {"report", lastmile.ModeReport}, {"reap", lastmile.ModeReap}, {"bogus", lastmile.ModeReport}} {
-		t.Run("mode="+tc.env, func(t *testing.T) {
+		on         bool
+		env        string
+		want       lastmile.Mode
+		turnedDown bool
+	}{
+		{false, "", lastmile.ModeReport, false}, {false, "report", lastmile.ModeReport, false},
+		{false, "reap", lastmile.ModeReport, true}, {false, " REAP ", lastmile.ModeReport, true}, {false, "bogus", lastmile.ModeReport, false},
+		{true, "", lastmile.ModeReap, false}, {true, "report", lastmile.ModeReport, false},
+		{true, "reap", lastmile.ModeReap, false}, {true, "bogus", lastmile.ModeReport, false},
+	} {
+		t.Run(fmt.Sprintf("reap %v/mode=%s", map[bool]string{false: "off", true: "on"}[tc.on], tc.env), func(t *testing.T) {
 			w := newLMWorld(t)
+			lastMileReap = tc.on
 			w.staleLease(lmWest)
+			w.pollers[lmWest] = true
+			key := lifecycle.ItemKey(tags.ToolLagotto, lmWest)
+			item := w.fake(lmWest).Item(lifecycle.TableName, key)
 			before := w.writes()
 			t.Setenv(lastmile.EnvVar, tc.env)
 			probeCmd(t, "lm-probe", "", nil)
-			if _, _, err := execRoot(t, "lm-probe"); err != nil {
+			_, stderr, err := execRoot(t, "lm-probe", "--verbose")
+			if err != nil {
 				t.Fatal(err)
 			}
-			if w.opts.Mode != tc.want {
-				t.Errorf("mode %q, want %q", w.opts.Mode, tc.want)
+			if w.opts.Mode != tc.want || w.result.Mode != tc.want {
+				t.Errorf("mode %q (ran %q), want %q", w.opts.Mode, w.result.Mode, tc.want)
 			}
-			if len(w.result.Did) != 0 || w.writes() != before {
-				t.Errorf("did %v, %d write(s); want none", w.result.Did, w.writes()-before)
+			down := strings.Contains(stderr, "debug: lastmile: SPORE_LASTMILE=reap asked for reap mode, but reap is not switched on in this release; reporting")
+			if down != tc.turnedDown {
+				t.Errorf("said reap was turned down: %v, want %v\n%s", down, tc.turnedDown, stderr)
+			}
+			if after := w.fake(lmWest).Item(lifecycle.TableName, key); !reflect.DeepEqual(after, item) || len(w.result.Did) != 0 {
+				t.Errorf("the poller's stale lease was touched: did %v", w.result.Did)
+			}
+			if tc.want == lastmile.ModeReap {
+				return
+			}
+			if w.writes() != before {
+				t.Errorf("%d write(s); report mode writes none", w.writes()-before)
 			}
 			for _, wn := range w.result.Warnings {
 				if strings.Contains(wn, "report-only") {
@@ -397,6 +425,35 @@ func TestLastMileModes(t *testing.T) {
 				}
 			}
 		})
+	}
+	// Off is off, switched on or not.
+	for _, on := range []bool{false, true} {
+		w := newLMWorld(t)
+		lastMileReap = on
+		t.Setenv(lastmile.EnvVar, "off")
+		if mode, _ := lastMileMode(); mode != lastmile.ModeOff {
+			t.Errorf("reap %v: off is %q", on, mode)
+		}
+		runLastMile(listCmdForTest(t))
+		if w.runCount() != 0 {
+			t.Errorf("reap %v: off ran", on)
+		}
+	}
+}
+
+// TestLastMileReapIsSwitchedOff pins this release's default (libs#79): the
+// last mile reports. Switching reap on is the owner's decision, made by
+// flipping lastMileReapEnabled (and this test) in a release of its own.
+func TestLastMileReapIsSwitchedOff(t *testing.T) {
+	if lastMileReapEnabled {
+		t.Fatal("lastMileReapEnabled is on: the last mile reaps by default")
+	}
+	prev := lastMileReap
+	t.Cleanup(func() { lastMileReap = prev })
+	lastMileReap = lastMileReapEnabled
+	t.Setenv(lastmile.EnvVar, "")
+	if mode, _ := lastMileMode(); mode != lastmile.ModeReport {
+		t.Errorf("the default mode is %q, want report", mode)
 	}
 }
 
@@ -509,7 +566,8 @@ func TestLastMileVerboseSummary(t *testing.T) {
 	}
 	for _, want := range []string{
 		"debug: lastmile REPORT tool=lagotto account=" + lmAccount,
-		"debug: lastmile: would resume teardown of tool#lagotto#us-west-2",
+		"debug: lastmile: tool#lagotto#us-west-2: ",
+		"left alone: lagotto tears this scope down itself (NoTeardown)",
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("verbose stderr lacks %q:\n%s", want, stderr)
@@ -611,61 +669,140 @@ func TestLastMileOptionsWiring(t *testing.T) {
 		t.Errorf("Budget %s, StatePath %q, Logf set %v", o.Budget, o.StatePath, o.Logf != nil)
 	}
 
-	// Only the regional groups: nothing account-wide is lastmile's to judge;
-	// the account-wide teardown is the one actor for those (lagotto#340).
-	want := map[string]string{}
-	for _, r := range w.regions {
-		want[inventory.ScheduleGroupARN(r, lmAccount, runtimeiam.TeardownScheduleGroup)] = r
+	// No residue: the account-wide resources and the lagotto-teardown
+	// groups are the account-wide teardown's (lagotto#340, #382), the
+	// suite's tables lastmile's to close (CloseTableIfEmpty). And no scope
+	// is lastmile's to tear down: each region is its poller's, the global
+	// scope the account-wide teardown's.
+	if len(o.Residue) != 0 {
+		t.Errorf("Residue = %+v, want none", o.Residue)
 	}
-	got := map[string]string{}
-	for _, r := range o.Residue {
-		got[r.ARN] = r.Region
-		if ok, why := fp.Deletable(r, tags.ToolLagotto, o.Patterns); !ok {
-			t.Errorf("residue %s would be kept by lagotto's own guard: %s", r.ARN, why)
-		}
-		if r.Region == inventory.Global {
-			t.Errorf("residue lists the account-wide %s", r.ARN)
-		}
-		if r.Name == lifecycle.TableName {
-			t.Errorf("residue lists %s: the suite's table is lastmile's to report (CloseTableIfEmpty), not lagotto's to delete", r.ARN)
-		}
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Residue = %v, want %v", got, want)
+	if want := append(append([]string(nil), w.regions...), lifecycle.ScopeGlobal); !reflect.DeepEqual(o.NoTeardown, want) {
+		t.Errorf("NoTeardown = %v, want %v", o.NoTeardown, want)
 	}
 
-	// The Deleter refuses every delete; the client refuses every write.
-	if err := o.Deleter.Delete(context.Background(), o.Residue[0]); !errors.Is(err, errLastMileReportOnly) {
+	// Report mode: the Deleter refuses every delete and is no Prober (so
+	// lastmile could claim nothing even if it tried); the client refuses
+	// every write.
+	group := lmGroup(lmWest)
+	if _, ok := o.Deleter.(reportOnlyDeleter); !ok {
+		t.Errorf("report mode's Deleter is %T, want reportOnlyDeleter", o.Deleter)
+	}
+	if err := o.Deleter.Delete(context.Background(), group); !errors.Is(err, errLastMileReportOnly) {
 		t.Errorf("Deleter.Delete = %v, want the report-only refusal", err)
+	}
+	if err := fp.CanDelete(context.Background(), o.Deleter, group); !errors.Is(err, fp.ErrNoProbe) {
+		t.Errorf("report mode's Deleter probes: %v", err)
 	}
 	if err := o.Lifecycle.MarkActive(context.Background(), tags.ToolLagotto, lmWest); !errors.Is(err, errLastMileReportOnly) {
 		t.Errorf("a write through the last mile's lifecycle client = %v, want the report-only refusal", err)
 	}
 }
 
+// lmGroup is region's lagotto-teardown schedule group, as the footprint
+// lists it.
+func lmGroup(region string) fp.Resource {
+	return fp.Resource{Type: inventory.TypeScheduleGroup, Region: region, Name: runtimeiam.TeardownScheduleGroup,
+		ARN:  inventory.ScheduleGroupARN(region, lmAccount, runtimeiam.TeardownScheduleGroup),
+		Tags: map[string]string{tags.ManagedBy: string(tags.ToolLagotto)}}
+}
+
+// TestLastMileReapWiring (libs#79): switched on, reap mode replaces both
+// report-only pieces deliberately: the lifecycle client writes (lastMileTable,
+// no readOnlyLifecycle), and the Deleter is lagotto's own (lastMileDeleter,
+// over lastMileDeleters), whose probes answer for lastmile's gate and whose
+// deletes reach lagotto's deleters after the live re-check.
+func TestLastMileReapWiring(t *testing.T) {
+	w := newLMWorld(t)
+	lastMileReap = true
+	w.facts.Regions[1].Groups = []inventory.Item{{Name: runtimeiam.TeardownScheduleGroup,
+		ARN: inventory.ScheduleGroupARN(lmWest, lmAccount, runtimeiam.TeardownScheduleGroup), Tags: map[string]string{tags.ManagedBy: string(tags.ToolLagotto)}}}
+	rec := &recordingDeleters{}
+	lastMileDeleters = func(aws.Config, string) inventory.Deleters {
+		return inventory.Deleters{AccountID: lmAccount, Region: func(r string) inventory.RegionDeleter { return recRegion{rec, r} }, Account: recAccount{rec}}
+	}
+	probeCmd(t, "lm-probe", "", nil)
+	if _, _, err := execRoot(t, "lm-probe"); err != nil {
+		t.Fatal(err)
+	}
+	o := w.opts
+	if o.Mode != lastmile.ModeReap || len(o.Residue) != 0 || len(o.NoTeardown) != len(w.regions)+1 {
+		t.Fatalf("mode %q, residue %v, NoTeardown %v", o.Mode, o.Residue, o.NoTeardown)
+	}
+	d, ok := o.Deleter.(lastMileDeleter)
+	if !ok {
+		t.Fatalf("reap mode's Deleter is %T, want lastMileDeleter", o.Deleter)
+	}
+	ctx := context.Background()
+	group := lmGroup(lmWest)
+	if got, err := d.Describe(ctx, group); err != nil || got.ARN != group.ARN {
+		t.Errorf("Describe = %+v, %v", got, err)
+	}
+	if err := fp.CanDelete(ctx, d, group); err != nil {
+		t.Errorf("CanDelete = %v, want the probe's yes", err)
+	}
+	rec.deny = map[string]error{"group": &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "no"}}
+	if err := fp.CanDelete(ctx, d, group); err == nil {
+		t.Error("CanDelete with the probe denied: allowed")
+	}
+	if err := d.Delete(ctx, group); err != nil || len(rec.calls) != 1 || rec.calls[0] != lmWest+" group "+runtimeiam.TeardownScheduleGroup {
+		t.Errorf("Delete = %v, deleted %v", err, rec.calls)
+	}
+	// What the live footprint does not hold is gone to its re-check
+	// (footprint.Execute re-checks before every delete, so never deleted).
+	if _, err := d.Describe(ctx, lmGroup(lmEast)); !errors.Is(err, fp.ErrNotFound) {
+		t.Errorf("a group not in the footprint: %v", err)
+	}
+	// The client's writes reach the table.
+	before := w.writes()
+	if err := o.Lifecycle.MarkActive(ctx, tags.ToolLagotto, lmWest); err != nil || w.writes() == before {
+		t.Errorf("a write through reap mode's client = %v (%d writes)", err, w.writes()-before)
+	}
+	// A footprint that fails fails each of the Deleter's calls.
+	broken := lastMileDeleter{live: &lastMileFootprint{load: func(context.Context) (inventory.Facts, error) { return inventory.Facts{}, errors.New("throttled") }}}
+	if _, err := broken.Describe(ctx, group); err == nil {
+		t.Error("Describe with no footprint")
+	}
+	if err := broken.Delete(ctx, group); err == nil {
+		t.Error("Delete with no footprint")
+	}
+	if err := broken.CanDelete(ctx, group); err == nil {
+		t.Error("CanDelete with no footprint")
+	}
+}
+
 // TestLastMileReportsStaleLeaseWithoutWriting: a teardown whose holder died
-// is reported, with what it would still delete, and nothing is written.
+// is reported, and left to the region's poller, which resumes it
+// (NoTeardown, libs#79): lastmile would not resume it, and nothing is
+// written.
 func TestLastMileReportsStaleLeaseWithoutWriting(t *testing.T) {
 	w := newLMWorld(t)
 	w.staleLease(lmWest)
 	w.pollers[lmWest] = true
 	before := w.writes()
-	item := w.fake(lmWest).Item(lifecycle.TableName, lifecycle.ItemKey(tags.ToolLagotto, lmWest))
+	key := lifecycle.ItemKey(tags.ToolLagotto, lmWest)
+	item := w.fake(lmWest).Item(lifecycle.TableName, key)
 	probeCmd(t, "lm-probe", "", nil)
 	if _, _, err := execRoot(t, "lm-probe"); err != nil {
 		t.Fatal(err)
 	}
-	var resume bool
 	for _, a := range w.result.WouldDo {
-		resume = resume || (a.Kind == lastmile.KindResumeTeardown && a.Target == lifecycle.ItemKey(tags.ToolLagotto, lmWest))
+		if a.Kind == lastmile.KindResumeTeardown {
+			t.Errorf("lastmile would resume the poller's teardown: %+v", a)
+		}
 	}
-	if !resume {
-		t.Errorf("no resume-teardown for the stale lease: %+v", w.result.WouldDo)
+	var left bool
+	for _, n := range w.result.Notes {
+		left = left || (strings.HasPrefix(n, key+": ") && strings.Contains(n, "stale") &&
+			strings.Contains(n, "left alone: lagotto tears this scope down itself (NoTeardown)"))
+	}
+	if !left {
+		t.Errorf("the stale lease is not reported: %v", w.result.Notes)
 	}
 	if w.writes() != before {
 		t.Errorf("%d write(s) to the lifecycle tables; report mode writes none", w.writes()-before)
 	}
-	if after := w.fake(lmWest).Item(lifecycle.TableName, lifecycle.ItemKey(tags.ToolLagotto, lmWest)); !reflect.DeepEqual(after, item) {
+	if after := w.fake(lmWest).Item(lifecycle.TableName, key); !reflect.DeepEqual(after, item) {
 		t.Error("the stale item changed")
 	}
 }
@@ -741,8 +878,10 @@ func lastMilePollerlessCase(t *testing.T, poller bool) {
 		if stdout != "" {
 			t.Errorf("stdout = %q", stdout)
 		}
-		if !strings.Contains(stderr, "residue kept: tool#lagotto#us-west-2 remains") {
-			t.Errorf("the item does not keep the residue:\n%s", stderr)
+		// The item keeps the account-wide resources: the account-wide
+		// teardown (no longer lastmile's residue, lagotto#382) is blocked.
+		if !strings.Contains(stderr, `account-wide REPORT outcome=blocked`) || !strings.Contains(stderr, "us-west-2: its lifecycle item is in use") {
+			t.Errorf("the item does not keep the account-wide resources:\n%s", stderr)
 		}
 	}
 }
@@ -825,7 +964,7 @@ func TestLastMileRateLimitCostsNoAWSCall(t *testing.T) {
 // TestLastMileCutOffBacksOff: a run the budget cut off is not retried on the
 // next invocation (lastmile.Run alone would retry it, and an account whose
 // check never fits would hold every command for the whole budget), but is
-// after lastMileRetryAfter.
+// after lastmile's back-off (lastmile.DefaultRetryAfter).
 func TestLastMileCutOffBacksOff(t *testing.T) {
 	w := newLMWorld(t)
 	lastMileBudget = 300 * time.Millisecond
@@ -845,19 +984,27 @@ func TestLastMileCutOffBacksOff(t *testing.T) {
 	w.advance(30 * time.Minute)
 	runLastMile(listCmdForTest(t))
 	if w.runCount() != 1 {
-		t.Errorf("retried %s after a cut-off run; want a wait of %s", 30*time.Minute, lastMileRetryAfter)
+		t.Errorf("retried %s after a cut-off run; want a wait of %s", 30*time.Minute, lastmile.DefaultRetryAfter)
 	}
-	w.advance(lastMileRetryAfter)
+	w.advance(lastmile.DefaultRetryAfter)
 	runLastMile(listCmdForTest(t))
 	if w.runCount() != 2 {
-		t.Errorf("not retried %s after a cut-off run", lastMileRetryAfter+30*time.Minute)
+		t.Errorf("not retried %s after a cut-off run", lastmile.DefaultRetryAfter+30*time.Minute)
 	}
 }
 
-// TestLastMileMaybeDue pins the pre-check's reading of the state file.
-func TestLastMileMaybeDue(t *testing.T) {
+// TestLastMileDue pins the pre-check (lastMileDue, lastmile.Due) against
+// state files as lastmile.Run writes them: due once the global scope (which
+// every run checks last) was checked to the end over 6 h ago, or never;
+// not due for an hour after a run of lagotto's in this account was cut off;
+// another account's or tool's runs do not count; a file it cannot read is
+// due, and Run makes the exact decision.
+func TestLastMileDue(t *testing.T) {
 	dir := t.TempDir()
 	now := lmT0
+	prevNow := lastMileNow
+	t.Cleanup(func() { lastMileNow = prevNow })
+	lastMileNow = func() time.Time { return now }
 	write := func(body string) string {
 		p := filepath.Join(dir, strings.ReplaceAll(t.Name(), "/", "_")+".json")
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
@@ -865,45 +1012,58 @@ func TestLastMileMaybeDue(t *testing.T) {
 		}
 		return p
 	}
-	rec := func(key, lastRun, incomplete string) string {
-		s := `"` + key + `":{"last_run":"` + lastRun + `"`
-		if incomplete != "" {
-			s += `,"incomplete":"` + incomplete + `"`
+	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	done := func(key, lastRun string) string {
+		return `"` + key + `":{"last_run":"` + lastRun + `","last_attempt":"` + lastRun + `"}`
+	}
+	cut := func(key, lastRun, lastAttempt string) string {
+		s := `"` + key + `":{`
+		if lastRun != "" {
+			s += `"last_run":"` + lastRun + `",`
 		}
-		return s + "}"
+		return s + `"last_attempt":"` + lastAttempt + `","incomplete":"budget exceeded"}`
 	}
-	cut := func(key, lastAttempt string) string {
-		return `"` + key + `":{"last_attempt":"` + lastAttempt + `","incomplete":"budget exceeded"}`
-	}
+	runs := func(recs ...string) string { return `{"version":1,"runs":{` + strings.Join(recs, ",") + `}}` }
 	global := "lagotto/" + lmAccount + "/global"
-	fresh := now.Add(-time.Hour).Format(time.RFC3339)
-	stale := now.Add(-7 * time.Hour).Format(time.RFC3339)
-	future := now.Add(time.Hour).Format(time.RFC3339)
+	west := "lagotto/" + lmAccount + "/us-west-2"
 	cases := []struct {
 		name, body string
 		due        bool
+		why        string
 	}{
-		{"fresh", `{"version":1,"runs":{` + rec(global, fresh, "") + "," + rec("lagotto/"+lmAccount+"/us-east-1", fresh, "") + `}}`, false},
-		{"stale", `{"version":1,"runs":{` + rec(global, stale, "") + `}}`, true},
-		{"incomplete", `{"version":1,"runs":{` + rec(global, fresh, "budget exceeded") + `}}`, true},
-		{"future", `{"version":1,"runs":{` + rec(global, future, "") + `}}`, true},
-		{"another account", `{"version":1,"runs":{` + rec("lagotto/999999999999/global", fresh, "") + `}}`, true},
-		{"another tool", `{"version":1,"runs":{` + rec("spawn/"+lmAccount+"/global", fresh, "") + `}}`, true},
-		{"unknown version", `{"version":2,"runs":{` + rec(global, fresh, "") + `}}`, true},
-		{"corrupt", `{not json`, true},
-		{"cut off just now", `{"version":1,"runs":{` + cut("lagotto/"+lmAccount+"/us-west-2", now.Add(-10*time.Minute).Format(time.RFC3339)) + `}}`, false},
-		{"cut off over an hour ago", `{"version":1,"runs":{` + cut("lagotto/"+lmAccount+"/us-west-2", now.Add(-61*time.Minute).Format(time.RFC3339)) + `}}`, true},
-		{"another account cut off", `{"version":1,"runs":{` + cut("lagotto/999999999999/us-west-2", now.Add(-10*time.Minute).Format(time.RFC3339)) + `}}`, true},
+		{"fresh", runs(done(global, at(-time.Hour)), done("lagotto/"+lmAccount+"/us-east-1", at(-time.Hour))), false, "rate-limited"},
+		{"stale", runs(done(global, at(-7*time.Hour))), true, ""},
+		{"future", runs(done(global, at(time.Hour))), true, ""},
+		{"never finished", runs(done(west, at(-time.Hour))), true, ""},
+		{"another account", runs(done("lagotto/999999999999/global", at(-time.Hour))), true, ""},
+		{"another tool", runs(done("spawn/"+lmAccount+"/global", at(-time.Hour))), true, ""},
+		{"unknown version", `{"version":2,"runs":{` + done(global, at(-time.Hour)) + `}}`, true, "version 2"},
+		{"corrupt", `{not json`, true, "corrupt"},
+		{"cut off just now", runs(done(global, at(-7*time.Hour)), cut(west, at(-7*time.Hour), at(-10*time.Minute))), false, "backing off"},
+		{"cut off, never finished", runs(cut(global, "", at(-10*time.Minute))), false, "backing off"},
+		{"cut off over an hour ago", runs(done(global, at(-7*time.Hour)), cut(west, "", at(-61*time.Minute))), true, ""},
+		{"cut off in the future", runs(done(global, at(-7*time.Hour)), cut(west, "", at(time.Hour))), true, ""},
+		{"another account cut off", runs(cut("lagotto/999999999999/us-west-2", "", at(-10*time.Minute))), true, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := lastMileMaybeDue(write(tc.body), lmAccount, now); got != tc.due {
-				t.Errorf("due = %v, want %v", got, tc.due)
+			due, why := lastMileDue(lmAccount, lastmile.ModeReport, write(tc.body))
+			if due != tc.due || !strings.Contains(why, tc.why) {
+				t.Errorf("due = %v (%q), want %v (%q)", due, why, tc.due, tc.why)
 			}
 		})
 	}
-	if !lastMileMaybeDue(filepath.Join(dir, "missing.json"), lmAccount, now) {
+	if due, _ := lastMileDue(lmAccount, lastmile.ModeReport, filepath.Join(dir, "missing.json")); !due {
 		t.Error("a missing state file is not due")
+	}
+	if due, _ := lastMileDue(lmAccount, lastmile.ModeReport, t.TempDir()); !due {
+		t.Error("an unreadable state file (a directory) is not due")
+	}
+	if due, why := lastMileDue(lmAccount, lastmile.ModeOff, filepath.Join(dir, "missing.json")); due || !strings.Contains(why, "off") {
+		t.Errorf("off: %v %q", due, why)
+	}
+	if due, why := lastMileDue("", lastmile.ModeReport, filepath.Join(dir, "missing.json")); due || !strings.Contains(why, "Account") {
+		t.Errorf("no account: %v %q", due, why)
 	}
 }
 
@@ -1097,26 +1257,33 @@ func TestLastMileUnreachableTable(t *testing.T) {
 	}
 }
 
-// TestLastMileFootprintFails: with no lagotto item left, the residue is
-// planned; when the footprint cannot be read its re-check fails, so nothing
-// is reported removable.
+// TestLastMileFootprintFails: when the footprint cannot be read, nothing is
+// reported removable, and the account-wide teardown, the one that reads it
+// (lastmile has no residue to re-check), says it could not.
 func TestLastMileFootprintFails(t *testing.T) {
-	w := newLMWorld(t)
-	gatherFootprint = func(context.Context, aws.Config, string, inventory.Scope) (inventory.Facts, error) {
-		return inventory.Facts{}, errors.New("cannot list the account's regions")
-	}
-	runLastMile(listCmdForTest(t))
-	for _, a := range w.result.WouldDo {
-		if a.Kind == lastmile.KindDelete {
-			t.Errorf("would delete %s without a footprint to re-check it against", a.Target)
+	for _, on := range []bool{false, true} {
+		w := newLMWorld(t)
+		lastMileReap = on
+		installFakeLeases(t, w.fake(lmEast))
+		gatherFootprint = func(context.Context, aws.Config, string, inventory.Scope) (inventory.Facts, error) {
+			return inventory.Facts{}, errors.New("cannot list the account's regions")
 		}
-	}
-	var failed bool
-	for _, wn := range w.result.Warnings {
-		failed = failed || strings.Contains(wn, "cannot list the account's regions")
-	}
-	if !failed {
-		t.Errorf("the footprint failure is not in the warnings: %v", w.result.Warnings)
+		probeCmd(t, "lm-probe", "", nil)
+		_, stderr, err := execRoot(t, "lm-probe", "--verbose")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range w.result.WouldDo {
+			if a.Kind == lastmile.KindDelete {
+				t.Errorf("would delete %s without a footprint to re-check it against", a.Target)
+			}
+		}
+		if len(w.result.Did) != 0 {
+			t.Errorf("reap %v: did %v", on, w.result.Did)
+		}
+		if !strings.Contains(stderr, `outcome=failed why="could not read the footprint" error="footprint: cannot list the account's regions"`) {
+			t.Errorf("reap %v: the footprint failure is not said:\n%s", on, stderr)
+		}
 	}
 }
 
@@ -1150,7 +1317,7 @@ func TestReadOnlyLifecycle(t *testing.T) {
 	ctx := context.Background()
 	inner := lifecycletest.New()
 	seen := &lagottoItemRegions{}
-	r := readOnlyLifecycle{API: inner, region: lmWest, seen: seen}
+	r := readOnlyLifecycle{lastMileTable{API: inner, region: lmWest, seen: seen}}
 	writes := map[string]func() error{
 		"PutItem":            func() error { _, err := r.PutItem(ctx, &dynamodb.PutItemInput{}); return err },
 		"UpdateItem":         func() error { _, err := r.UpdateItem(ctx, &dynamodb.UpdateItemInput{}); return err },
@@ -1178,7 +1345,7 @@ func TestReadOnlyLifecycle(t *testing.T) {
 
 	// One refusal by IAM, then no more requests.
 	denied := &deniedLifecycle{}
-	d := readOnlyLifecycle{API: denied, region: lmWest, seen: &lagottoItemRegions{}}
+	d := readOnlyLifecycle{lastMileTable{API: denied, region: lmWest, seen: &lagottoItemRegions{}}}
 	if _, err := d.DescribeTable(ctx, &dynamodb.DescribeTableInput{}); err == nil {
 		t.Fatal("a denied DescribeTable succeeded")
 	}
@@ -1194,18 +1361,59 @@ func TestReadOnlyLifecycle(t *testing.T) {
 		t.Errorf("%d request(s) reached DynamoDB after one refusal, want 1", n)
 	}
 	// An error that is not a refusal does not stop the asking.
-	other := readOnlyLifecycle{API: failingLifecycle{err: errors.New("throttled")}, region: lmWest, seen: &lagottoItemRegions{}}
+	other := readOnlyLifecycle{lastMileTable{API: failingLifecycle{err: errors.New("throttled")}, region: lmWest, seen: &lagottoItemRegions{}}}
 	_, _ = other.Scan(ctx, &dynamodb.ScanInput{})
 	if err := other.seen.deniedErr(); err != nil {
 		t.Errorf("a throttle latched the refusal: %v", err)
 	}
 }
 
-// TestLastMileMaybeDueUnreadable: a state path that cannot be read as a file
-// (a directory) is due.
-func TestLastMileMaybeDueUnreadable(t *testing.T) {
-	if !lastMileMaybeDue(t.TempDir(), lmAccount, lmT0) {
-		t.Error("an unreadable state file is not due")
+// TestLastMileTable (libs#79): reap mode's view of a table passes every
+// write through, and reads as report mode's does: it notes the regions
+// holding a lagotto item, and after one read IAM refused it answers the rest
+// itself.
+func TestLastMileTable(t *testing.T) {
+	ctx := context.Background()
+	inner := lifecycletest.New()
+	seen := &lagottoItemRegions{}
+	tbl := lastMileTable{API: inner, region: lmWest, seen: seen}
+	c, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return tbl, nil }, ControlRegion: lmEast, Owner: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.MarkActive(ctx, tags.ToolLagotto, lmWest); err != nil {
+		t.Fatalf("a write through reap mode's table: %v", err)
+	}
+	if inner.Calls("CreateTable") != 1 || inner.Calls("TransactWriteItems")+inner.Calls("UpdateItem")+inner.Calls("PutItem") == 0 {
+		t.Errorf("the writes did not reach the table: %d CreateTable", inner.Calls("CreateTable"))
+	}
+	if _, ok, err := c.Get(ctx, tags.ToolLagotto, lmWest); !ok || err != nil {
+		t.Fatalf("read back: %v %v", ok, err)
+	}
+	if got := seen.list(); !reflect.DeepEqual(got, []string{lmWest}) {
+		t.Errorf("seen %v", got)
+	}
+	for op, call := range map[string]func(lifecycle.API) error{
+		"DeleteItem": func(a lifecycle.API) error { _, err := a.DeleteItem(ctx, &dynamodb.DeleteItemInput{}); return err },
+		"DeleteTable": func(a lifecycle.API) error {
+			_, err := a.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: aws.String("x")})
+			return err
+		},
+	} {
+		before := inner.Calls(op)
+		_ = call(tbl)
+		if inner.Calls(op) != before+1 {
+			t.Errorf("%s did not reach the table", op)
+		}
+		if err := call(readOnlyLifecycle{tbl}); !errors.Is(err, errLastMileReportOnly) || inner.Calls(op) != before+1 {
+			t.Errorf("%s through report mode's table: %v", op, err)
+		}
+	}
+	denied := &deniedLifecycle{}
+	d := lastMileTable{API: denied, region: lmWest, seen: &lagottoItemRegions{}}
+	_, _ = d.GetItem(ctx, &dynamodb.GetItemInput{})
+	if _, err := d.Scan(ctx, &dynamodb.ScanInput{}); err == nil || !strings.Contains(err.Error(), lastMileNotAsked) || denied.requests() != 1 {
+		t.Errorf("after a refusal: %v (%d requests)", err, denied.requests())
 	}
 }
 
@@ -1353,36 +1561,93 @@ func TestLastMileAccountWideReport(t *testing.T) {
 	}
 }
 
-// TestLastMileAccountWideReapIsGated: SPORE_LASTMILE=reap alone still only
-// reports (this release ships report-only); with the gate open (C8, libs#79)
-// the same run removes the account-wide resources under the global lease.
+// TestLastMileAccountWideReapIsGated (libs#79): with reap switched off,
+// SPORE_LASTMILE=reap still only reports, and probes nothing; switched on,
+// the same run checks it can finish (FinishCheck: every delete's probe, and
+// the lifecycle writes), then removes the account-wide resources under the
+// global lease; a probe IAM refuses claims nothing and deletes nothing; and
+// SPORE_LASTMILE=report turns it down.
 func TestLastMileAccountWideReapIsGated(t *testing.T) {
-	for _, gate := range []bool{false, true} {
-		t.Run(map[bool]string{false: "gate closed", true: "gate open"}[gate], func(t *testing.T) {
+	denied := &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform: iam:DeleteRole"}
+	for _, tc := range []struct {
+		name string
+		on   bool
+		env  string
+		deny map[string]error
+		want string
+	}{
+		{"switched off", false, "reap", nil, "account-wide REPORT outcome=would-remove"},
+		{"switched on", true, "", nil, "account-wide REAP outcome=removed"},
+		{"switched on, a delete refused", true, "", map[string]error{"role": denied}, "account-wide REAP outcome=cannot-finish"},
+		{"switched on, report asked", true, "report", nil, "account-wide REPORT outcome=would-remove"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			w := newLMWorld(t)
+			lastMileReap = tc.on
 			lmAccountWide(w)
 			w.idleGlobal(25 * time.Hour)
-			t.Setenv(lastmile.EnvVar, "reap")
-			prev := lastMileAccountWideReap
-			lastMileAccountWideReap = gate
-			t.Cleanup(func() { lastMileAccountWideReap = prev })
+			t.Setenv(lastmile.EnvVar, tc.env)
 			_, rec, _ := stubPlanTeardown(t, func() inventory.Facts { return w.facts })
+			rec.deny = tc.deny
 			installFakeLeases(t, w.fake(lmEast))
+			global := w.fake(lmEast).Item(lifecycle.TableName, lifecycle.ItemKey(tags.ToolLagotto, lifecycle.ScopeGlobal))
 			before := w.writes()
 			probeCmd(t, "lm-probe", "", nil)
 			_, stderr, err := execRoot(t, "lm-probe", "--verbose")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if gate {
-				if len(rec.calls) != 2 || !strings.Contains(stderr, "account-wide REAP outcome=removed") {
-					t.Errorf("deleted %v\n%s", rec.calls, stderr)
-				}
-				return
+			if !strings.Contains(stderr, tc.want) {
+				t.Errorf("stderr lacks %q:\n%s", tc.want, stderr)
 			}
-			if len(rec.calls) != 0 || w.writes() != before || !strings.Contains(stderr, "account-wide REPORT outcome=would-remove") {
-				t.Errorf("gate closed: deleted %v, %d writes\n%s", rec.calls, w.writes()-before, stderr)
+			after := w.fake(lmEast).Item(lifecycle.TableName, lifecycle.ItemKey(tags.ToolLagotto, lifecycle.ScopeGlobal))
+			switch {
+			case strings.Contains(tc.want, "outcome=removed"):
+				// Each delete was probed first (the roles: no policy here).
+				if len(rec.calls) != 2 || len(rec.probes) != 2 {
+					t.Errorf("deleted %v after probes %v", rec.calls, rec.probes)
+				}
+				if after != nil {
+					t.Errorf("the global item is left: %v", after)
+				}
+			case strings.Contains(tc.want, "cannot-finish"):
+				if len(rec.calls) != 0 || !reflect.DeepEqual(after, global) || !strings.Contains(stderr, "nothing claimed") ||
+					!strings.Contains(stderr, "iam:DeleteRole") {
+					t.Errorf("a refused probe: deleted %v, global %v -> %v\n%s", rec.calls, global, after, stderr)
+				}
+			default:
+				if len(rec.calls) != 0 || len(rec.probes) != 0 || w.writes() != before {
+					t.Errorf("report: deleted %v, probed %v, %d writes", rec.calls, rec.probes, w.writes()-before)
+				}
 			}
 		})
+	}
+}
+
+// TestLastMileAccountWideKeepsTheLeaseReserve (libs#79): switched on, the
+// account-wide teardown's deletes stop lastMileLeaseReserve before the
+// hook's deadline, so that a run the deadline cuts off still ends its lease
+// before the hook stops waiting and the process exits. With less than that
+// reserve and FinishCheck's room left it claims nothing; with the budget, it
+// removes the account-wide resources.
+func TestLastMileAccountWideKeepsTheLeaseReserve(t *testing.T) {
+	w := newLMWorld(t)
+	lmAccountWide(w)
+	w.idleGlobal(25 * time.Hour)
+	_, rec, _ := stubPlanTeardown(t, func() inventory.Facts { return w.facts })
+	installFakeLeases(t, w.fake(lmEast))
+	run := func(budget time.Duration) idle.AccountWideResult {
+		live := &lastMileFootprint{load: func(context.Context) (inventory.Facts, error) { return w.facts, nil }}
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		defer cancel()
+		return lastMileAccountWide(ctx, true, aws.Config{}, lmAccount, w.regions, nil, live, func(string, ...any) {})
+	}
+	// Room for FinishCheck's 2 s only without the reserve.
+	if r := run(lastMileLeaseReserve + 1500*time.Millisecond); r.Outcome != idle.AccountWideCannotFinish ||
+		!strings.Contains(r.Why, "left before the deadline") || len(rec.calls) != 0 {
+		t.Errorf("with the reserve's room taken: %+v, deleted %v", r, rec.calls)
+	}
+	if r := run(lastmile.DefaultBudget); r.Outcome != idle.AccountWideRemoved || len(rec.calls) != 2 {
+		t.Errorf("with the budget: %+v, deleted %v", r, rec.calls)
 	}
 }

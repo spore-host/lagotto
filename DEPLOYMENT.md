@@ -800,8 +800,10 @@ lagotto's account-wide resources are the poller role
 `lagotto-capacity-poller-role`, the Scheduler invoke role
 `lagotto-capacity-poller-scheduler-invoke`, `lagotto-instance-role` and its
 instance profile, the instance profiles `lagotto setup` made for roles authorized
-with `--instance-role`, and the `lagotto-cli-user` policy. Exactly one kind of
-actor removes them: the CLI (lagotto#340), from its lazy last mile, from
+with `--instance-role`, and the `lagotto-cli-user` policy; and each region's
+`lagotto-teardown` schedule group, once its one-shot jobs have run
+(lagotto#382): the poller cannot remove it, since its own self-removal jobs
+run from it. Exactly one kind of actor removes them: the CLI (lagotto#340), from its lazy last mile, from
 `lagotto teardown --iam-roles`, or for the account-wide steps of `lagotto
 teardown --plan --mode reap` (lagotto#346). All three run one code path
 (`idle.TearDownAccountWide`):
@@ -930,8 +932,30 @@ cost nothing while they wait.
 
 **In this release the last mile only reports it** (with `--verbose`, as
 `debug: lastmile: account-wide REPORT ...` lines on stderr): it writes and
-deletes nothing, and `SPORE_LASTMILE=reap` still reports (libs#79 turns it
-on). `lagotto teardown --iam-roles` and `--plan --mode reap` delete.
+deletes nothing, and `SPORE_LASTMILE=reap` still reports. Its reap is
+compiled in but switched off (libs#79): a later release switches it on, and
+then `SPORE_LASTMILE=report` or `off` turn it down. `lagotto teardown
+--iam-roles` and `--plan --mode reap` delete.
+
+**Switched on, the last mile claims nothing it cannot finish** (libs#79).
+Before it claims the global lease, it checks, with your credentials and
+changing nothing, that each of these would be allowed:
+
+- every delete of its plan;
+- each write to the lifecycle items it would finish.
+
+Each check is the real call, made on a name that cannot exist or under a
+condition that cannot hold, so IAM answers as it would for the real one: an
+`AccessDenied` is no, and a not-found or a failed condition is yes. A no, an
+answer it cannot read, or too little of its budget left, and it reports
+`outcome=cannot-finish` and claims and deletes nothing. `lagotto-cli-user`
+grants none of these deletes, nor the last mile's lifecycle reads, so for
+its users the last mile goes on reporting. A grant on exact names only, or one conditioned on tags, can make
+a check say no where the delete would have worked: it then claims nothing,
+which is safe. A deny on exact names under a broader allow can make it say
+yes where the delete fails: the teardown then gives the lease back at once,
+as any failed delete does. The checks show in CloudTrail as calls refused or
+not found.
 
 **The last mile's report is a forecast** (lagotto#344). A report that waited
 for every poller to be gone would show the plan only once the last poller had
@@ -1102,7 +1126,8 @@ The poller's teardown leaves, and logs as `phase=kept`:
 
 - **Everything account-wide**, for the CLI (above).
 - **The `lagotto-teardown` schedule group**, in each region where a teardown
-  ran: it holds the jobs until they have run.
+  ran: it holds the jobs until they have run. The account-wide teardown
+  (above) removes it after that (lagotto#382).
 - Capacity reservations, training jobs, the legacy CloudFormation stack
   `lagotto`, and anything matched by name only (made before lagotto#324 tagged
   everything).
@@ -1111,16 +1136,21 @@ The poller's teardown leaves, and logs as `phase=kept`:
   but is never removed. Delete the stack, then run `lagotto teardown`
   ([CloudFormation](#alternate-deploy-via-cloudformation-iac--enterprise)).
 
-The `lagotto-teardown` groups are lagotto's regional **residue**. The CLI's
-**lazy last mile** (libs#78) checks for it after a command succeeds, at most
-every 6 h per account and within a 30 s budget, with your own credentials: once
-no lagotto item is left in any region's `spore-host-lifecycle` table, it
-reports each `lagotto-teardown` group as removable, along with a stale lease
-and an empty lifecycle table, and then runs the account-wide teardown above
-in report mode. **It only reports, and only with `--verbose`** (lines prefixed
-`debug: lastmile:` on stderr). Until it reaps, remove the account-wide
-resources with `lagotto teardown --iam-roles` and the groups, once their jobs
-have run, with `lagotto teardown --plan`.
+The CLI's **lazy last mile** (libs#78) checks what is left after a command
+succeeds, at most every 6 h per account and within a 30 s budget, with your
+own credentials. It reports:
+
+- a stale lease, which it leaves to the region's poller;
+- an empty lifecycle table;
+- a lagotto item in a region with no poller.
+
+Then it runs the account-wide teardown above, which covers the account-wide
+IAM and the `lagotto-teardown` groups. A run that its budget cut off is
+retried an hour later, not on the next command. **In this release it only
+reports, and only with `--verbose`** (lines prefixed `debug: lastmile:` on
+stderr). Until its reap is switched on, run `lagotto teardown --iam-roles`
+to remove the account-wide resources. To remove the groups too, once their
+jobs have run, use `lagotto teardown --plan`.
 
 ### Keep the match history: `lagotto history export`
 

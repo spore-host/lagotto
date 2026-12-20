@@ -117,10 +117,8 @@ var LagottoRoles = append(append([]string{}, CLIOwnedRoles...), InstanceRoleName
 // that hold it (the plan does) and must establish that nothing still runs as
 // it.
 func DeleteRole(ctx context.Context, client RoleDeleteAPI, name string) (bool, error) {
-	for _, n := range LagottoRoles {
-		if n == name {
-			return deleteRole(ctx, client, name)
-		}
+	if isLagottoRole(name) {
+		return deleteRole(ctx, client, name)
 	}
 	return false, fmt.Errorf("runtimeiam: delete role %s: not one of lagotto's roles", name)
 }

@@ -129,13 +129,15 @@ func TestCreatorsRefuseDuringTeardown(t *testing.T) {
 // policy predates the lease table (an AccessDenied on the region's mark, or
 // on the global one after the region's) exits non-zero having created
 // nothing, with the last mile in report mode (libs#79), while the poller
-// reaps (lagotto#328) and `lagotto teardown` deletes, and says how to gain
+// reaps and `lagotto teardown` deletes, and says how to gain
 // the lease: an administrator's `lagotto setup`, no IAM work of the user's.
 // A region mark it made first is ended.
 func TestCreatorsRefuseWithoutLeaseAccess(t *testing.T) {
-	if lastMileAccountWideReap {
-		t.Fatal("the last mile reaps: this test is to show the refusal does not wait for reap mode")
-	}
+	// The last mile in report mode, whatever lastMileReapEnabled says: the
+	// refusal does not wait for reap mode.
+	prev := lastMileReap
+	lastMileReap = false
+	t.Cleanup(func() { lastMileReap = prev })
 	for _, scope := range []string{"region", "global"} {
 		for name, run := range creators {
 			t.Run(scope+"/"+name, func(t *testing.T) {

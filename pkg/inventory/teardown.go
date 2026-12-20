@@ -37,6 +37,25 @@ type AccountDeleter interface {
 	DeletePolicy(ctx context.Context) (cliiam.Deletion, error)
 }
 
+// AccountProber is what an AccountDeleter implements to say, changing
+// nothing, whether the caller may make the calls each of its deletes makes
+// (libs#79): the CLI's last mile claims a teardown lease only when every
+// delete it plans would be allowed. Each returns nil (allowed), an error
+// wrapping permission.ErrDenied (refused), or another error (it cannot
+// tell); see package permprobe.
+type AccountProber interface {
+	CanDeleteRole(ctx context.Context, name string) error
+	CanDeleteInstanceProfile(ctx context.Context, name string) error
+	CanDeletePolicy(ctx context.Context) error
+}
+
+// RegionProber is AccountProber for a RegionDeleter. Only the schedule group,
+// the one regional resource the account-wide teardown deletes (lagotto#382),
+// has one.
+type RegionProber interface {
+	CanDeleteScheduleGroup(ctx context.Context, name string) error
+}
+
 // Deleters are the deleters a teardown deletes with.
 type Deleters struct {
 	AccountID string
@@ -56,7 +75,11 @@ var ErrInUse = errors.New("in use (class active)")
 // what it finds active became so since the plan was made.
 const inUseSincePlan = fp.ReasonInUse + " since the plan was made"
 
-// NewDeleter returns lagotto's footprint.Deleter. Describe answers from live,
+// NewDeleter returns lagotto's footprint.Deleter, a footprint.ByType, which is
+// also a footprint.Prober (libs#79): CanDelete asks the AccountProber or
+// RegionProber of the deleter that owns the type, and is
+// footprint.ErrNoProbe (it cannot tell) for a type with none, or a deleter
+// that is no prober. Describe answers from live,
 // a footprint taken when the teardown starts: a resource it does not list is
 // gone (footprint.ErrNotFound), and its live tags, name, class, ownership
 // and StackReleased are what footprint.Execute re-applies the guard to. One
@@ -123,13 +146,25 @@ func NewDeleter(live *fp.Report, d Deleters) fp.ByType {
 			}
 			return gone(reg(r).DeleteSchedule(ctx, group, name))
 		}},
-		TypeScheduleGroup: deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
+		TypeScheduleGroup: probedDeleter{deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
 			return gone(reg(r).DeleteScheduleGroup(ctx, r.Name))
+		}}, func(ctx context.Context, r fp.Resource) error {
+			p, ok := reg(r).(RegionProber)
+			if !ok {
+				return fp.ErrNoProbe
+			}
+			return p.CanDeleteScheduleGroup(ctx, r.Name)
 		}},
-		TypeRole: deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
+		TypeRole: probedDeleter{deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
 			return gone(d.Account.DeleteRole(ctx, r.Name))
+		}}, func(ctx context.Context, r fp.Resource) error {
+			p, ok := d.Account.(AccountProber)
+			if !ok {
+				return fp.ErrNoProbe
+			}
+			return p.CanDeleteRole(ctx, r.Name)
 		}},
-		TypeInstanceProfile: deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
+		TypeInstanceProfile: probedDeleter{deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
 			ok, err := d.Account.DeleteInstanceProfile(ctx, r.Name)
 			switch {
 			case err != nil:
@@ -142,8 +177,14 @@ func NewDeleter(live *fp.Report, d Deleters) fp.ByType {
 					r.Name, runtimeiam.ManagedProfileTagKey, runtimeiam.ManagedProfileTagValue)
 			}
 			return nil
+		}}, func(ctx context.Context, r fp.Resource) error {
+			p, ok := d.Account.(AccountProber)
+			if !ok {
+				return fp.ErrNoProbe
+			}
+			return p.CanDeleteInstanceProfile(ctx, r.Name)
 		}},
-		TypePolicy: deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
+		TypePolicy: probedDeleter{deleterFunc{base, func(ctx context.Context, r fp.Resource) error {
 			out, err := d.Account.DeletePolicy(ctx)
 			switch {
 			case err != nil:
@@ -154,6 +195,12 @@ func NewDeleter(live *fp.Report, d Deleters) fp.ByType {
 				return fmt.Errorf("policy %s left in place: it lacks the %s=%s tag", cliiam.PolicyName, cliiam.ManagedTagKey, cliiam.ManagedTagValue)
 			}
 			return nil
+		}}, func(ctx context.Context, _ fp.Resource) error {
+			p, ok := d.Account.(AccountProber)
+			if !ok {
+				return fp.ErrNoProbe
+			}
+			return p.CanDeletePolicy(ctx)
 		}},
 	}
 }
@@ -206,6 +253,14 @@ type deleterFunc struct {
 }
 
 func (d deleterFunc) Delete(ctx context.Context, r fp.Resource) error { return d.del(ctx, r) }
+
+// probedDeleter is a deleterFunc with its probe (footprint.Prober).
+type probedDeleter struct {
+	deleterFunc
+	can func(ctx context.Context, r fp.Resource) error
+}
+
+func (d probedDeleter) CanDelete(ctx context.Context, r fp.Resource) error { return d.can(ctx, r) }
 
 // Kept is a planned resource a teardown leaves in place without trying it,
 // and why.

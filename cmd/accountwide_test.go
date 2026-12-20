@@ -14,7 +14,6 @@ import (
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/aws/smithy-go"
 	fp "github.com/spore-host/libs/footprint"
-	"github.com/spore-host/libs/lastmile"
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/lifecycle/lifecycletest"
 
@@ -109,22 +108,17 @@ func TestMarkGlobal(t *testing.T) {
 	if r := runAccountWide(ctx, aws.Config{}, fpAcct, nil, func(string, ...any) {}); r.Outcome != idle.AccountWideFailed {
 		t.Errorf("runAccountWide without a client: %+v", r)
 	}
-	if r := lastMileAccountWideGated(t, lastmile.ModeReap); r.Outcome != idle.AccountWideFailed {
+	if r := lastMileAccountWideReaping(); r.Outcome != idle.AccountWideFailed {
 		t.Errorf("the last mile's reap without a client: %+v", r)
 	}
 }
 
-// lastMileAccountWideGated runs the last mile's account-wide teardown with
-// the reap gate open.
-func lastMileAccountWideGated(t *testing.T, mode lastmile.Mode) idle.AccountWideResult {
-	t.Helper()
-	prev := lastMileAccountWideReap
-	lastMileAccountWideReap = true
-	t.Cleanup(func() { lastMileAccountWideReap = prev })
-	var logs []string
-	return lastMileAccountWide(context.Background(), mode, aws.Config{}, fpAcct, []string{"us-east-1"}, nil,
+// lastMileAccountWideReaping runs the last mile's account-wide teardown in
+// reap mode (lastMileReapEnabled and SPORE_LASTMILE allow it).
+func lastMileAccountWideReaping() idle.AccountWideResult {
+	return lastMileAccountWide(context.Background(), true, aws.Config{}, fpAcct, []string{"us-east-1"}, nil,
 		&lastMileFootprint{load: func(context.Context) (inventory.Facts, error) { return inventory.Facts{}, nil }},
-		func(f string, a ...any) { logs = append(logs, f) })
+		func(string, ...any) {})
 }
 
 // TestRunAccountWide: `teardown --iam-roles`'s path reaches the real

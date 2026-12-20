@@ -562,6 +562,28 @@ func (d iamAccountDeleter) DeletePolicy(ctx context.Context) (cliiam.Deletion, e
 	return cliiam.DeletePolicy(ctx, d.client, d.partition, d.accountID)
 }
 
+// The real deleters can say, changing nothing, whether a delete would be
+// allowed: the last mile's account-wide teardown claims nothing otherwise.
+var (
+	_ inventory.AccountProber = iamAccountDeleter{}
+	_ inventory.RegionProber  = regionDeleter{}
+)
+
+// CanDeleteRole, CanDeleteInstanceProfile and CanDeletePolicy are its probes
+// (inventory.AccountProber, libs#79): each makes the deleter's calls on a
+// name that cannot exist, and changes nothing.
+func (d iamAccountDeleter) CanDeleteRole(ctx context.Context, name string) error {
+	return runtimeiam.CanDeleteRole(ctx, d.client, d.partition, d.accountID, name)
+}
+
+func (d iamAccountDeleter) CanDeleteInstanceProfile(ctx context.Context, name string) error {
+	return runtimeiam.CanDeleteInstanceProfile(ctx, d.client, name)
+}
+
+func (d iamAccountDeleter) CanDeletePolicy(ctx context.Context) error {
+	return cliiam.CanDeletePolicy(ctx, d.client, d.partition, d.accountID)
+}
+
 // newTeardownDeleters builds the deleters a plan is executed with. A seam for
 // tests.
 //

@@ -12,6 +12,7 @@ import (
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	fp "github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
+	"github.com/spore-host/libs/permission"
 
 	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/inventory"
@@ -69,10 +70,20 @@ import (
 // A regional item not in use (its lease gone stale, its creators ended or
 // dead), in a region with no poller function and no job left, is dead: nothing will carry it on. In reap mode the actor
 // finishes it and closes that region's table, and the deletes go ahead.
-// Anything else of lagotto's left there (tables, a bucket, a schedule group:
-// a regional teardown that stopped partway) needs nothing account-wide, and
-// is 'lagotto teardown --plan''s to remove. A function left there is a
-// poller, and blocks.
+//
+// Each region's empty lagotto-teardown schedule group is the actor's too
+// (lagotto#382): a poller's one-shot jobs run from it after its function is
+// gone, so the poller cannot remove it, and once no poller and no job is left
+// anywhere nothing else will. It goes with the account-wide resources.
+// Anything else of lagotto's left in a region (tables, a bucket, the lagotto
+// schedule group: a regional teardown that stopped partway) needs nothing
+// account-wide, and is 'lagotto teardown --plan''s to remove. A function left
+// there is a poller, and blocks.
+//
+// The CLI's last mile claims nothing it cannot finish (libs#79,
+// AccountWideConfig.FinishCheck): before the claim it checks, changing
+// nothing, that the caller's own credentials may make every delete of the
+// plan and every lifecycle write the run makes.
 
 // AccountWideConfig is one run of the account-wide teardown.
 type AccountWideConfig struct {
@@ -114,6 +125,19 @@ type AccountWideConfig struct {
 	// once. The last mile sets it; `teardown --iam-roles`' check, which
 	// needs every poller gone, does not. Reap mode ignores it.
 	Forecast bool
+
+	// FinishCheck: reap mode claims nothing (no global lease, no dead
+	// region's item) unless it can carry the run to its end with the caller's
+	// own credentials (libs#79): room before the context's deadline for a
+	// footprint as long as the first and the lease's end; every delete of the
+	// plan would delete, is gone or is kept, and is allowed (footprint
+	// Finishable, with the deleters' probes, inventory.AccountProber); and
+	// every lifecycle write is allowed (lifecycle ProbeTeardown, on the global
+	// item and each dead region's). Anything it cannot tell is a no
+	// (AccountWideCannotFinish). The last mile sets it: a lease a CLI could
+	// not end would keep every creator waiting until it went stale. An
+	// explicit `lagotto teardown` does not: it reports what it could not do.
+	FinishCheck bool
 
 	// sequential reads the regions one at a time (the model check's
 	// scheduler needs one step at a time per actor).
@@ -195,6 +219,9 @@ const (
 	AccountWideLeaseLost AccountWideOutcome = "lease-lost"
 	// AccountWideFailed: a read failed before anything was decided.
 	AccountWideFailed AccountWideOutcome = "failed"
+	// AccountWideCannotFinish: reap mode with FinishCheck claimed nothing:
+	// it could not tell that it could carry the run to its end (Why).
+	AccountWideCannotFinish AccountWideOutcome = "cannot-finish"
 )
 
 // AccountWideResult is what one run did.
@@ -286,10 +313,12 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	if gather == nil {
 		gather = func(ctx context.Context) (inventory.Facts, error) { return gatherAll(ctx, cfg, d) }
 	}
+	gatherStart := time.Now()
 	facts, err := gather(ctx)
 	if err != nil {
 		return log(AccountWideResult{Outcome: AccountWideFailed, Why: "could not read the footprint", Err: err})
 	}
+	gatherTook := time.Since(gatherStart)
 	blockers, dead, pending := accountWideBlockers(ctx, cfg, d, facts)
 	planned, kept := accountWideResources(facts, cfg)
 	if len(planned) == 0 && !gok && len(dead) == 0 && len(blockers) == 0 {
@@ -351,7 +380,13 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 
 	// Reap. The global scope not in use and past its grace, as judged:
 	// recorded IDLE if it is not (absent, or ACTIVE with no live mark), then
-	// claimed, each only if it is still exactly what was read.
+	// claimed, each only if it is still exactly what was read. With
+	// FinishCheck, only once it is clear the run can end what it claims.
+	if cfg.FinishCheck {
+		if why := finishCheck(ctx, cfg, d, facts, planned, dead, gatherTook); why != "" {
+			return log(AccountWideResult{Outcome: AccountWideCannotFinish, Why: "nothing claimed: " + why})
+		}
+	}
 	expect, err := idleAsJudged(ctx, lc, lifecycle.ScopeGlobal, lifecycle.ExpectOf(g, gok))
 	if err != nil {
 		return globalWriteFailed(err, log, blocked)
@@ -807,22 +842,30 @@ func hasTeardownJob(r *inventory.Region) bool {
 	return false
 }
 
-// lagottoLeft reports whether anything of lagotto's is left in r.
+// lagottoLeft reports whether anything of lagotto's is left in r that the
+// account-wide teardown does not remove (its lagotto-teardown group it does).
 func lagottoLeft(r *inventory.Region) bool {
+	groups := 0
+	for _, g := range r.Groups {
+		if g.Name != runtimeiam.TeardownScheduleGroup {
+			groups++
+		}
+	}
 	return len(r.Tables) > 0 || r.Bucket != nil || r.Topic != nil || r.Function != nil || r.LogGroup != nil ||
-		len(r.Groups) > 0 || len(r.Schedules) > 0 || r.Stack != nil
+		groups > 0 || len(r.Schedules) > 0 || r.Stack != nil
 }
 
-// accountWideResources are the account-wide resources of facts the teardown
-// would delete, as the footprint classifies them, limited to cfg.Only, and
+// accountWideResources are the resources of facts the teardown would delete
+// (the account-wide ones, and each region's lagotto-teardown schedule group:
+// teardownGroup), as the footprint classifies them, limited to cfg.Only, and
 // those it keeps, with why: what is in use (lagotto-cli-user while anything
-// is attached to it) or not lagotto's to delete (an administrator's
-// authorized role, an untagged one), which stay and do not keep the global
-// item.
+// is attached to it, a group with a job still to run) or not lagotto's to
+// delete (an administrator's authorized role, an untagged one), which stay
+// and do not keep the global item.
 func accountWideResources(facts inventory.Facts, cfg AccountWideConfig) (planned []fp.Resource, kept []inventory.Kept) {
 	live := inventory.Classify(facts, cfg.Options, cfg.Now())
 	for _, r := range live.Resources {
-		if r.Region != inventory.Global || (cfg.Only != nil && !cfg.Only[r.ARN]) {
+		if (r.Region != inventory.Global && !teardownGroup(r)) || (cfg.Only != nil && !cfg.Only[r.ARN]) {
 			continue
 		}
 		// The delete guard refuses what is in use too (libs#99): that is
@@ -839,6 +882,60 @@ func accountWideResources(facts inventory.Facts, cfg AccountWideConfig) (planned
 		}
 	}
 	return planned, kept
+}
+
+// teardownGroup reports whether r is a region's lagotto-teardown schedule
+// group, which the account-wide teardown removes (lagotto#382).
+func teardownGroup(r fp.Resource) bool {
+	return r.Type == inventory.TypeScheduleGroup && r.Name == runtimeiam.TeardownScheduleGroup && r.Region != inventory.Global
+}
+
+// accountWideLeaseRoom is the time FinishCheck keeps, on top of a second
+// footprint read, for the deletes' re-checks and the lease's end.
+const accountWideLeaseRoom = 2 * time.Second
+
+// finishCheck is FinishCheck (libs#79): why a reap of planned (from facts,
+// read in gatherTook) cannot be carried to its end with the caller's own
+// credentials, or "" when it can. It changes nothing: the plan runs in
+// report mode, and every write and delete is a permission probe.
+func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, facts inventory.Facts, planned []fp.Resource, dead []deadItem, gatherTook time.Duration) string {
+	if deadline, ok := ctx.Deadline(); ok {
+		// Under the lease the run reads the footprint again, then re-checks
+		// every region before each delete.
+		if need, left := 2*gatherTook+accountWideLeaseRoom, time.Until(deadline); left < need {
+			return fmt.Sprintf("only %s left before the deadline, under the %s a claimed run needs", left.Round(time.Millisecond), need.Round(time.Millisecond))
+		}
+	}
+	if len(planned) > 0 {
+		live := inventory.Classify(facts, cfg.Options, cfg.Now())
+		scoped := *live
+		scoped.Resources = planned
+		plan, _, err := inventory.PlanTeardown(&scoped, live, cfg.Options)
+		if err != nil {
+			return "could not plan: " + err.Error()
+		}
+		deleter := inventory.NewDeleter(live, d.Deleters)
+		res, err := execute(ctx, plan, fp.ModeReport, deleter, nil)
+		if res == nil {
+			return fmt.Sprintf("could not re-check the plan: %v", err)
+		}
+		if err := fp.Finishable(ctx, plan, res, deleter); err != nil {
+			return err.Error()
+		}
+	}
+	scopes := []string{lifecycle.ScopeGlobal}
+	for _, r := range dead {
+		scopes = append(scopes, r.region)
+	}
+	for _, sc := range scopes {
+		if err := d.Lifecycle.ProbeTeardown(ctx, Tool, sc); err != nil {
+			if permission.Denied(err) {
+				return fmt.Sprintf("may not write lagotto's %s lifecycle item: %v", sc, err)
+			}
+			return fmt.Sprintf("cannot tell whether it may write lagotto's %s lifecycle item: %v", sc, err)
+		}
+	}
+	return ""
 }
 
 // AccountWideResources is accountWideResources for a caller with no

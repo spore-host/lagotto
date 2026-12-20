@@ -72,9 +72,11 @@ var (
 // It leaves everything account-wide for the CLI (lagotto#340): its own role,
 // the Scheduler invoke role, lagotto-instance-role and its profile, the
 // profiles of authorized roles, and lagotto-cli-user. It leaves the
-// lagotto-teardown group too, which holds the jobs. The CLI's last mile only
-// reports those (libs#79); `lagotto teardown --iam-roles` and `lagotto
-// teardown --plan` remove them.
+// lagotto-teardown group too, which holds the jobs: that is the account-wide
+// teardown's, once the jobs have run (lagotto#382). The CLI's last mile
+// reports all of those, and with its reap switched on removes them, claiming
+// nothing it cannot finish (libs#79); `lagotto teardown --iam-roles` and
+// `lagotto teardown --plan` remove them.
 //
 // Report mode (false), which deleted nothing, ran from lagotto#326 until its
 // reports had been read on real accounts. It is a constant on purpose: no

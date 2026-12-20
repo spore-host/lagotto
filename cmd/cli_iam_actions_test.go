@@ -282,16 +282,20 @@ func renderCLIIAMInventory(every map[string]bool, byCommand map[string]map[strin
 		"What runs outside every command's own code: startup, the root command's\n" +
 		"persistent pre-run (the `--account` guard) and its post-run, the last mile\n" +
 		"(libs#78), which after a command succeeds reports what lagotto left behind.\n" +
-		"The last mile only reads, and a read your identity is not allowed is skipped\n" +
-		"silently (one debug line under `--verbose`), so none of these is needed for\n" +
-		"any command to work. `lagotto-cli-user` deliberately does not grant its reads\n" +
-		"of the `spore-host-lifecycle` table or of the footprint: they serve an\n" +
-		"administrator's report. The delete and write actions below are the static\n" +
-		"over-approximation of the shared teardown executor (`footprint.Execute`), which\n" +
-		"the last mile runs in report mode only, with no lease; its lifecycle client\n" +
-		"and deleter also refuse every write, so it never makes one of them. The same\n" +
-		"holds for lagotto's account-wide teardown (lagotto#340), whose reap path is\n" +
-		"compiled in but switched off in this release.\n\n")
+		"In this release the last mile only reads, and a read your identity is not\n" +
+		"allowed is skipped silently (one debug line under `--verbose`), so none of\n" +
+		"these is needed for any command to work. `lagotto-cli-user` deliberately does\n" +
+		"not grant its reads of the `spore-host-lifecycle` table or of the footprint:\n" +
+		"they serve an administrator's report. The delete and write actions below are\n" +
+		"the static over-approximation of the shared teardown executor\n" +
+		"(`footprint.Execute`) and of lagotto's account-wide teardown (lagotto#340),\n" +
+		"whose reap paths are compiled in but switched off in this release (libs#79):\n" +
+		"the last mile runs in report mode, and its lifecycle client and deleter refuse\n" +
+		"every write, so it never makes one of them. Once reap is switched on, the last\n" +
+		"mile makes them only after it has checked, changing nothing, that each would\n" +
+		"be allowed (each is first made on a name that cannot exist, or under a\n" +
+		"condition that cannot hold); a refusal, or an answer it cannot read, and it\n" +
+		"claims and deletes nothing.\n\n")
 	if len(every) == 0 {
 		b.WriteString("None.\n")
 	} else {

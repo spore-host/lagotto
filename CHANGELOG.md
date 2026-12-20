@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The CLI's last mile can reap, behind one switch that is off in this
+  release** (spore-host/libs#79, part of spore-host/spore-host#752). The last
+  mile still reports only. `SPORE_LASTMILE=reap` still reports too, and under
+  `--verbose` says that reap is not switched on. Reap is switched on by
+  turning the constant `lastMileReapEnabled` on in a later release; there is
+  no flag or environment variable for it. Once it is on, reap is the default,
+  and `SPORE_LASTMILE=report` or `off` still turn it down. Reap mode replaces
+  both report-only pieces: the last mile's lifecycle client writes, and its
+  deleter is lagotto's own. It then:
+  - closes each empty `spore-host-lifecycle` table;
+  - removes lagotto's account-wide resources and the `lagotto-teardown`
+    schedule groups through the account-wide teardown, once nothing needs
+    them.
+
+  It never tears down a region, which is its poller's, or takes over the
+  global scope's teardown.
+- **The last mile claims nothing it cannot finish.** Before the account-wide
+  teardown takes the global lease, it checks, with the caller's own
+  credentials and changing nothing, that each of the following would be
+  allowed:
+  - every delete in its plan;
+  - every write to the lifecycle items it would finish.
+
+  Each check makes the real call on a name that cannot exist, or under a
+  condition that cannot hold. A refusal, an answer it cannot read, or too
+  little time left gives outcome `cannot-finish`, and nothing is claimed or
+  deleted. The probes use the same actions the deletes do, so no new IAM
+  action is needed. A refused probe shows in CloudTrail as a denied call.
+
+### Changed
+
+- **The account-wide teardown now removes each region's `lagotto-teardown`
+  schedule group** (#382), once its one-shot jobs are gone. The poller
+  cannot remove that group, because its own self-removal jobs run from it.
+  Before, the last mile listed the groups as residue of its own.
+  `lagotto teardown --plan` and `--iam-roles` remove them too.
+- The last mile checks whether it is due through `lastmile.Due` from
+  spore-host/libs, instead of parsing the state file itself. After a run its
+  budget cut off, it backs off for an hour (`lastmile.DefaultRetryAfter`).
+- Requires spore-host/libs at the pseudo-version of spore-host/libs#106
+  (`v0.60.1-0.20261220061754-db61838ba2d5`), until that PR is released.
+
 ## [0.78.0] - 2026-12-19
 
 ### Changed

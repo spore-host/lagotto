@@ -8,7 +8,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	fp "github.com/spore-host/libs/footprint"
-	"github.com/spore-host/libs/lastmile"
 	"github.com/spore-host/libs/lifecycle"
 
 	"github.com/spore-host/lagotto/pkg/idle"
@@ -23,8 +22,9 @@ import (
 // poller removes only its own region. Three paths run the one teardown,
 // idle.TearDownAccountWide, under the global lease:
 //
-//   - the lazy last mile after a command (report-only in this release),
-//     with the global grace period;
+//   - the lazy last mile after a command, with the global grace period,
+//     report-only until lastMileReapEnabled is switched on, and then
+//     claiming nothing it cannot finish (FinishCheck, libs#79);
 //   - `lagotto teardown --plan --mode reap`, for the plan's account-wide
 //     steps, with no grace (lagotto#346);
 //   - `lagotto teardown --iam-roles`, with no grace (lagotto#346).
@@ -36,10 +36,6 @@ var (
 	accountWideSource = func(cfg aws.Config, account string) inventory.Source {
 		return newAWSSource(cfg, account)
 	}
-	// lastMileAccountWideReap lets the last mile's account-wide teardown
-	// delete under SPORE_LASTMILE=reap. False in this release: the last mile
-	// is report-only (libs#79 and lagotto#328 decide when it may reap).
-	lastMileAccountWideReap = false
 	// teardownAccountWide is `teardown --iam-roles`' account-wide teardown.
 	teardownAccountWide = runAccountWide
 	// teardownAccountWideCheck is its check before anything is deleted.
@@ -162,21 +158,33 @@ func checkAccountWide(ctx context.Context, cfg aws.Config, account, region strin
 // is a forecast (lagotto#344): a region whose poller will remove it does not
 // block it, so it shows the plan reap mode makes once those pollers have
 // run (outcome would-remove-after-pollers, and which regions they are).
-func lastMileAccountWide(ctx context.Context, mode lastmile.Mode, cfg aws.Config, account string, regions []string,
+//
+// With reap (lastMileReapEnabled and the mode) it removes them, with a
+// lifecycle client of its own (its owner unique to the run) and lagotto's
+// deleters, claiming nothing it cannot finish (FinishCheck, libs#79), and it
+// stops its deletes lastMileLeaseReserve before the deadline, so that a run
+// the deadline cuts off still gives the global lease back before the hook
+// stops waiting.
+func lastMileAccountWide(ctx context.Context, reap bool, cfg aws.Config, account string, regions []string,
 	lc *lifecycle.Client, live *lastMileFootprint, logf func(string, ...any)) idle.AccountWideResult {
 	acfg := idle.AccountWideConfig{AccountID: account, Grace: idle.DefaultGrace, Options: footprintOptions(), Now: lastMileNow,
 		Forecast: true, Logf: func(f string, a ...any) { logf("lastmile: "+f, a...) }}
 	deps := idle.AccountWideDeps{Lifecycle: lc, Regions: regions, Gather: live.factsOf}
-	if mode == lastmile.ModeReap && lastMileAccountWideReap {
+	if reap {
 		owner := runOwner(lastMileOwner)
 		c, err := newLifecycleClient(cfg, owner)
 		if err != nil {
 			logf("lastmile: account-wide skipped: %v", err)
 			return idle.AccountWideResult{Outcome: idle.AccountWideFailed, Why: "no lifecycle client", Err: err}
 		}
-		acfg.Reap, acfg.Owner = true, owner
+		acfg.Reap, acfg.Owner, acfg.FinishCheck = true, owner, true
 		deps = idle.AccountWideDeps{Lifecycle: c, Regions: regions, Gather: live.factsOf,
-			Source: accountWideSource(cfg, account), Deleters: newTeardownDeleters(cfg, account)}
+			Source: accountWideSource(cfg, account), Deleters: lastMileDeleters(cfg, account)}
+		if deadline, ok := ctx.Deadline(); ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline.Add(-lastMileLeaseReserve))
+			defer cancel()
+		}
 	}
 	return idle.TearDownAccountWide(ctx, acfg, deps)
 }

@@ -146,6 +146,17 @@ type recordingDeleters struct {
 	failTable string
 	// failPolicy fails DeletePolicy (attached since the plan, say).
 	failPolicy error
+	// deny answers the probes (libs#79) of "role", "profile", "policy" and
+	// "group" with its error; the rest are allowed. probes records each.
+	deny   map[string]error
+	probes []string
+}
+
+func (r *recordingDeleters) probe(kind, s string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.probes = append(r.probes, s)
+	return r.deny[kind]
 }
 
 func (r *recordingDeleters) rec(s string) {
@@ -191,7 +202,21 @@ func (d recRegion) DeleteScheduleGroup(_ context.Context, n string) (bool, error
 	return true, nil
 }
 
+func (d recRegion) CanDeleteScheduleGroup(_ context.Context, n string) error {
+	return d.r.probe("group", d.region+" group "+n)
+}
+
 type recAccount struct{ r *recordingDeleters }
+
+func (d recAccount) CanDeleteRole(_ context.Context, n string) error {
+	return d.r.probe("role", "global role "+n)
+}
+func (d recAccount) CanDeleteInstanceProfile(_ context.Context, n string) error {
+	return d.r.probe("profile", "global profile "+n)
+}
+func (d recAccount) CanDeletePolicy(context.Context) error {
+	return d.r.probe("policy", "global policy")
+}
 
 func (d recAccount) DeleteRole(_ context.Context, n string) (bool, error) {
 	d.r.rec("global role " + n)
