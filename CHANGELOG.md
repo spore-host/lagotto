@@ -49,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spore-host/libs, instead of parsing the state file itself. After a run its
   budget cut off, it backs off for an hour (`lastmile.DefaultRetryAfter`).
 - Requires spore-host/libs at the pseudo-version of spore-host/libs#106
-  (`v0.60.1-0.20261220061754-db61838ba2d5`), until that PR is released.
+  (`v0.60.1-0.20261220070634-fba1868c1d41`), until that PR is released.
 
 ## [0.78.0] - 2026-12-19
 
