@@ -25,23 +25,23 @@ func CanDeletePolicy(ctx context.Context, client DeleteAPI, partition, accountID
 	}
 	arn := aws.String(awsarn.IAM(partition, accountID, "policy"+PolicyPath+permprobe.Name(PolicyName, maxPolicyName)))
 	return permprobe.Run(
-		permprobe.Call{Action: "iam:GetPolicy", Read: true, Do: func() error {
+		permprobe.Call{Action: "iam:GetPolicy", NotFound: permprobe.NotFoundIAM, Read: true, Do: func() error {
 			_, err := client.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: arn})
 			return err
 		}},
-		permprobe.Call{Action: "iam:ListEntitiesForPolicy", Read: true, Do: func() error {
+		permprobe.Call{Action: "iam:ListEntitiesForPolicy", NotFound: permprobe.NotFoundIAM, Read: true, Do: func() error {
 			_, err := client.ListEntitiesForPolicy(ctx, &iam.ListEntitiesForPolicyInput{PolicyArn: arn})
 			return err
 		}},
-		permprobe.Call{Action: "iam:ListPolicyVersions", Read: true, Do: func() error {
+		permprobe.Call{Action: "iam:ListPolicyVersions", NotFound: permprobe.NotFoundIAM, Read: true, Do: func() error {
 			_, err := client.ListPolicyVersions(ctx, &iam.ListPolicyVersionsInput{PolicyArn: arn})
 			return err
 		}},
-		permprobe.Call{Action: "iam:DeletePolicyVersion", Do: func() error {
+		permprobe.Call{Action: "iam:DeletePolicyVersion", NotFound: permprobe.NotFoundIAM, Do: func() error {
 			_, err := client.DeletePolicyVersion(ctx, &iam.DeletePolicyVersionInput{PolicyArn: arn, VersionId: aws.String("v2")})
 			return err
 		}},
-		permprobe.Call{Action: "iam:DeletePolicy", Do: func() error {
+		permprobe.Call{Action: "iam:DeletePolicy", NotFound: permprobe.NotFoundIAM, Do: func() error {
 			_, err := client.DeletePolicy(ctx, &iam.DeletePolicyInput{PolicyArn: arn})
 			return err
 		}},

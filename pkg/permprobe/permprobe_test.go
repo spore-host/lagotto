@@ -14,7 +14,11 @@ func apiErr(code string) error { return &smithy.GenericAPIError{Code: code, Mess
 func TestRun(t *testing.T) {
 	var sent []string
 	call := func(action string, read bool, err error) Call {
-		return Call{Action: action, Read: read, Do: func() error { sent = append(sent, action); return err }}
+		nf := NotFoundIAM
+		if strings.HasPrefix(action, "scheduler:") {
+			nf = NotFoundScheduler
+		}
+		return Call{Action: action, NotFound: nf, Read: read, Do: func() error { sent = append(sent, action); return err }}
 	}
 	cases := []struct {
 		name   string
@@ -29,6 +33,10 @@ func TestRun(t *testing.T) {
 		{"a write that succeeded cannot be told", []Call{call("iam:DeleteRole", false, nil)}, false, false, 1},
 		{"a throttle cannot be told", []Call{call("iam:DeleteRole", false, apiErr("Throttling"))}, false, false, 1},
 		{"a network error cannot be told", []Call{call("scheduler:DeleteScheduleGroup", false, errors.New("dial tcp: i/o timeout"))}, false, false, 1},
+		{"the scheduler's not-found is allowed", []Call{call("scheduler:DeleteScheduleGroup", false, apiErr("ResourceNotFoundException"))}, false, true, 1},
+		{"another service's not-found cannot be told", []Call{call("scheduler:DeleteScheduleGroup", false, apiErr("NoSuchEntity"))}, false, false, 1},
+		{"a not-found the call does not name cannot be told", []Call{call("iam:DeleteRole", false, apiErr("NoSuchBucket"))}, false, false, 1},
+		{"a call naming no not-found cannot be told", []Call{{Action: "iam:DeleteRole", Do: func() error { sent = append(sent, "iam:DeleteRole"); return apiErr("NoSuchEntity") }}}, false, false, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

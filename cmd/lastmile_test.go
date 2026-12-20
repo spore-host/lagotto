@@ -91,6 +91,10 @@ func newLMWorld(t *testing.T) *lmWorld {
 	restore(&verbose)
 	restore(&lastMileReap)
 	restore(&lastMileDeleters)
+	// Run before the restores (cleanups run last first): a run the hook
+	// stopped waiting for still reads the seams. A test that blocks one
+	// registers its release after this, so that it runs first.
+	t.Cleanup(lastMileInFlight.Wait)
 
 	verbose = false
 	lastMileReap = false
@@ -596,11 +600,10 @@ func TestLastMileBudget(t *testing.T) {
 	close(release)
 	<-returned
 
-	release = make(chan struct{})
-	t.Cleanup(func() { close(release) })
-
 	// The same with a slow lifecycle table under the real lastmile.Run.
 	w := newLMWorld(t)
+	release = make(chan struct{})
+	t.Cleanup(func() { close(release) })
 	lastMileBudget = 300 * time.Millisecond
 	w.api = func(string) lifecycle.API { return slowLifecycle{release: release} }
 	start = time.Now()
@@ -1649,5 +1652,53 @@ func TestLastMileAccountWideKeepsTheLeaseReserve(t *testing.T) {
 	}
 	if r := run(lastmile.DefaultBudget); r.Outcome != idle.AccountWideRemoved || len(rec.calls) != 2 {
 		t.Errorf("with the budget: %+v, deleted %v", r, rec.calls)
+	}
+}
+
+// TestLastMileAccountWideLeaseEndFitsTheHook (lagotto#383 review): switched
+// on, each end of the global lease, its retries included, takes at most
+// lastMileLeaseReserve (AccountWideConfig.LeaseEnd), the time the hook still
+// waits once the deletes have stopped: a suspend that never answers gives up
+// within it, rather than after the 30 s an explicit teardown allows.
+func TestLastMileAccountWideLeaseEndFitsTheHook(t *testing.T) {
+	w := newLMWorld(t)
+	lmAccountWide(w)
+	w.facts.Account.Policy = inventorytest.Account(lmAccount).Policy
+	w.idleGlobal(25 * time.Hour)
+	_, rec, _ := stubPlanTeardown(t, func() inventory.Facts { return w.facts })
+	rec.failPolicy = errors.New("DeleteConflict")
+	table := w.fake(lmEast)
+	installFakeLeases(t, table)
+	// A lease end runs on a context of its own, the reserve long: that
+	// write waits for it, and then fails as the SDK's would.
+	var mu sync.Mutex
+	cut := false
+	table.Hook = func(hctx context.Context, op string) {
+		if d, ok := hctx.Deadline(); ok && op == "UpdateItem" && time.Until(d) <= lastMileLeaseReserve {
+			<-hctx.Done()
+			mu.Lock()
+			cut = true
+			mu.Unlock()
+		}
+	}
+	table.Err = func(op string, _ any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if cut && op == "UpdateItem" {
+			cut = false
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	live := &lastMileFootprint{load: func(context.Context) (inventory.Facts, error) { return w.facts, nil }}
+	ctx, cancel := context.WithTimeout(context.Background(), lastmile.DefaultBudget)
+	defer cancel()
+	start := time.Now()
+	r := lastMileAccountWide(ctx, true, aws.Config{}, lmAccount, w.regions, nil, live, func(string, ...any) {})
+	if el := time.Since(start); el > lastMileLeaseReserve+lastMileSlack+time.Second {
+		t.Errorf("the run took %s: its lease end outlasted the %s reserve", el, lastMileLeaseReserve)
+	}
+	if r.Outcome != idle.AccountWideHeld || !errors.Is(r.Err, context.DeadlineExceeded) {
+		t.Errorf("%+v", r)
 	}
 }

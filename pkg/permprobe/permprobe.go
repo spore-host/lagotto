@@ -7,8 +7,9 @@
 // A probe sends the deleter's own calls, each on a resource that cannot
 // exist: a name made by permission.ProbeName with the real resource's name as
 // its prefix, so that a grant on lagotto's names (lagotto-*) covers it as it
-// covers the real one. IAM authorizes a request before the service looks the
-// resource up, so "not found" means the call was allowed, and IAM's refusal
+// covers the real one. IAM and EventBridge Scheduler authorize a request
+// before they look the resource up, so their own "not found" (each Call
+// names the code it expects) means the call was allowed, and IAM's refusal
 // means it was not. Nothing is changed: there is nothing to change.
 //
 // What a probe cannot see: a grant on the exact names only, or one
@@ -25,10 +26,22 @@ import (
 	"github.com/spore-host/libs/permission"
 )
 
+// The not-found codes of the services lagotto probes, each one that
+// authorizes a call before it looks the resource up (seen live, libs#79).
+const (
+	NotFoundIAM       = "NoSuchEntity"
+	NotFoundScheduler = "ResourceNotFoundException"
+)
+
 // Call is one call a deleter makes, sent on a probe name.
 type Call struct {
 	// Action names it in an error ("iam:DeleteRole").
 	Action string
+	// NotFound is the error code its service answers for a name that does
+	// not exist (NotFoundIAM, NotFoundScheduler): that answer, and only that
+	// one, means IAM allowed the call (permission.Classify). Another code,
+	// or none named, cannot be told.
+	NotFound string
 	// Read: a read or a list, which, allowed, may well succeed on a name
 	// that does not exist (an empty list). A write must come back not
 	// found: anything else means the probe cannot tell.
@@ -40,15 +53,15 @@ type Call struct {
 // Run sends calls in order and returns nil when every one was allowed; an
 // error wrapping permission.ErrDenied at the first IAM refused; and another
 // error at the first whose answer it cannot read (a throttle, a network
-// error, a write that did not come back not found). Every error means "do
-// not claim".
+// error, a write that did not come back with its NotFound). Every error
+// means "do not claim".
 func Run(calls ...Call) error {
 	for _, c := range calls {
 		err := c.Do()
 		if err == nil && c.Read {
 			continue
 		}
-		if cerr := permission.Classify(err); cerr != nil {
+		if cerr := permission.Classify(err, c.NotFound); cerr != nil {
 			return fmt.Errorf("%s: %w", c.Action, cerr)
 		}
 	}

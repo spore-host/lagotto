@@ -120,11 +120,17 @@ func (d *Deployer) CanDeleteScheduleGroup(ctx context.Context, name string) erro
 	}
 	group := aws.String(permprobe.Name(name, maxScheduleGroupName))
 	return permprobe.Run(
-		permprobe.Call{Action: "scheduler:ListSchedules", Read: true, Do: func() error {
+		permprobe.Call{Action: "scheduler:ListSchedules", Read: true, NotFound: permprobe.NotFoundScheduler, Do: func() error {
 			_, err := d.sched.ListSchedules(ctx, &scheduler.ListSchedulesInput{GroupName: group, MaxResults: aws.Int32(1)})
 			return err
 		}},
-		permprobe.Call{Action: "scheduler:DeleteScheduleGroup", Do: func() error {
+		// The real DeleteScheduleGroup, not a cheaper call: it is also
+		// authorized as scheduler:DeleteSchedule on the group's schedules
+		// (it deletes them with it; seen live, libs#79), and only the real
+		// call is refused when a caller has DeleteScheduleGroup but not
+		// that. Do not replace it with a probe of DeleteScheduleGroup's
+		// own action alone.
+		permprobe.Call{Action: "scheduler:DeleteScheduleGroup", NotFound: permprobe.NotFoundScheduler, Do: func() error {
 			_, err := d.sched.DeleteScheduleGroup(ctx, &scheduler.DeleteScheduleGroupInput{Name: group})
 			return err
 		}},

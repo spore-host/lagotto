@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go"
 	fp "github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/permission"
+	"github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/lagotto/pkg/inventory"
 	"github.com/spore-host/lagotto/pkg/inventory/inventorytest"
@@ -242,4 +246,331 @@ func TestAccountWideRemovesTeardownGroups(t *testing.T) {
 	if !lagottoLeft(&inventory.Region{Groups: []inventory.Item{{Name: runtimeiam.TeardownScheduleGroup}, {Name: "lagotto"}}}) {
 		t.Error("the lagotto schedule group does not count as left")
 	}
+}
+
+// TestAccountWideFinishCheckBeforeTheGrace (lagotto#383 review): the grace's
+// start is a write (the global item made IDLE, and the control region's
+// table with it), so with FinishCheck it waits for the same checks a claim
+// does, bar the time: a caller who could never end the teardown records
+// nothing, and makes no table. No table yet is no reason: the write makes
+// it.
+func TestAccountWideFinishCheckBeforeTheGrace(t *testing.T) {
+	newGraceWorld := func(t *testing.T) *finishWorld {
+		return &finishWorld{awWorld: newAWWorld(t), deny: map[string]error{}}
+	}
+	t.Run("a delete it may not make: nothing recorded, no table", func(t *testing.T) {
+		w := newGraceWorld(t)
+		w.deny["role "+runtimeiam.SchedulerInvokeRoleName] = denied("iam:DeleteRole")
+		r := w.reap(context.Background())
+		if r.Outcome != AccountWideCannotFinish || !strings.HasPrefix(r.Why, "nothing recorded: ") || !strings.Contains(r.Why, "may not delete AWS::IAM::Role") {
+			t.Errorf("%+v\n%s", r, w.log())
+		}
+		if _, ok := w.global(); ok || w.writes() != 0 || w.tables[region].Calls("CreateTable") != 0 {
+			t.Errorf("recorded: global %v, %d writes", ok, w.writes())
+		}
+	})
+	t.Run("everything allowed, no table yet: recorded, the table made", func(t *testing.T) {
+		w := newGraceWorld(t)
+		r := w.reap(context.Background())
+		if r.Outcome != AccountWideWaiting || r.Why != "the global scope's grace starts now" {
+			t.Fatalf("%+v\n%s", r, w.log())
+		}
+		if g, ok := w.global(); !ok || g.State != lifecycle.StateIdle || g.Lease != nil {
+			t.Errorf("global %+v, %v", g, ok)
+		}
+		if len(w.probed) != len(allAccountWide) || len(w.ev.list()) != 0 {
+			t.Errorf("probed %v, deleted %v", w.probed, w.ev.list())
+		}
+	})
+	t.Run("a table there whose writes are refused: nothing recorded", func(t *testing.T) {
+		w := newGraceWorld(t)
+		if err := w.client("spawn").MarkActive(context.Background(), tags.ToolSpawn, lifecycle.ScopeGlobal); err != nil {
+			t.Fatal(err)
+		}
+		keys := w.tables[region].Keys(lifecycle.TableName)
+		w.tables[region].Err = func(op string, _ any) error {
+			if op == "UpdateItem" {
+				return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "denied"}
+			}
+			return nil
+		}
+		r := w.reap(context.Background())
+		if r.Outcome != AccountWideCannotFinish || !strings.Contains(r.Why, "nothing recorded: may not write lagotto's global lifecycle item") {
+			t.Errorf("%+v", r)
+		}
+		// The probes are writes that change nothing.
+		if _, ok := w.global(); ok || !reflect.DeepEqual(w.tables[region].Keys(lifecycle.TableName), keys) {
+			t.Errorf("recorded: global %v, items %v", ok, w.tables[region].Keys(lifecycle.TableName))
+		}
+	})
+	t.Run("report mode and an explicit teardown are unchanged", func(t *testing.T) {
+		w := newGraceWorld(t)
+		w.deny["policy"] = denied("iam:DeletePolicy")
+		cfg := w.cfg(true, DefaultGrace) // no FinishCheck
+		if r := TearDownAccountWide(context.Background(), cfg, w.deps()); r.Outcome != AccountWideWaiting || len(w.probed) != 0 {
+			t.Errorf("%+v, probed %v", r, w.probed)
+		}
+	})
+}
+
+// TestAccountWideFinishCheckWritesNothingFirst (lagotto#383 review, mutant
+// L-l): past the grace, an ACTIVE global item (a creator's mark long over)
+// is recorded IDLE only after the check: one that refuses leaves it ACTIVE.
+func TestAccountWideFinishCheckWritesNothingFirst(t *testing.T) {
+	w := activeGlobalWorld(t)
+	before := w.globalRaw()
+	w.deny["policy"] = denied("iam:DeletePolicy")
+	r := w.reap(context.Background())
+	if r.Outcome != AccountWideCannotFinish || !strings.HasPrefix(r.Why, "nothing claimed: ") {
+		t.Fatalf("%+v\n%s", r, w.log())
+	}
+	if after := w.globalRaw(); !reflect.DeepEqual(after, before) {
+		t.Errorf("the global item was written before the check:\n before %s\n after  %s", before, after)
+	}
+}
+
+// TestAccountWideFalsePositiveSuspends (item 9): a delete its probe allowed
+// but IAM then refuses (a Deny on the exact name) deletes nothing, and
+// suspends the lease: the grace is kept, not restarted by a Release.
+func TestAccountWideFalsePositiveSuspends(t *testing.T) {
+	w := newFinishWorld(t)
+	g0, _ := w.global()
+	w.src.SetAccount(inventory.Account{Policy: inventorytest.Account(acct).Policy})
+	w.acct.fail["policy"] = errors.New("AccessDenied: explicit deny on policy/lagotto/lagotto-cli-user")
+	r := w.reap(context.Background())
+	if r.Outcome != AccountWideFailed || !strings.Contains(r.Why, "nothing was deleted, and the global lease was suspended") {
+		t.Fatalf("%+v\n%s", r, w.log())
+	}
+	g, _ := w.global()
+	if g.Lease != nil || g.State != lifecycle.StateIdle || !g.Incomplete || !g.IdleSince.Equal(g0.IdleSince) {
+		t.Errorf("global %+v; want IDLE, incomplete, no lease, idle since %s", g, g0.IdleSince)
+	}
+}
+
+// TestAccountWideRoomRightBeforeTheClaim (item 11): the time is checked
+// again after the probes, and right before the claim: probes that take the
+// room leave nothing claimed. The room counts a re-check of every region
+// before each delete (item 10).
+func TestAccountWideRoomRightBeforeTheClaim(t *testing.T) {
+	t.Run("probes that take the room", func(t *testing.T) {
+		w := activeGlobalWorld(t)
+		d := w.deps()
+		prober := d.Deleters.Account.(awProber)
+		d.Deleters.Account = slowProber{awProber: prober, each: 300 * time.Millisecond}
+		cfg := w.cfg(true, DefaultGrace)
+		cfg.FinishCheck = true
+		ctx, cancel := context.WithTimeout(context.Background(), accountWideLeaseRoom+time.Second)
+		defer cancel()
+		before := w.globalRaw()
+		r := TearDownAccountWide(ctx, cfg, d)
+		if r.Outcome != AccountWideCannotFinish || !strings.Contains(r.Why, "left before the deadline") {
+			t.Errorf("%+v", r)
+		}
+		if len(w.ev.list()) != 0 || !reflect.DeepEqual(w.globalRaw(), before) {
+			t.Errorf("deleted %v, or the global item was written", w.ev.list())
+		}
+	})
+	t.Run("an idle record that takes the room", func(t *testing.T) {
+		w := activeGlobalWorld(t)
+		d := w.deps()
+		w.tables[region].Err = func(op string, in any) error {
+			if tx, ok := in.(*dynamodb.TransactWriteItemsInput); ok && !probeTx(tx) {
+				time.Sleep(1500 * time.Millisecond) // the idle record: SetIdleIfUnchanged
+			}
+			return nil
+		}
+		cfg := w.cfg(true, DefaultGrace)
+		cfg.FinishCheck = true
+		ctx, cancel := context.WithTimeout(context.Background(), accountWideLeaseRoom+time.Second)
+		defer cancel()
+		r := TearDownAccountWide(ctx, cfg, d)
+		if r.Outcome != AccountWideCannotFinish || !strings.Contains(r.Why, "left before the deadline") || len(w.ev.list()) != 0 {
+			t.Errorf("%+v, deleted %v", r, w.ev.list())
+		}
+		if g, _ := w.global(); g.Lease != nil {
+			t.Errorf("claimed: %+v", g)
+		}
+	})
+	t.Run("the per-delete re-checks are counted", func(t *testing.T) {
+		w := newFinishWorld(t)
+		d := w.deps()
+		// Every region read under the lease, before each of the deletes,
+		// takes 100 ms: the deletes' re-checks need more than the room.
+		d.Source = slowSource{Source: w.src, each: 100 * time.Millisecond}
+		cfg := w.cfg(true, DefaultGrace)
+		cfg.FinishCheck = true
+		ctx, cancel := context.WithTimeout(context.Background(), accountWideLeaseRoom+800*time.Millisecond)
+		defer cancel()
+		r := TearDownAccountWide(ctx, cfg, d)
+		if r.Outcome != AccountWideCannotFinish || !strings.Contains(r.Why, "left before the deadline") || len(w.ev.list()) != 0 {
+			t.Errorf("%+v, deleted %v", r, w.ev.list())
+		}
+	})
+}
+
+// activeGlobalWorld is a finishWorld whose global item is ACTIVE, from a
+// creator whose mark ended past the grace: a run past the grace records it
+// IDLE before it claims, so a write made before the checks shows.
+func activeGlobalWorld(t *testing.T) *finishWorld {
+	w := &finishWorld{awWorld: newAWWorld(t), deny: map[string]error{}}
+	w.advance(-(DefaultGrace + CreatorMarkBound + time.Hour))
+	if err := MarkActive(context.Background(), w.client("an old deploy"), lifecycle.ScopeGlobal, "deploy"); err != nil {
+		t.Fatal(err)
+	}
+	w.advance(DefaultGrace + CreatorMarkBound + time.Hour)
+	if g, _ := w.global(); g.State != lifecycle.StateActive {
+		t.Fatalf("setup: %+v", g)
+	}
+	return w
+}
+
+// probeTx reports whether tx is a permission probe (lifecycle
+// ProbeTeardown): a condition no item meets.
+func probeTx(tx *dynamodb.TransactWriteItemsInput) bool {
+	for _, it := range tx.TransactItems {
+		if it.ConditionCheck != nil && strings.Contains(aws.ToString(it.ConditionCheck.ConditionExpression), "attribute_not_exists(#pk)") &&
+			strings.Contains(aws.ToString(it.ConditionCheck.ConditionExpression), "attribute_exists(#pk)") {
+			return true
+		}
+	}
+	return false
+}
+
+// slowProber is awProber whose every probe takes each.
+type slowProber struct {
+	awProber
+	each time.Duration
+}
+
+func (p slowProber) CanDeleteRole(ctx context.Context, n string) error {
+	time.Sleep(p.each)
+	return p.awProber.CanDeleteRole(ctx, n)
+}
+
+func (p slowProber) CanDeleteInstanceProfile(ctx context.Context, n string) error {
+	time.Sleep(p.each)
+	return p.awProber.CanDeleteInstanceProfile(ctx, n)
+}
+
+func (p slowProber) CanDeletePolicy(ctx context.Context) error {
+	time.Sleep(p.each)
+	return p.awProber.CanDeletePolicy(ctx)
+}
+
+// slowSource is a Source whose regions' poller reads each take each.
+type slowSource struct {
+	inventory.Source
+	each time.Duration
+}
+
+func (s slowSource) Region(r string) inventory.RegionSource {
+	return slowRegion{RegionSource: s.Source.Region(r), each: s.each}
+}
+
+type slowRegion struct {
+	inventory.RegionSource
+	each time.Duration
+}
+
+func (r slowRegion) Poller(ctx context.Context) (*inventory.Item, string, error) {
+	time.Sleep(r.each)
+	return r.RegionSource.Poller(ctx)
+}
+
+// TestAccountWideLeaseEnd (item 10): with LeaseEnd, a lease end that has to
+// be tried again pauses LeaseEnd/8 between tries, and one that never
+// answers gives up within LeaseEnd, so it fits the time the last mile's
+// hook waits.
+func TestAccountWideLeaseEnd(t *testing.T) {
+	// A run whose only delete fails (it suspends), with the suspend
+	// throttled twice.
+	setup := func(t *testing.T) (*awWorld, AccountWideConfig) {
+		w := newAWWorld(t)
+		w.src.SetAccount(inventory.Account{Policy: inventorytest.Account(acct).Policy})
+		w.acct.fail["policy"] = errors.New("DeleteConflict")
+		return w, w.cfg(true, 0)
+	}
+	t.Run("retries pause LeaseEnd/8", func(t *testing.T) {
+		w, cfg := setup(t)
+		var mu sync.Mutex
+		var pauses []time.Duration
+		cfg.Sleep = func(_ context.Context, d time.Duration) error {
+			mu.Lock()
+			pauses = append(pauses, d)
+			mu.Unlock()
+			return nil
+		}
+		cfg.LeaseEnd = 2 * time.Second
+		fails := 0
+		armed := false
+		w.acct.before = func(string) { mu.Lock(); armed = true; mu.Unlock() }
+		w.tables[region].Err = func(op string, in any) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if u, ok := in.(*dynamodb.UpdateItemInput); armed && ok && strings.Contains(aws.ToString(u.UpdateExpression), "#incomplete = :true") && fails < 2 {
+				fails++
+				return &smithy.GenericAPIError{Code: "ThrottlingException", Message: "slow down"}
+			}
+			return nil
+		}
+		r := TearDownAccountWide(context.Background(), cfg, w.deps())
+		mu.Lock()
+		failed := fails
+		mu.Unlock()
+		if g, _ := w.global(); failed != 2 || g.Lease != nil || !g.Incomplete {
+			t.Fatalf("suspend failed %d times; global %+v; %+v", failed, g, r)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		short := 0
+		for _, p := range pauses {
+			if p == cfg.LeaseEnd/8 {
+				short++
+			}
+			if p > time.Second {
+				t.Errorf("a pause of %s", p)
+			}
+		}
+		if short < 2 {
+			t.Errorf("pauses %v: want the suspend's two at LeaseEnd/8", pauses)
+		}
+	})
+	t.Run("a lease end that never answers gives up within LeaseEnd", func(t *testing.T) {
+		w, cfg := setup(t)
+		cfg.LeaseEnd = 300 * time.Millisecond
+		cfg.Sleep = sleep
+		var mu sync.Mutex
+		armed, cut := false, false
+		w.acct.before = func(string) { mu.Lock(); armed = true; mu.Unlock() }
+		// The suspend's UpdateItem waits for its context, and then fails as
+		// the SDK's would: nothing written.
+		w.tables[region].Hook = func(hctx context.Context, op string) {
+			mu.Lock()
+			a := armed
+			mu.Unlock()
+			if a && op == "UpdateItem" {
+				<-hctx.Done()
+				mu.Lock()
+				cut = true
+				mu.Unlock()
+			}
+		}
+		w.tables[region].Err = func(op string, _ any) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if cut && op == "UpdateItem" {
+				cut = false
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+		start := time.Now()
+		r := TearDownAccountWide(context.Background(), cfg, w.deps())
+		if el := time.Since(start); el > cfg.LeaseEnd+500*time.Millisecond {
+			t.Errorf("the lease end took %s with a LeaseEnd of %s", el, cfg.LeaseEnd)
+		}
+		if !strings.Contains(w.log(), "left held (the suspend failed") {
+			t.Errorf("%+v\n%s", r, w.log())
+		}
+	})
 }

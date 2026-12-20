@@ -632,15 +632,17 @@ func TestAccountWideFailureSuspends(t *testing.T) {
 		t.Errorf("the creator left the resume: %+v", g)
 	}
 
-	// The only delete failing: nothing went, the lease is given back.
+	// The only delete failing: nothing went, and the lease is suspended
+	// all the same (lagotto#383 review): a refused delete is not activity,
+	// so the item stays IDLE, its grace kept, and the next run resumes it.
 	w = newAWWorld(t)
 	w.src.SetAccount(inventory.Account{Policy: inventorytest.Account(acct).Policy})
 	w.acct.fail["policy"] = errors.New("AccessDenied")
-	if r := w.run(true, 0); r.Outcome != AccountWideFailed || !strings.Contains(r.Why, "nothing was deleted") {
+	if r := w.run(true, 0); r.Outcome != AccountWideFailed || !strings.Contains(r.Why, "nothing was deleted, and the global lease was suspended") {
 		t.Fatalf("%+v", r)
 	}
-	if g, _ := w.global(); g.Lease != nil || g.Incomplete {
-		t.Errorf("global %+v", g)
+	if g, _ := w.global(); g.Lease != nil || !g.Incomplete || g.State != lifecycle.StateIdle {
+		t.Errorf("global %+v; want IDLE, incomplete, no lease", g)
 	}
 }
 

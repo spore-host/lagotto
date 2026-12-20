@@ -26,17 +26,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It never tears down a region, which is its poller's, or takes over the
   global scope's teardown.
 - **The last mile claims nothing it cannot finish.** Before the account-wide
-  teardown takes the global lease, it checks, with the caller's own
-  credentials and changing nothing, that each of the following would be
-  allowed:
+  teardown writes anything (the global scope's grace started, or its lease
+  taken), it checks, with the caller's own credentials and changing nothing,
+  that each of the following would be allowed:
   - every delete in its plan;
   - every write to the lifecycle items it would finish.
 
-  Each check makes the real call on a name that cannot exist, or under a
-  condition that cannot hold. A refusal, an answer it cannot read, or too
-  little time left gives outcome `cannot-finish`, and nothing is claimed or
-  deleted. The probes use the same actions the deletes do, so no new IAM
-  action is needed. A refused probe shows in CloudTrail as a denied call.
+  Before it takes the lease it also checks the time left: for a second
+  footprint read, the deletes, a re-check of every region before each delete
+  (timed once, read-only), and the lease's end; checked before the probes,
+  after them, and right before the claim. Each check makes the real call on
+  a name that cannot exist, or under a condition that cannot hold, and
+  counts only that service's own not-found (`NoSuchEntity` for IAM,
+  `ResourceNotFoundException` for EventBridge Scheduler) as allowed. A
+  refusal, an answer it cannot read, or too little time left gives outcome
+  `cannot-finish`, and nothing is recorded, claimed or deleted. The probes
+  use the same actions the deletes do, so no new IAM action is needed. A
+  refused probe shows in CloudTrail as a denied call.
+- **Each end of the global lease the last mile takes fits the time its hook
+  waits** (`AccountWideConfig.LeaseEnd`): at most `lastMileLeaseReserve`
+  (2 s), its retries included, which pause a quarter of a second instead of
+  a second. An explicit `lagotto teardown` keeps 30 s.
 
 ### Changed
 
@@ -48,8 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The last mile checks whether it is due through `lastmile.Due` from
   spore-host/libs, instead of parsing the state file itself. After a run its
   budget cut off, it backs off for an hour (`lastmile.DefaultRetryAfter`).
+- **An account-wide teardown that deleted nothing suspends its lease instead
+  of releasing it.** A delete that failed or was refused (a permission probe's
+  false positive), or a footprint it could not read under the lease, is not
+  activity: the global item stays IDLE with its grace kept, and the next run
+  resumes it, instead of the grace starting over.
+- `docs/reference/cli-iam-actions.md`: `scheduler:DeleteScheduleGroup` also
+  needs `scheduler:DeleteSchedule` on the group's schedules
+  (`schedule/<group>*`), because it deletes them with it (seen live,
+  spore-host/libs#79). The IAM inventory now implies it wherever the group
+  delete is reachable.
 - Requires spore-host/libs at the pseudo-version of spore-host/libs#106
-  (`v0.60.1-0.20261220070634-fba1868c1d41`), until that PR is released.
+  (`v0.60.1-0.20261220081451-f8da3ded6429`), until that PR is released.
 
 ## [0.78.0] - 2026-12-19
 

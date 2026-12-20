@@ -22,6 +22,10 @@ How to read it:
   `ec2:RunInstances` also needs `ec2:CreateTags` (tags) and `iam:PassRole`
   (an instance profile), `scheduler:CreateSchedule` needs `iam:PassRole` on the
   role the schedule assumes (`lagotto-capacity-poller-scheduler-invoke`), and so on.
+  `scheduler:DeleteScheduleGroup` also needs `scheduler:DeleteSchedule` on the
+  group's schedules, because it deletes them with it: grant it on
+  `schedule/<group>*` (`schedule/lagotto-teardown*` for the teardown jobs' group)
+  as well as the group itself (`schedule-group/<group>*`).
 - **It names actions, not resources.** Grant `iam:PassRole` on the specific
   roles, not on `*`.
 - `sts:GetCallerIdentity` needs no permission and is omitted.

@@ -162,7 +162,8 @@ func checkAccountWide(ctx context.Context, cfg aws.Config, account, region strin
 // With reap (lastMileReapEnabled and the mode) it removes them, with a
 // lifecycle client of its own (its owner unique to the run) and lagotto's
 // deleters, claiming nothing it cannot finish (FinishCheck, libs#79), and it
-// stops its deletes lastMileLeaseReserve before the deadline, so that a run
+// stops its deletes lastMileLeaseReserve before the deadline, and bounds each
+// lease end, its retries included, to that reserve (LeaseEnd), so that a run
 // the deadline cuts off still gives the global lease back before the hook
 // stops waiting.
 func lastMileAccountWide(ctx context.Context, reap bool, cfg aws.Config, account string, regions []string,
@@ -177,7 +178,10 @@ func lastMileAccountWide(ctx context.Context, reap bool, cfg aws.Config, account
 			logf("lastmile: account-wide skipped: %v", err)
 			return idle.AccountWideResult{Outcome: idle.AccountWideFailed, Why: "no lifecycle client", Err: err}
 		}
-		acfg.Reap, acfg.Owner, acfg.FinishCheck = true, owner, true
+		// Each lease end, its retries included, gets at most the reserve:
+		// it starts no later than the reserve before the deadline, and so
+		// ends before the hook stops waiting (lastMileSlack after it).
+		acfg.Reap, acfg.Owner, acfg.FinishCheck, acfg.LeaseEnd = true, owner, true, lastMileLeaseReserve
 		deps = idle.AccountWideDeps{Lifecycle: c, Regions: regions, Gather: live.factsOf,
 			Source: accountWideSource(cfg, account), Deleters: lastMileDeleters(cfg, account)}
 		if deadline, ok := ctx.Deadline(); ok {

@@ -275,6 +275,10 @@ func renderCLIIAMInventory(every map[string]bool, byCommand map[string]map[strin
 		"  `ec2:RunInstances` also needs `ec2:CreateTags` (tags) and `iam:PassRole`\n" +
 		"  (an instance profile), `scheduler:CreateSchedule` needs `iam:PassRole` on the\n" +
 		"  role the schedule assumes (`lagotto-capacity-poller-scheduler-invoke`), and so on.\n" +
+		"  `scheduler:DeleteScheduleGroup` also needs `scheduler:DeleteSchedule` on the\n" +
+		"  group's schedules, because it deletes them with it: grant it on\n" +
+		"  `schedule/<group>*` (`schedule/lagotto-teardown*` for the teardown jobs' group)\n" +
+		"  as well as the group itself (`schedule-group/<group>*`).\n" +
 		"- **It names actions, not resources.** Grant `iam:PassRole` on the specific\n" +
 		"  roles, not on `*`.\n" +
 		"- `sts:GetCallerIdentity` needs no permission and is omitted.\n\n" +

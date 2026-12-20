@@ -127,6 +127,11 @@ var (
 	lastMileDeleters = func(cfg aws.Config, account string) inventory.Deleters { return newTeardownDeleters(cfg, account) }
 )
 
+// lastMileInFlight counts the last mile's runs still going, the one the hook
+// stopped waiting for included: the process exits under it, but a test waits
+// it out before its seams change under it.
+var lastMileInFlight sync.WaitGroup
+
 // lastMileSlack is how much longer than its budget the hook waits before it
 // stops waiting.
 const lastMileSlack = 250 * time.Millisecond
@@ -137,9 +142,11 @@ const lastMileSlack = 250 * time.Millisecond
 const lastMileReserve = 3
 
 // lastMileLeaseReserve is the end of the budget the account-wide teardown's
-// deletes leave to its lease's end (Release or Suspend), so that a run its
-// deadline cuts off gives the global lease back before the hook stops
-// waiting for it, and the process exits.
+// deletes leave to its lease's end (Release or Suspend), and the most each
+// lease end may take, its retries included (AccountWideConfig.LeaseEnd), so
+// that a run its deadline cuts off gives the global lease back before the
+// hook stops waiting for it (lastMileSlack after the deadline), and the
+// process exits.
 const lastMileLeaseReserve = 2 * time.Second
 
 // errLastMileReportOnly is what the last mile's lifecycle client and Deleter
@@ -183,7 +190,9 @@ func runLastMile(cmd *cobra.Command) {
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	done := make(chan struct{})
+	lastMileInFlight.Add(1)
 	go func() {
+		defer lastMileInFlight.Done()
 		defer close(done)
 		defer func() {
 			if p := recover(); p != nil {
