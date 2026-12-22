@@ -309,6 +309,14 @@ func (s *Spawner) buildCallerIAMProfile(ctx context.Context, file *SpawnConfigFi
 	if file.IAMRole == "" && len(file.IAMPolicies) == 0 && file.IAMPolicyFile == "" && file.IAMPolicyDocument == "" {
 		return "", nil
 	}
+	// spawn's library refuses only spored* and nested-spawn names; its CLI
+	// also refuses spawn-instance-*, the shared roles its own launches use.
+	// A watch is held to the CLI's rule (lagotto#385).
+	if file.IAMRole != "" {
+		if err := spawnaws.CheckCallerRoleName("watch iam_role", file.IAMRole); err != nil {
+			return "", err
+		}
+	}
 	if s.client == nil {
 		// Unit tests exercise buildSnipeConfig/LaunchScheduled with a fake provision
 		// and no real AWS client; skip IAM setup exactly as the pre-#129 iam_policy

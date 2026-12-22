@@ -174,7 +174,8 @@ func TestSageMakerRolesRoundTrip(t *testing.T) {
 // TestReservedInstanceRolesRefused: spawn's shared role, its nested-spawn
 // roles and lagotto's own roles can never be authorized.
 func TestReservedInstanceRolesRefused(t *testing.T) {
-	for _, name := range []string{"spored-instance-role", "Spored-Custom", "lagotto-capacity-poller-role", InstanceRoleName} {
+	for _, name := range []string{"spored-instance-role", "Spored-Custom", "lagotto-capacity-poller-role", InstanceRoleName,
+		"spawn-instance-0123abcd", "Spawn-Instance-0123abcd", "spawn-instance-nested-0123abcd"} {
 		if ValidateInstanceRoleName(name) == nil {
 			t.Errorf("ValidateInstanceRoleName(%q) accepted a reserved role", name)
 		}

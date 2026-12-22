@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	spawnaws "github.com/spore-host/spawn/pkg/aws"
+	"github.com/spore-host/spawn/pkg/instancerole"
 )
 
 // DefaultInstanceRoleName is the IAM role, and the identically-named instance
@@ -40,6 +41,9 @@ var instanceRoleNamePattern = regexp.MustCompile(`^[A-Za-z0-9+=,.@_-]{1,64}$`)
 //     every bare `spawn launch` in the account and rewritten by each one.
 //   - spawn's nested-spawn roles, which let an instance launch instances;
 //     spawn creates them only through its own audited path.
+//   - spawn's spawn-instance-* roles (lagotto#385): shared per policy set by
+//     spawn's own launches, which rewrite their grants, and whose instance
+//     profiles spawn's reaper deletes once idle.
 //   - lagotto's own poller and scheduler roles.
 //
 // [DefaultInstanceRoleName] is not reserved here; it is simply not something a
@@ -51,6 +55,9 @@ func ReservedInstanceRole(name string) string {
 		return "it is spawn's shared default instance role (spored*), which every 'spawn launch' in the account uses"
 	case spawnaws.IsNestedSpawnRole(strings.TrimSpace(name)):
 		return "it is a spawn nested-spawn role, which lets an instance launch instances"
+	case strings.HasPrefix(n, strings.ToLower(instancerole.NamePrefix)):
+		return "it is one of spawn's shared " + instancerole.NamePrefix + "* roles: spawn's own launches rewrite its grants, " +
+			"and spawn's reaper deletes its instance profile once idle; name a role for this workload alone"
 	case strings.HasPrefix(n, "lagotto-capacity-poller"):
 		return "it is one of lagotto's own poller roles"
 	}
