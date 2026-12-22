@@ -265,25 +265,27 @@ type spawnProfileSetup struct{ cfg aws.Config }
 //     an administrator's role, nor to a profile lagotto did not create or that
 //     carries another tool's ownership tags.
 //
-// spawn's library also adds the spore-host:* keys of Tags it lacks to a role
-// or profile it finds (spawn#1652), an administrator's included, and sets its
-// boundary on a found role, replacing one the administrator set. lagotto
-// cannot ask it not to: TestSetup_NeverClaimsAFoundProfile,
+// An administrator's role (one authorized with --instance-role, not
+// lagotto-instance-role) is passed as spawn's AdministratorRole (spawn#1780,
+// v0.182.0): spawn writes only its spored baseline and SSM onto it, and sets
+// no boundary and no tags, on the role or its profile. lagotto's own role gets
+// spawn's boundary, and spawn's tag convergence only when it already carries
+// spore.host's tags. TestSetup_NeverClaimsAFoundProfile,
 // TestSetup_BackfillsTagsOntoWhatAnOlderLagottoCreated and
-// TestSetup_LeavesAnAdministratorsBoundary hold lagotto#341 and fail until
-// spawn can (#387).
+// TestSetup_LeavesAnAdministratorsBoundary hold lagotto#341 (#387).
 func (p spawnProfileSetup) EnsureInstanceProfile(ctx context.Context, roleName string) error {
 	client := iam.NewFromConfig(p.cfg)
 	if _, err := runtimeiam.CreateInstanceProfile(ctx, client, roleName, setupStamp); err != nil {
 		return err
 	}
-	if _, err := spawnaws.NewClientFromConfig(p.cfg).CreateOrGetInstanceProfile(ctx, spawnaws.IAMRoleConfig{
-		RoleName: roleName,
-		// Meant for a role spawn creates (lagotto's own); the profile exists
-		// by now, so spawn does not create it. See above for what spawn
-		// v0.181.0 also does with them.
-		Tags: runtimeiam.InstanceProfileTags(setupStamp),
-	}); err != nil {
+	admin := roleName != runtimeiam.InstanceRoleName
+	cfg := spawnaws.IAMRoleConfig{RoleName: roleName, AdministratorRole: admin}
+	if !admin {
+		// lagotto's own role, which spawn may create; the profile exists by
+		// now, so spawn does not create it.
+		cfg.Tags = runtimeiam.InstanceProfileTags(setupStamp)
+	}
+	if _, err := spawnaws.NewClientFromConfig(p.cfg).CreateOrGetInstanceProfile(ctx, cfg); err != nil {
 		return err
 	}
 	return runtimeiam.EnsureInstanceRoleTags(ctx, client, roleName, setupStamp)

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Built on spawn v0.181.0 and substrate v0.137.0** (#387), with the AWS SDK,
+- **Built on spawn v0.182.0 and substrate v0.137.0** (#387), with the AWS SDK,
   truffle v0.64.1, pflag and x/tools updates Dependabot #359 proposed. Run
   `lagotto setup` again after upgrading: the poller's runtime policy gains
   read-only grants the new launch path needs (below).
@@ -30,10 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list it, and `lagotto teardown` never deletes it. The same goes for spawn's
   `spore-host/spored-*` policies, which spawn now attaches to an instance
   role in place of the inline `spored-baseline-policy`.
+- **An administrator's role authorized with `--instance-role` keeps its own
+  permissions boundary and tags** (#387, spawn#1780). `lagotto setup` passes
+  it to spawn as an administrator's role, so spawn writes only its spored
+  baseline and SSM onto it and its profile. It sets no boundary there,
+  replaces none, and adds no tags, which keeps #341. Only
+  `lagotto-instance-role`, lagotto's own, gets spawn's boundary.
 
 ### Fixed
 
-- **The poller still makes no IAM write on spawn v0.181.0** (#387). spawn's
+- **The poller still makes no IAM write on spawn v0.182.0** (#387). spawn's
   launcher sets up IAM itself (the `spored-instance-role`, its grants and the
   account's permissions boundary) only for a launch that names no instance
   profile, and every launch lagotto makes names one that `lagotto setup`

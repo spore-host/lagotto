@@ -28,7 +28,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	github.com/spore-host/libs v0.61.0
-	github.com/spore-host/spawn v0.181.0
+	github.com/spore-host/spawn v0.182.0
 	github.com/spore-host/truffle v0.64.1
 	golang.org/x/tools v0.54.0
 	gopkg.in/yaml.v3 v3.0.1
