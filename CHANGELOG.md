@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refused command no longer prints the usage block** (#386). An error a
+  command returns, such as `teardown --iam-roles` refusing while a one-shot
+  job is pending, is a finding, not a usage error, so the help text no longer
+  buries it. A bad flag or argument still prints the usage.
 - **The poller still makes no IAM write on spawn v0.182.0** (#387). spawn's
   launcher sets up IAM itself (the `spored-instance-role`, its grants and the
   account's permissions boundary) only for a launch that names no instance

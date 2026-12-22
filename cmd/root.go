@@ -77,6 +77,12 @@ func init() {
 	rootCmd.SilenceErrors = true
 
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		// Flags and arguments have parsed and validated by now (cobra prints
+		// the usage for those errors itself, before this hook). Anything a
+		// command returns from here on is a finding or a refusal, not a usage
+		// error, so it is not followed by the help text (#386: a refused
+		// teardown --iam-roles buried its one line under the flags block).
+		cmd.SilenceUsage = true
 		ensureI18nInitialized()
 		// Record shared-config flag values for pkg/awscfg (flag > env > file > default).
 		awscfg.SetFlags(sharedProfile, sharedRegion)
@@ -85,7 +91,6 @@ func init() {
 		// before doing anything else (#179). A refusal is not a usage error, so
 		// don't follow it with the help text.
 		if err := runAccountGuard(); err != nil {
-			cmd.SilenceUsage = true
 			return err
 		}
 		return nil
