@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A watch, or `setup --instance-role`, can no longer name one of spawn's
+  shared `spawn-instance-*` roles** (#385). spawn's own launches rewrite
+  those roles' grants, and spawn's reaper deletes their instance profiles once
+  idle, so a watch that used one would write its policies onto a shared role
+  and later lose its profile. The check ignores case, as IAM does. The
+  library launch path (`Spawner.Snipe`) is held to spawn's CLI rule too
+  (`CheckCallerRoleName`).
+
 ## [0.80.0] - 2026-12-22
 
 ### Changed

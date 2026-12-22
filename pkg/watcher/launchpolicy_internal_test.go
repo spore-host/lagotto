@@ -151,3 +151,26 @@ func TestSageMakerSubmit_RefusesBadRole(t *testing.T) {
 		t.Fatalf("submit = %+v, %v; want a terminal refusal", out, err)
 	}
 }
+
+// TestSpawnInstanceRolesReserved (lagotto#385): spawn's shared spawn-instance-*
+// roles, in any case, are never a watch's iam_role, an administrator's
+// --instance-role, or the role the Snipe library path hands spawn.
+func TestSpawnInstanceRolesReserved(t *testing.T) {
+	for _, name := range []string{"spawn-instance-0123abcd", "Spawn-Instance-0123abcd", "SPAWN-INSTANCE-x"} {
+		if ReservedInstanceRole(name) == "" {
+			t.Errorf("ReservedInstanceRole(%q) = \"\", want a reason", name)
+		}
+		if ValidateInstanceRoleReference(name) == nil {
+			t.Errorf("ValidateInstanceRoleReference(%q) accepted spawn's shared role", name)
+		}
+		s := &Spawner{}
+		if _, err := s.buildCallerIAMProfile(context.Background(), &SpawnConfigFile{IAMRole: name}); err == nil {
+			t.Errorf("buildCallerIAMProfile(%q) reached spawn's IAM setup", name)
+		}
+	}
+	for _, name := range []string{"my-workload-role", "spawninstance-ok"} {
+		if why := ReservedInstanceRole(name); why != "" {
+			t.Errorf("ReservedInstanceRole(%q) = %q, want it allowed", name, why)
+		}
+	}
+}
