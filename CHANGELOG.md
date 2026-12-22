@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.80.0] - 2026-12-22
+
 ### Changed
 
 - **Built on spawn v0.182.0 and substrate v0.137.0** (#387), with the AWS SDK,
@@ -3347,7 +3349,8 @@ Initial tagged release from the standalone `spore-host/lagotto` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/lagotto/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/lagotto/compare/v0.79.0...HEAD
+[Unreleased]: https://github.com/spore-host/lagotto/compare/v0.80.0...HEAD
+[0.80.0]: https://github.com/spore-host/lagotto/compare/v0.79.0...v0.80.0
 [0.79.0]: https://github.com/spore-host/lagotto/compare/v0.78.0...v0.79.0
 [0.78.0]: https://github.com/spore-host/lagotto/compare/v0.77.0...v0.78.0
 [0.77.0]: https://github.com/spore-host/lagotto/compare/v0.76.0...v0.77.0
