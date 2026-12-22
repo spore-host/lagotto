@@ -19,6 +19,7 @@ import (
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
+	substrate "github.com/scttfrdmn/substrate/emulator"
 
 	"github.com/spore-host/lagotto/pkg/pollcadence"
 	"github.com/spore-host/lagotto/pkg/testutil"
@@ -62,7 +63,7 @@ func TestStackState_NoSuchStack(t *testing.T) {
 // cutover `Deploy` no longer creates a stack, so the fixture is built with the
 // retained createOrUpdate — the reason that function is kept.
 func TestStackOutputs_ReadsDeployedStack(t *testing.T) {
-	d := substrateDeployer(t)
+	d := legacyStackDeployer(t)
 	ctx := context.Background()
 	createLegacyStack(t, d, "lagotto-outputs")
 
@@ -152,11 +153,11 @@ func TestUploadArtifact_Non200StatusPropagates(t *testing.T) {
 // end against a real wire protocol (not just in-package fakes) with zero real
 // AWS and zero launches.
 
-// substrateDeployer returns a Deployer against a fresh Substrate server, with the
-// release download stubbed and sleeps instant.
-func substrateDeployer(t *testing.T) *Deployer {
+// substrateDeployer returns a Deployer against a fresh Substrate server
+// started with opts, with the release download stubbed and sleeps instant.
+func substrateDeployer(t *testing.T, opts ...substrate.TestServerOption) *Deployer {
 	t.Helper()
-	env := testutil.SubstrateServer(t)
+	env := testutil.SubstrateServer(t, opts...)
 	d := New(env.AWSConfig)
 	d.httpGet = fakeHTTPGet(t)
 	d.sleep = func(time.Duration) {}
@@ -208,6 +209,18 @@ func (s snsTagQuirk) TagResource(ctx context.Context, in *sns.TagResourceInput, 
 
 // legacyStackVersion is the artifact version the legacy-stack fixture points at.
 const legacyStackVersion = "0.44.0"
+
+// legacyStackDeployer is substrateDeployer for a test that builds the legacy
+// stack (createLegacyStack): CloudFormation's strict mode off, so the shipped
+// template's AWS::Serverless::Function and AWS::Scheduler::Schedule, which
+// substrate does not emulate as stack resources, deploy as the stubs every
+// template's did before substrate v0.134.0 refused them (lagotto#387). The
+// tests read only the stack itself (existence, status, outputs) and what the
+// SDK path creates, never those two stack resources.
+func legacyStackDeployer(t *testing.T) *Deployer {
+	t.Helper()
+	return substrateDeployer(t, substrate.WithLenientCloudFormation())
+}
 
 // createLegacyStack builds a genuinely CloudFormation-created stack via the
 // retained createOrUpdate — the only offline way to produce one now that Deploy
@@ -431,7 +444,7 @@ func TestSubstrate_Teardown_RemovesAllThreeAndIsRepeatable(t *testing.T) {
 // processed DeletionPolicy: Retain at delete-stack, is deleted). When substrate
 // gains them, this should go back to asserting a successful detach.
 func TestSubstrate_MigrateFromStack_FailsClosed(t *testing.T) {
-	d := substrateDeployer(t)
+	d := legacyStackDeployer(t)
 	ctx := context.Background()
 
 	createLegacyStack(t, d, "lagotto")
@@ -470,7 +483,7 @@ func TestSubstrate_MigrateFromStack_FailsClosed(t *testing.T) {
 // TestSubstrate_LegacyStackState covers the automatic detection that drives the
 // warning: present-and-live before the migration, absent after.
 func TestSubstrate_LegacyStackState(t *testing.T) {
-	d := substrateDeployer(t)
+	d := legacyStackDeployer(t)
 	ctx := context.Background()
 
 	if exists, _, err := d.LegacyStackState(ctx, "lagotto"); err != nil || exists {

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,27 +26,50 @@ import (
 	"github.com/spore-host/lagotto/pkg/testutil"
 )
 
-// memIAM is an in-memory IAM for setup's create paths (#324): roles,
-// instance profiles and their tags, and the CLI-user managed policy. It
-// answers real SDK clients through testutil.AnswerFrom, so the tagtest
-// detector sees exactly what setup and spawn send.
+// memIAM is an in-memory IAM for setup's create paths (#324) and the
+// teardown paths that undo them: roles with their tags, permissions boundary,
+// inline and attached policies; instance profiles; and managed policies, the
+// CLI-user policy and spawn's own (#387). It answers real SDK clients through
+// testutil.AnswerFrom, so the tagtest detector sees exactly what setup and
+// spawn send.
 type memIAM struct {
 	roles    map[string]map[string]string // role -> tags
+	boundary map[string]string            // role -> permissions boundary ARN
 	profiles map[string]map[string]string // profile -> tags
 	inProf   map[string][]string          // profile -> roles
 	inline   map[string]string            // role/policy -> doc
-	policy   map[string]string            // CLI-user policy tags; nil = absent
-	policyV  string
+	attached map[string][]string          // role -> attached managed policy ARNs
+	// policy and policyV are the CLI-user policy (cliiam.PolicyARN): its tags,
+	// nil when it is absent, and its default document.
+	policy  map[string]string
+	policyV string
+	// managed are every other managed policy, by ARN: spawn's.
+	managed map[string]*memPolicy
+	// policyWrites logs every write naming a managed policy or a role's
+	// permissions boundary, as "Operation target".
+	policyWrites []string
 	// createProfileErr, when set, is CreateInstanceProfile's answer.
 	createProfileErr error
 }
 
+// memPolicy is one managed policy other than the CLI-user policy.
+type memPolicy struct {
+	path, name, doc string
+	tags            map[string]string
+}
+
+const memAccount = "123456789012"
+
 func newMemIAM() *memIAM {
-	return &memIAM{roles: map[string]map[string]string{}, profiles: map[string]map[string]string{},
-		inProf: map[string][]string{}, inline: map[string]string{}}
+	return &memIAM{roles: map[string]map[string]string{}, boundary: map[string]string{}, profiles: map[string]map[string]string{},
+		inProf: map[string][]string{}, inline: map[string]string{}, attached: map[string][]string{}, managed: map[string]*memPolicy{}}
 }
 
 func noEntity() error { return &iamtypes.NoSuchEntityException{Message: aws.String("not found")} }
+
+func deleteConflict(why string) error {
+	return &iamtypes.DeleteConflictException{Message: aws.String(why)}
+}
 
 func merge(dst map[string]string, ts []iamtypes.Tag) {
 	for k, v := range iamtags.ToMap(ts) {
@@ -51,19 +77,41 @@ func merge(dst map[string]string, ts []iamtypes.Tag) {
 	}
 }
 
+func (m *memIAM) logWrite(op, target string) { m.policyWrites = append(m.policyWrites, op+" "+target) }
+
+// isCLIPolicy reports whether arn is the CLI-user policy, which policy and
+// policyV hold.
+func isCLIPolicy(arn string) bool { return arn == cliiam.PolicyARN("aws", memAccount) }
+
+func memPolicyARN(path, name string) string {
+	if path == "" {
+		path = "/"
+	}
+	return "arn:aws:iam::" + memAccount + ":policy" + path + name
+}
+
 func (m *memIAM) GetRole(_ context.Context, in *iam.GetRoleInput, _ ...func(*iam.Options)) (*iam.GetRoleOutput, error) {
-	tg, ok := m.roles[aws.ToString(in.RoleName)]
+	name := aws.ToString(in.RoleName)
+	tg, ok := m.roles[name]
 	if !ok {
 		return nil, noEntity()
 	}
-	return &iam.GetRoleOutput{Role: &iamtypes.Role{RoleName: in.RoleName, Arn: aws.String("arn:aws:iam::123456789012:role/" + aws.ToString(in.RoleName)),
-		Tags: iamtags.FromMap(tg)}}, nil
+	r := &iamtypes.Role{RoleName: in.RoleName, Arn: aws.String("arn:aws:iam::" + memAccount + ":role/" + name), Tags: iamtags.FromMap(tg)}
+	if b, ok := m.boundary[name]; ok {
+		r.PermissionsBoundary = &iamtypes.AttachedPermissionsBoundary{PermissionsBoundaryArn: aws.String(b),
+			PermissionsBoundaryType: iamtypes.PermissionsBoundaryAttachmentTypePolicy}
+	}
+	return &iam.GetRoleOutput{Role: r}, nil
 }
 
 func (m *memIAM) CreateRole(_ context.Context, in *iam.CreateRoleInput, _ ...func(*iam.Options)) (*iam.CreateRoleOutput, error) {
+	name := aws.ToString(in.RoleName)
 	tg := map[string]string{}
 	merge(tg, in.Tags)
-	m.roles[aws.ToString(in.RoleName)] = tg
+	m.roles[name] = tg
+	if b := aws.ToString(in.PermissionsBoundary); b != "" {
+		m.boundary[name] = b
+	}
 	return &iam.CreateRoleOutput{Role: &iamtypes.Role{RoleName: in.RoleName}}, nil
 }
 
@@ -76,12 +124,87 @@ func (m *memIAM) TagRole(_ context.Context, in *iam.TagRoleInput, _ ...func(*iam
 	return &iam.TagRoleOutput{}, nil
 }
 
-func (m *memIAM) AttachRolePolicy(context.Context, *iam.AttachRolePolicyInput, ...func(*iam.Options)) (*iam.AttachRolePolicyOutput, error) {
+// DeleteRole refuses, as IAM does, a role that still has policies or is in an
+// instance profile.
+func (m *memIAM) DeleteRole(_ context.Context, in *iam.DeleteRoleInput, _ ...func(*iam.Options)) (*iam.DeleteRoleOutput, error) {
+	name := aws.ToString(in.RoleName)
+	if _, ok := m.roles[name]; !ok {
+		return nil, noEntity()
+	}
+	if len(m.attached[name]) > 0 || len(m.inlineNames(name)) > 0 {
+		return nil, deleteConflict("the role has policies")
+	}
+	for p, rs := range m.inProf {
+		for _, r := range rs {
+			if r == name {
+				return nil, deleteConflict("the role is in instance profile " + p)
+			}
+		}
+	}
+	delete(m.roles, name)
+	delete(m.boundary, name)
+	return &iam.DeleteRoleOutput{}, nil
+}
+
+func (m *memIAM) PutRolePermissionsBoundary(_ context.Context, in *iam.PutRolePermissionsBoundaryInput, _ ...func(*iam.Options)) (*iam.PutRolePermissionsBoundaryOutput, error) {
+	name := aws.ToString(in.RoleName)
+	if _, ok := m.roles[name]; !ok {
+		return nil, noEntity()
+	}
+	m.boundary[name] = aws.ToString(in.PermissionsBoundary)
+	m.logWrite("PutRolePermissionsBoundary", name)
+	return &iam.PutRolePermissionsBoundaryOutput{}, nil
+}
+
+func (m *memIAM) DeleteRolePermissionsBoundary(_ context.Context, in *iam.DeleteRolePermissionsBoundaryInput, _ ...func(*iam.Options)) (*iam.DeleteRolePermissionsBoundaryOutput, error) {
+	delete(m.boundary, aws.ToString(in.RoleName))
+	m.logWrite("DeleteRolePermissionsBoundary", aws.ToString(in.RoleName))
+	return &iam.DeleteRolePermissionsBoundaryOutput{}, nil
+}
+
+func (m *memIAM) AttachRolePolicy(_ context.Context, in *iam.AttachRolePolicyInput, _ ...func(*iam.Options)) (*iam.AttachRolePolicyOutput, error) {
+	role, arn := aws.ToString(in.RoleName), aws.ToString(in.PolicyArn)
+	if _, ok := m.roles[role]; !ok {
+		return nil, noEntity()
+	}
+	for _, a := range m.attached[role] {
+		if a == arn {
+			return &iam.AttachRolePolicyOutput{}, nil
+		}
+	}
+	m.attached[role] = append(m.attached[role], arn)
 	return &iam.AttachRolePolicyOutput{}, nil
 }
 
-func (m *memIAM) ListAttachedRolePolicies(context.Context, *iam.ListAttachedRolePoliciesInput, ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error) {
-	return &iam.ListAttachedRolePoliciesOutput{}, nil
+func (m *memIAM) DetachRolePolicy(_ context.Context, in *iam.DetachRolePolicyInput, _ ...func(*iam.Options)) (*iam.DetachRolePolicyOutput, error) {
+	role, arn := aws.ToString(in.RoleName), aws.ToString(in.PolicyArn)
+	kept := m.attached[role][:0]
+	found := false
+	for _, a := range m.attached[role] {
+		if a == arn {
+			found = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	if !found {
+		return nil, noEntity()
+	}
+	m.attached[role] = kept
+	return &iam.DetachRolePolicyOutput{}, nil
+}
+
+func (m *memIAM) ListAttachedRolePolicies(_ context.Context, in *iam.ListAttachedRolePoliciesInput, _ ...func(*iam.Options)) (*iam.ListAttachedRolePoliciesOutput, error) {
+	role := aws.ToString(in.RoleName)
+	if _, ok := m.roles[role]; !ok {
+		return nil, noEntity()
+	}
+	out := &iam.ListAttachedRolePoliciesOutput{}
+	for _, a := range m.attached[role] {
+		out.AttachedPolicies = append(out.AttachedPolicies, iamtypes.AttachedPolicy{PolicyArn: aws.String(a),
+			PolicyName: aws.String(a[strings.LastIndex(a, "/")+1:])})
+	}
+	return out, nil
 }
 
 func (m *memIAM) PutRolePolicy(_ context.Context, in *iam.PutRolePolicyInput, _ ...func(*iam.Options)) (*iam.PutRolePolicyOutput, error) {
@@ -97,12 +220,41 @@ func (m *memIAM) GetRolePolicy(_ context.Context, in *iam.GetRolePolicyInput, _ 
 	return &iam.GetRolePolicyOutput{PolicyDocument: aws.String(doc)}, nil
 }
 
-func (m *memIAM) GetInstanceProfile(_ context.Context, in *iam.GetInstanceProfileInput, _ ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error) {
-	name := aws.ToString(in.InstanceProfileName)
-	if _, ok := m.profiles[name]; !ok {
+func (m *memIAM) inlineNames(role string) []string {
+	var out []string
+	for k := range m.inline {
+		if r, name, _ := strings.Cut(k, "/"); r == role {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func (m *memIAM) ListRolePolicies(_ context.Context, in *iam.ListRolePoliciesInput, _ ...func(*iam.Options)) (*iam.ListRolePoliciesOutput, error) {
+	role := aws.ToString(in.RoleName)
+	if _, ok := m.roles[role]; !ok {
 		return nil, noEntity()
 	}
-	p := &iamtypes.InstanceProfile{InstanceProfileName: in.InstanceProfileName}
+	return &iam.ListRolePoliciesOutput{PolicyNames: m.inlineNames(role)}, nil
+}
+
+func (m *memIAM) DeleteRolePolicy(_ context.Context, in *iam.DeleteRolePolicyInput, _ ...func(*iam.Options)) (*iam.DeleteRolePolicyOutput, error) {
+	k := aws.ToString(in.RoleName) + "/" + aws.ToString(in.PolicyName)
+	if _, ok := m.inline[k]; !ok {
+		return nil, noEntity()
+	}
+	delete(m.inline, k)
+	return &iam.DeleteRolePolicyOutput{}, nil
+}
+
+func (m *memIAM) GetInstanceProfile(_ context.Context, in *iam.GetInstanceProfileInput, _ ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error) {
+	name := aws.ToString(in.InstanceProfileName)
+	tg, ok := m.profiles[name]
+	if !ok {
+		return nil, noEntity()
+	}
+	p := &iamtypes.InstanceProfile{InstanceProfileName: in.InstanceProfileName, Tags: iamtags.FromMap(tg),
+		Arn: aws.String("arn:aws:iam::" + memAccount + ":instance-profile/" + name)}
 	for _, r := range m.inProf[name] {
 		p.Roles = append(p.Roles, iamtypes.Role{RoleName: aws.String(r)})
 	}
@@ -129,6 +281,31 @@ func (m *memIAM) AddRoleToInstanceProfile(_ context.Context, in *iam.AddRoleToIn
 	return &iam.AddRoleToInstanceProfileOutput{}, nil
 }
 
+func (m *memIAM) RemoveRoleFromInstanceProfile(_ context.Context, in *iam.RemoveRoleFromInstanceProfileInput, _ ...func(*iam.Options)) (*iam.RemoveRoleFromInstanceProfileOutput, error) {
+	n, role := aws.ToString(in.InstanceProfileName), aws.ToString(in.RoleName)
+	var kept []string
+	for _, r := range m.inProf[n] {
+		if r != role {
+			kept = append(kept, r)
+		}
+	}
+	m.inProf[n] = kept
+	return &iam.RemoveRoleFromInstanceProfileOutput{}, nil
+}
+
+func (m *memIAM) DeleteInstanceProfile(_ context.Context, in *iam.DeleteInstanceProfileInput, _ ...func(*iam.Options)) (*iam.DeleteInstanceProfileOutput, error) {
+	n := aws.ToString(in.InstanceProfileName)
+	if _, ok := m.profiles[n]; !ok {
+		return nil, noEntity()
+	}
+	if len(m.inProf[n]) > 0 {
+		return nil, deleteConflict("the instance profile has a role")
+	}
+	delete(m.profiles, n)
+	delete(m.inProf, n)
+	return &iam.DeleteInstanceProfileOutput{}, nil
+}
+
 func (m *memIAM) ListInstanceProfileTags(_ context.Context, in *iam.ListInstanceProfileTagsInput, _ ...func(*iam.Options)) (*iam.ListInstanceProfileTagsOutput, error) {
 	tg, ok := m.profiles[aws.ToString(in.InstanceProfileName)]
 	if !ok {
@@ -146,30 +323,130 @@ func (m *memIAM) TagInstanceProfile(_ context.Context, in *iam.TagInstanceProfil
 	return &iam.TagInstanceProfileOutput{}, nil
 }
 
-func (m *memIAM) GetPolicy(_ context.Context, in *iam.GetPolicyInput, _ ...func(*iam.Options)) (*iam.GetPolicyOutput, error) {
-	if m.policy == nil {
-		return nil, noEntity()
+func (m *memIAM) ListInstanceProfiles(context.Context, *iam.ListInstanceProfilesInput, ...func(*iam.Options)) (*iam.ListInstanceProfilesOutput, error) {
+	out := &iam.ListInstanceProfilesOutput{}
+	for _, n := range slices.Sorted(maps.Keys(m.profiles)) {
+		out.InstanceProfiles = append(out.InstanceProfiles, iamtypes.InstanceProfile{InstanceProfileName: aws.String(n)})
 	}
-	return &iam.GetPolicyOutput{Policy: &iamtypes.Policy{Arn: in.PolicyArn, DefaultVersionId: aws.String("v1"), Tags: iamtags.FromMap(m.policy)}}, nil
+	return out, nil
 }
 
-func (m *memIAM) GetPolicyVersion(context.Context, *iam.GetPolicyVersionInput, ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error) {
+func (m *memIAM) ListInstanceProfilesForRole(_ context.Context, in *iam.ListInstanceProfilesForRoleInput, _ ...func(*iam.Options)) (*iam.ListInstanceProfilesForRoleOutput, error) {
+	role := aws.ToString(in.RoleName)
+	if _, ok := m.roles[role]; !ok {
+		return nil, noEntity()
+	}
+	out := &iam.ListInstanceProfilesForRoleOutput{}
+	for _, n := range slices.Sorted(maps.Keys(m.inProf)) {
+		if slices.Contains(m.inProf[n], role) {
+			out.InstanceProfiles = append(out.InstanceProfiles, iamtypes.InstanceProfile{InstanceProfileName: aws.String(n),
+				Arn: aws.String("arn:aws:iam::" + memAccount + ":instance-profile/" + n), Tags: iamtags.FromMap(m.profiles[n]),
+				Roles: []iamtypes.Role{{RoleName: aws.String(role)}}})
+		}
+	}
+	return out, nil
+}
+
+// hasSporedBaseline reports whether role holds spawn's spored baseline: the
+// managed spored-baseline-policy-v<N> spawn attaches since spawn v0.163.1
+// (spawn#1573), or the inline spored-baseline-policy it wrote before.
+func (m *memIAM) hasSporedBaseline(role string) bool {
+	for _, arn := range m.attached[role] {
+		if p := m.managed[arn]; p != nil && isSpawnsPolicy(p.path, p.name) && strings.HasPrefix(p.name, "spored-baseline-policy-v") {
+			return true
+		}
+	}
+	_, ok := m.inline[role+"/spored-baseline-policy"]
+	return ok
+}
+
+// attachments is how many roles have arn attached.
+func (m *memIAM) attachments(arn string) (roles []string) {
+	for r, as := range m.attached {
+		for _, a := range as {
+			if a == arn {
+				roles = append(roles, r)
+			}
+		}
+	}
+	return roles
+}
+
+func (m *memIAM) GetPolicy(_ context.Context, in *iam.GetPolicyInput, _ ...func(*iam.Options)) (*iam.GetPolicyOutput, error) {
+	arn := aws.ToString(in.PolicyArn)
+	n := aws.Int32(int32(len(m.attachments(arn)))) //nolint:gosec // a handful of test roles
+	if isCLIPolicy(arn) {
+		if m.policy == nil {
+			return nil, noEntity()
+		}
+		return &iam.GetPolicyOutput{Policy: &iamtypes.Policy{Arn: in.PolicyArn, PolicyName: aws.String(cliiam.PolicyName),
+			DefaultVersionId: aws.String("v1"), AttachmentCount: n, Tags: iamtags.FromMap(m.policy)}}, nil
+	}
+	p, ok := m.managed[arn]
+	if !ok {
+		return nil, noEntity()
+	}
+	return &iam.GetPolicyOutput{Policy: &iamtypes.Policy{Arn: in.PolicyArn, PolicyName: aws.String(p.name), Path: aws.String(p.path),
+		DefaultVersionId: aws.String("v1"), AttachmentCount: n, Tags: iamtags.FromMap(p.tags),
+		PermissionsBoundaryUsageCount: aws.Int32(int32(m.boundaryUses(arn)))}}, nil //nolint:gosec // a handful of test roles
+}
+
+func (m *memIAM) GetPolicyVersion(_ context.Context, in *iam.GetPolicyVersionInput, _ ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error) {
+	doc := m.policyV
+	if arn := aws.ToString(in.PolicyArn); !isCLIPolicy(arn) {
+		p, ok := m.managed[arn]
+		if !ok {
+			return nil, noEntity()
+		}
+		doc = p.doc
+	}
 	return &iam.GetPolicyVersionOutput{PolicyVersion: &iamtypes.PolicyVersion{VersionId: aws.String("v1"), IsDefaultVersion: true,
-		Document: aws.String(m.policyV)}}, nil
+		Document: aws.String(doc)}}, nil
 }
 
 func (m *memIAM) CreatePolicy(_ context.Context, in *iam.CreatePolicyInput, _ ...func(*iam.Options)) (*iam.CreatePolicyOutput, error) {
-	m.policy, m.policyV = map[string]string{}, aws.ToString(in.PolicyDocument)
-	merge(m.policy, in.Tags)
-	return &iam.CreatePolicyOutput{Policy: &iamtypes.Policy{Arn: aws.String(cliiam.PolicyARN("aws", "123456789012"))}}, nil
+	arn := memPolicyARN(aws.ToString(in.Path), aws.ToString(in.PolicyName))
+	m.logWrite("CreatePolicy", arn)
+	if isCLIPolicy(arn) {
+		m.policy, m.policyV = map[string]string{}, aws.ToString(in.PolicyDocument)
+		merge(m.policy, in.Tags)
+		return &iam.CreatePolicyOutput{Policy: &iamtypes.Policy{Arn: aws.String(arn)}}, nil
+	}
+	if _, ok := m.managed[arn]; ok {
+		return nil, &iamtypes.EntityAlreadyExistsException{Message: aws.String("exists")}
+	}
+	p := &memPolicy{path: aws.ToString(in.Path), name: aws.ToString(in.PolicyName), doc: aws.ToString(in.PolicyDocument), tags: map[string]string{}}
+	merge(p.tags, in.Tags)
+	m.managed[arn] = p
+	return &iam.CreatePolicyOutput{Policy: &iamtypes.Policy{Arn: aws.String(arn), PolicyName: in.PolicyName, Path: in.Path}}, nil
 }
 
 func (m *memIAM) TagPolicy(_ context.Context, in *iam.TagPolicyInput, _ ...func(*iam.Options)) (*iam.TagPolicyOutput, error) {
-	merge(m.policy, in.Tags)
+	arn := aws.ToString(in.PolicyArn)
+	m.logWrite("TagPolicy", arn)
+	if isCLIPolicy(arn) {
+		merge(m.policy, in.Tags)
+		return &iam.TagPolicyOutput{}, nil
+	}
+	p, ok := m.managed[arn]
+	if !ok {
+		return nil, noEntity()
+	}
+	merge(p.tags, in.Tags)
 	return &iam.TagPolicyOutput{}, nil
 }
 
 func (m *memIAM) CreatePolicyVersion(_ context.Context, in *iam.CreatePolicyVersionInput, _ ...func(*iam.Options)) (*iam.CreatePolicyVersionOutput, error) {
+	arn := aws.ToString(in.PolicyArn)
+	m.logWrite("CreatePolicyVersion", arn)
+	if !isCLIPolicy(arn) {
+		p, ok := m.managed[arn]
+		if !ok {
+			return nil, noEntity()
+		}
+		p.doc = aws.ToString(in.PolicyDocument)
+		return &iam.CreatePolicyVersionOutput{}, nil
+	}
 	m.policyV = aws.ToString(in.PolicyDocument)
 	return &iam.CreatePolicyVersionOutput{}, nil
 }
@@ -178,24 +455,112 @@ func (m *memIAM) ListPolicyVersions(context.Context, *iam.ListPolicyVersionsInpu
 	return &iam.ListPolicyVersionsOutput{Versions: []iamtypes.PolicyVersion{{VersionId: aws.String("v1"), IsDefaultVersion: true}}}, nil
 }
 
-func (m *memIAM) DeletePolicyVersion(context.Context, *iam.DeletePolicyVersionInput, ...func(*iam.Options)) (*iam.DeletePolicyVersionOutput, error) {
+func (m *memIAM) DeletePolicyVersion(_ context.Context, in *iam.DeletePolicyVersionInput, _ ...func(*iam.Options)) (*iam.DeletePolicyVersionOutput, error) {
+	m.logWrite("DeletePolicyVersion", aws.ToString(in.PolicyArn))
 	return &iam.DeletePolicyVersionOutput{}, nil
+}
+
+// boundaryUses is how many roles have arn as their permissions boundary.
+func (m *memIAM) boundaryUses(arn string) int {
+	n := 0
+	for _, b := range m.boundary {
+		if b == arn {
+			n++
+		}
+	}
+	return n
+}
+
+// DeletePolicy refuses, as IAM does, a policy still attached to a role or
+// set as one's permissions boundary.
+func (m *memIAM) DeletePolicy(_ context.Context, in *iam.DeletePolicyInput, _ ...func(*iam.Options)) (*iam.DeletePolicyOutput, error) {
+	arn := aws.ToString(in.PolicyArn)
+	m.logWrite("DeletePolicy", arn)
+	if len(m.attachments(arn)) > 0 || m.boundaryUses(arn) > 0 {
+		return nil, deleteConflict("the policy is attached, or a permissions boundary")
+	}
+	if isCLIPolicy(arn) {
+		if m.policy == nil {
+			return nil, noEntity()
+		}
+		m.policy, m.policyV = nil, ""
+		return &iam.DeletePolicyOutput{}, nil
+	}
+	if _, ok := m.managed[arn]; !ok {
+		return nil, noEntity()
+	}
+	delete(m.managed, arn)
+	return &iam.DeletePolicyOutput{}, nil
+}
+
+func (m *memIAM) ListEntitiesForPolicy(_ context.Context, in *iam.ListEntitiesForPolicyInput, _ ...func(*iam.Options)) (*iam.ListEntitiesForPolicyOutput, error) {
+	out := &iam.ListEntitiesForPolicyOutput{}
+	for _, r := range m.attachments(aws.ToString(in.PolicyArn)) {
+		out.PolicyRoles = append(out.PolicyRoles, iamtypes.PolicyRole{RoleName: aws.String(r)})
+	}
+	return out, nil
 }
 
 // GetCallerIdentity answers spawn's account lookup (STS is built from the
 // same config).
 func (m *memIAM) GetCallerIdentity(context.Context, *sts.GetCallerIdentityInput, ...func(*sts.Options)) (*sts.GetCallerIdentityOutput, error) {
-	return &sts.GetCallerIdentityOutput{Account: aws.String("123456789012"), UserId: aws.String("AIDAADMIN"),
-		Arn: aws.String("arn:aws:iam::123456789012:user/admin")}, nil
+	return &sts.GetCallerIdentityOutput{Account: aws.String(memAccount), UserId: aws.String("AIDAADMIN"),
+		Arn: aws.String("arn:aws:iam::" + memAccount + ":user/admin")}, nil
+}
+
+// spawnPolicyNames are the managed policies spawn's library creates, at its
+// path /spore-host/, when setup has it complete an instance role
+// (CreateOrGetInstanceProfile, #387): the account's permissions boundary,
+// permanent account setup that only `spawn setup-account --remove` removes,
+// and the spored grants it attaches to the role, which spawn deletes once no
+// role uses them. They are spawn's: tagged spore-host:managed-by=spawn, never
+// lagotto, and never deleted by lagotto. Anything else setup creates is
+// lagotto's.
+var spawnPolicyNames = regexp.MustCompile(`^(spawn-instance-boundary|spored-(nested-)?baseline-policy-v[0-9]+|spored-policy-v[0-9]+)$`)
+
+// isSpawnsPolicy reports whether a policy at path named name is one of
+// spawnPolicyNames.
+func isSpawnsPolicy(path, name string) bool {
+	return path == "/spore-host/" && spawnPolicyNames.MatchString(name)
+}
+
+// spawnBoundaryARN is spawn's permissions boundary in memAccount.
+var spawnBoundaryARN = runtimeiam.BoundaryPolicyARN("aws", memAccount)
+
+// policyOwnerCheck is tagtest's managed-by check for iam:CreatePolicy, by
+// policy (tagtest's allow-list is per operation): one of spawn's own policies
+// must carry managed-by=spawn, and the boundary spore-host:permanent=true as
+// well; every other policy managed-by=lagotto, as tagtest would require.
+func policyOwnerCheck(t *testing.T) func(*middleware.Stack) error {
+	return func(stack *middleware.Stack) error {
+		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("lagotto/policyOwnerCheck",
+			func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+				if p, ok := in.Parameters.(*iam.CreatePolicyInput); ok {
+					tg := iamtags.ToMap(p.Tags)
+					path, name := aws.ToString(p.Path), aws.ToString(p.PolicyName)
+					switch {
+					case isSpawnsPolicy(path, name) && !tags.IsManagedBy(tg, tags.ToolSpawn):
+						t.Errorf("CreatePolicy %s%s, spawn's, without %s=%s: %v", path, name, tags.ManagedBy, tags.ToolSpawn, tg)
+					case isSpawnsPolicy(path, name) && memPolicyARN(path, name) == spawnBoundaryARN && !tags.IsPermanent(tg):
+						t.Errorf("CreatePolicy %s%s, spawn's permanent boundary, without %s=%s: %v", path, name, tags.Permanent, tags.PermanentTrue, tg)
+					case !isSpawnsPolicy(path, name) && !tags.IsManagedBy(tg, tags.ToolLagotto):
+						t.Errorf("CreatePolicy %s%s would create a policy without %s=%s: %v", path, name, tags.ManagedBy, tags.ToolLagotto, tg)
+					}
+				}
+				return next.HandleInitialize(ctx, in)
+			}), middleware.Before)
+	}
 }
 
 // taggedIAMConfig is an aws.Config whose IAM clients (setup's own and the one
-// spawn builds from it) are answered by m, with the tagtest detector on.
+// spawn builds from it) are answered by m, with the tagtest detector on and
+// policyOwnerCheck in place of its CreatePolicy check.
 func taggedIAMConfig(t *testing.T, m *memIAM) aws.Config {
 	t.Helper()
 	cfg := aws.Config{Region: "us-west-2"}
-	tagtest.New(t, tags.ToolLagotto).Install(&cfg)
-	cfg.APIOptions = append(cfg.APIOptions, testutil.AnswerFrom(m))
+	tagtest.New(t, tags.ToolLagotto, tagtest.Allow{Service: "IAM", Operation: "CreatePolicy",
+		Reason: "checked per policy by policyOwnerCheck: spawn's own (spawnPolicyNames) carry managed-by=spawn, every other managed-by=lagotto"}).Install(&cfg)
+	cfg.APIOptions = append(cfg.APIOptions, policyOwnerCheck(t), testutil.AnswerFrom(m))
 	return cfg
 }
 
@@ -430,8 +795,9 @@ func TestSetup_NeverClaimsAFoundProfile(t *testing.T) {
 	if len(m.roles["aws-realign-gpu-instance"]) != 0 {
 		t.Errorf("the administrator's role was tagged: %v", m.roles["aws-realign-gpu-instance"])
 	}
-	if _, ok := m.inline["aws-realign-gpu-instance/spored-baseline-policy"]; !ok {
-		t.Error("spawn's library did not write spored-baseline-policy (the writer this test documents)")
+	if !m.hasSporedBaseline("aws-realign-gpu-instance") {
+		t.Errorf("spawn's library did not attach its spored baseline (the writer this test documents): attached %v, inline %v",
+			m.attached["aws-realign-gpu-instance"], m.inlineNames("aws-realign-gpu-instance"))
 	}
 	created := m.profiles["team-gpu"]
 	if created[runtimeiam.ManagedProfileTagKey] != runtimeiam.ManagedProfileTagValue || !tags.IsManagedBy(created, tags.ToolLagotto) ||
@@ -455,7 +821,8 @@ func TestSetup_CreateProfileFailureStops(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "create instance profile team-gpu") {
 		t.Errorf("err = %v", err)
 	}
-	if len(m.inline) != 0 {
-		t.Errorf("spawn's baseline was written after the create failed: %v", m.inline)
+	if len(m.inline) != 0 || len(m.attached) != 0 || len(m.managed) != 0 || len(m.policyWrites) != 0 {
+		t.Errorf("spawn's library ran after the create failed: inline %v, attached %v, managed %v, writes %v",
+			m.inline, m.attached, m.managed, m.policyWrites)
 	}
 }

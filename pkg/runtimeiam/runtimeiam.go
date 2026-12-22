@@ -701,6 +701,18 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 			// warns, but it is on every terminate below (#242/#243). No
 			// resource-level permissions, so Resource "*".
 			"ec2:DescribeAddresses",
+			// spawn's VPC Block Public Access check (spawn#1691, #387), before
+			// every launch: an instance with a public IP reaches S3 and EC2
+			// through the internet gateway, which BPA can block, and retires at
+			// boot. spawn reads the account's BPA mode and exclusions, and, in a
+			// default VPC BPA would block, its route tables and endpoints, to
+			// refuse a launch that cannot work there (notPristine). A read it
+			// cannot make is "cannot be sure": the launch goes ahead, and the
+			// instance retires. ec2:DescribeNatGateways is the same check's read
+			// of a NAT route (DescribePrivateNetwork), made only for a launch with
+			// no public IP, which lagotto does not make today. All read-only.
+			"ec2:DescribeVpcBlockPublicAccessOptions", "ec2:DescribeVpcBlockPublicAccessExclusions",
+			"ec2:DescribeRouteTables", "ec2:DescribeVpcEndpoints", "ec2:DescribeNatGateways",
 			// pricing:GetProducts backs spawn's --cost-limit enforcement: the launcher
 			// looks up the on-demand price before RunInstances, and for newer types
 			// (g7/g7e/p5) there's no static-fallback price, so without this the launch
@@ -772,12 +784,13 @@ func PolicyDocumentFor(partition, accountID string, auth Authorizations) (string
 		{Effect: "Allow", Action: []string{"iam:CreateServiceLinkedRole"},
 			Resource:  iamARN("role/aws-service-role/fsx.amazonaws.com/*"),
 			Condition: map[string]interface{}{"StringEquals": map[string]string{"iam:AWSServiceName": "fsx.amazonaws.com"}}},
-		// The VPC reads FSx makes with the caller's credentials while creating a
+		// The VPC read FSx makes with the caller's credentials while creating a
 		// filesystem (AmazonFSxFullAccess "DescribeEC2VpcResources"; the
-		// subnet/SG/VPC describes are already granted above). Only through FSx:
-		// the poller's own calls to these are not authorized, which the poller
+		// subnet/SG/VPC and route-table describes are granted above, the route
+		// tables for spawn's own Block Public Access check, #387). Only through
+		// FSx: the poller's own call to it is not authorized, which the poller
 		// coverage gate accounts for.
-		{Effect: "Allow", Action: []string{"ec2:DescribeRouteTables", "ec2:GetSecurityGroupsForVpc"},
+		{Effect: "Allow", Action: []string{"ec2:GetSecurityGroupsForVpc"},
 			Resource: "*", Condition: viaFSx},
 		// The fsx_create S3 backing bucket (spawn createBucketIfNotExists, with
 		// AutoCreateBucket): HeadBucket (authorized as s3:ListBucket), CreateBucket,

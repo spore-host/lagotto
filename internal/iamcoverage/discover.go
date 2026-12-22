@@ -281,6 +281,27 @@ func (p *Program) FuncsAt(pkgPath, fileBase string, line int) []*ssa.Function {
 	return out
 }
 
+// Callers returns the SSA names of the functions the call graph says call fn
+// directly, sorted and without repeats: static calls, and the dynamic ones
+// (interface methods, function values) that VTA resolved to fn. A gate that
+// cuts a function out of a principal uses it to pin the only ways in.
+func (p *Program) Callers(fn *ssa.Function) []string {
+	n := p.cg.Nodes[fn]
+	if n == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range n.In {
+		if s := e.Caller.Func.String(); !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Site is one place an operation is made.
 type Site struct {
 	Func string // the calling function, SSA name

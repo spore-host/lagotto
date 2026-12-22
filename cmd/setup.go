@@ -250,25 +250,42 @@ type spawnProfileSetup struct{ cfg aws.Config }
 //     library created it, and stamped spawn:managed=true on it, so a profile
 //     lagotto created claimed to be spawn's too.
 //  2. spawn's CreateOrGetInstanceProfile writes its spored/SSM baseline onto
-//     the role (AttachRolePolicy AmazonSSMManagedInstanceCore and PutRolePolicy
-//     spored-baseline-policy, on every run, onto a found role too), creates
-//     the role when it is absent (lagotto's own), and adds the role to the
-//     profile when it is empty.
+//     the role (AttachRolePolicy AmazonSSMManagedInstanceCore and spawn's
+//     managed /spore-host/spored-baseline-policy-v<N>, on every run, onto a
+//     found role too), creates the role when it is absent (lagotto's own), and
+//     adds the role to the profile when it is empty. Since spawn v0.181.0 it
+//     first creates spawn's permissions boundary,
+//     /spore-host/spawn-instance-boundary, when the account has none, and
+//     sets it on the role. Both policies are spawn's (tagged
+//     spore-host:managed-by=spawn; the boundary spore-host:permanent=true, so
+//     only `spawn setup-account --remove` removes it), and lagotto's teardown
+//     never deletes them (#387).
 //  3. runtimeiam.EnsureInstanceRoleTags adds the spore.host tags (#324) to
 //     what an older lagotto created without them, and only to that: never to
 //     an administrator's role, nor to a profile lagotto did not create or that
 //     carries another tool's ownership tags.
+//
+// An administrator's role (one authorized with --instance-role, not
+// lagotto-instance-role) is passed as spawn's AdministratorRole (spawn#1780,
+// v0.182.0): spawn writes only its spored baseline and SSM onto it, and sets
+// no boundary and no tags, on the role or its profile. lagotto's own role gets
+// spawn's boundary, and spawn's tag convergence only when it already carries
+// spore.host's tags. TestSetup_NeverClaimsAFoundProfile,
+// TestSetup_BackfillsTagsOntoWhatAnOlderLagottoCreated and
+// TestSetup_LeavesAnAdministratorsBoundary hold lagotto#341 (#387).
 func (p spawnProfileSetup) EnsureInstanceProfile(ctx context.Context, roleName string) error {
 	client := iam.NewFromConfig(p.cfg)
 	if _, err := runtimeiam.CreateInstanceProfile(ctx, client, roleName, setupStamp); err != nil {
 		return err
 	}
-	if _, err := spawnaws.NewClientFromConfig(p.cfg).CreateOrGetInstanceProfile(ctx, spawnaws.IAMRoleConfig{
-		RoleName: roleName,
-		// Applied only to a role spawn creates (lagotto's own); the profile
-		// exists by now, so spawn does not create or tag it.
-		Tags: runtimeiam.InstanceProfileTags(setupStamp),
-	}); err != nil {
+	admin := roleName != runtimeiam.InstanceRoleName
+	cfg := spawnaws.IAMRoleConfig{RoleName: roleName, AdministratorRole: admin}
+	if !admin {
+		// lagotto's own role, which spawn may create; the profile exists by
+		// now, so spawn does not create it.
+		cfg.Tags = runtimeiam.InstanceProfileTags(setupStamp)
+	}
+	if _, err := spawnaws.NewClientFromConfig(p.cfg).CreateOrGetInstanceProfile(ctx, cfg); err != nil {
 		return err
 	}
 	return runtimeiam.EnsureInstanceRoleTags(ctx, client, roleName, setupStamp)

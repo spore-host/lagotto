@@ -98,6 +98,11 @@ func ssaForFunc(prog *iamcoverage.Program, fn any) (*ssa.Function, error) {
 // `make cli-iam-actions`. The discovery is internal/iamcoverage (ported from
 // spawn): it type-checks the CLI, builds its call graph, and records every AWS
 // SDK operation reachable from each command, through spawn and truffle too.
+//
+// spawn's launch-time IAM setup is left out (iamcoverage.SkipSpawnIAMSetup,
+// #387): `lagotto poll` launches through spawn's launcher, which reaches it,
+// but every launch names an instance profile, so spawn never runs it. The cut
+// fails the test if anything else could reach it.
 func TestCLIActionInventoryIsCurrent(t *testing.T) {
 	rootPre, runnable := cliIAMCommands()
 	if len(runnable) < 10 {
@@ -106,10 +111,15 @@ func TestCLIActionInventoryIsCurrent(t *testing.T) {
 
 	byCommand := map[string]map[string]bool{}
 	every := map[string]bool{}
+	iamWriteProblems := map[string]bool{}
 	for _, goos := range cliIAMPlatforms {
 		prog, err := iamcoverage.Load(iamcoverage.LoadConfig{Dir: "..", GOOS: goos, GOARCH: "amd64", Patterns: []string{"."}, Root: ".."})
 		if err != nil {
 			t.Fatal(err)
+		}
+		spawnSetup, err := prog.SkipSpawnIAMSetup()
+		if err != nil {
+			t.Fatalf("GOOS=%s: %v", goos, err)
 		}
 		var runFns []*ssa.Function
 		for _, c := range runnable {
@@ -122,11 +132,14 @@ func TestCLIActionInventoryIsCurrent(t *testing.T) {
 				roots = append(roots, f)
 			}
 			runFns = append(runFns, roots...)
-			inv := prog.Calls(roots, nil)
+			inv := prog.Calls(roots, spawnSetup)
 			if inv.Reached == 0 {
 				t.Fatalf("%s (GOOS=%s): reached no functions; the call graph is broken", c.path, goos)
 			}
 			failUnmappedOps(t, c.path, inv)
+			for _, p := range cliIAMWriteProblems(c.path, inv) {
+				iamWriteProblems[p] = true
+			}
 			if byCommand[c.path] == nil {
 				byCommand[c.path] = map[string]bool{}
 			}
@@ -142,11 +155,17 @@ func TestCLIActionInventoryIsCurrent(t *testing.T) {
 			}
 			roots = append(roots, f)
 		}
-		inv := prog.Calls(roots, runFns)
+		inv := prog.Calls(roots, append(runFns, spawnSetup...))
 		failUnmappedOps(t, "(every command)", inv)
+		for _, p := range cliIAMWriteProblems("(every command)", inv) {
+			iamWriteProblems[p] = true
+		}
 		for a := range inv.Actions {
 			every[a] = true
 		}
+	}
+	for _, p := range sortedSet(iamWriteProblems) {
+		t.Error(p)
 	}
 
 	// Documented intent (#206): cancelling a fired hold releases its capacity
@@ -199,8 +218,58 @@ var nonEverydayCommands = map[string]string{
 	"lagotto footprint": "administrator: reads every lagotto resource in the account, IAM included, to classify it for teardown (#325)",
 	"lagotto history export": "administrator: Scans the whole match-history table, every owner's rows, to keep it before a teardown " +
 		"deletes it (#327); lagotto-cli-user's item access is owner-scoped and grants no Scan",
-	"lagotto poll": "runs the poller locally, so it needs what the hosted poller's role has, including writing and passing " +
-		"instance roles; lagotto-cli-user deliberately does not cover it",
+	"lagotto poll": "runs the poller locally, so it needs what the hosted poller's role has, including launching instances " +
+		"and passing the instance roles `lagotto setup` provisioned (it writes no IAM); lagotto-cli-user deliberately does not cover it",
+}
+
+// spawnIAMWriters are the commands that may make an IAM write in spawn's code:
+// `lagotto setup`, run by an administrator, has spawn's
+// CreateOrGetInstanceProfile complete each instance role it provisions (#387).
+// No other command may, and `lagotto poll`, the poller run locally, may make no
+// IAM write at all: the poller creates and changes no IAM role.
+var spawnIAMWriters = map[string]bool{"lagotto setup": true}
+
+// cliIAMWriteProblems is what is wrong with command's IAM writes, per the rules
+// on spawnIAMWriters.
+func cliIAMWriteProblems(command string, inv iamcoverage.Inventory) []string {
+	var out []string
+	for _, action := range inv.Sorted() {
+		if !iamcoverage.IsIAMWrite(action) {
+			continue
+		}
+		for _, s := range inv.Actions[action] {
+			at := fmt.Sprintf("%s at %s, via %s", s.Op, s.Pos, strings.Join(inv.PathTo(s.Func), " -> "))
+			switch {
+			case command == "lagotto poll":
+				out = append(out, fmt.Sprintf("lagotto poll, the poller run locally, can make the IAM write %s (%s); "+
+					"the poller creates and changes no IAM role", action, at))
+			case iamcoverage.InSpawn(s) && !spawnIAMWriters[command]:
+				out = append(out, fmt.Sprintf("%s reaches spawn's IAM write %s (%s); only lagotto setup, run by an "+
+					"administrator, may run spawn's IAM paths", command, action, at))
+			}
+		}
+	}
+	return out
+}
+
+// TestCLIIAMWriteProblemsDecision pins cliIAMWriteProblems without the
+// discovery.
+func TestCLIIAMWriteProblemsDecision(t *testing.T) {
+	spawnSite := iamcoverage.Site{Op: "iam.CreatePolicy", Pos: "github.com/spore-host/spawn@v0.181.0/pkg/aws/iam_boundary.go:597"}
+	ownSite := iamcoverage.Site{Op: "iam.DeleteRole", Pos: "pkg/runtimeiam/deleteroles.go:105"}
+	inv := iamcoverage.Inventory{Actions: map[string][]iamcoverage.Site{
+		"iam:CreatePolicy": {spawnSite}, "iam:DeleteRole": {ownSite},
+		"iam:GetRole": {spawnSite}, "iam:PassRole": {spawnSite},
+	}}
+	if p := cliIAMWriteProblems("lagotto setup", inv); len(p) != 0 {
+		t.Errorf("setup may run spawn's IAM paths: %v", p)
+	}
+	if p := cliIAMWriteProblems("lagotto teardown", inv); len(p) != 1 || !strings.Contains(p[0], "spawn's IAM write iam:CreatePolicy") {
+		t.Errorf("teardown reaching spawn's IAM write: %v", p)
+	}
+	if p := cliIAMWriteProblems("lagotto poll", inv); len(p) != 2 {
+		t.Errorf("poll's IAM writes, spawn's and lagotto's alike: %v", p)
+	}
 }
 
 // readmeActionsAreInInventory: the README's hand-written permissions summary
@@ -270,6 +339,13 @@ func renderCLIIAMInventory(every map[string]bool, byCommand map[string]map[strin
 		"  code paths can reach, including flags you may not use and error paths.\n" +
 		"  `lagotto poll` runs the poller locally, so it needs what the hosted poller's\n" +
 		"  role has, including launching instances with `--action spawn`.\n" +
+		"- **One path is left out, because it never runs.** spawn's launcher sets up IAM\n" +
+		"  itself (the `spored-instance-role`, its policies and the account's permissions\n" +
+		"  boundary) only for a launch that names no instance profile. Every launch\n" +
+		"  lagotto makes names one that `lagotto setup` provisioned, so `lagotto poll`\n" +
+		"  makes none of those IAM writes and none is listed for it. CI fails if any\n" +
+		"  other code could reach that setup, if `lagotto poll` could make an IAM write,\n" +
+		"  or if any command but `lagotto setup` could reach one of spawn's.\n" +
 		"- **Tag-on-create and `iam:PassRole` are listed wherever the operation is\n" +
 		"  reachable**, whether or not that command sets tags or passes a role:\n" +
 		"  `ec2:RunInstances` also needs `ec2:CreateTags` (tags) and `iam:PassRole`\n" +

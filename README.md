@@ -91,7 +91,9 @@ when the watch is created, on your machine; the stored watch carries the text.
 **Instance permissions come from a role an administrator provides.** The hosted
 poller creates and changes no IAM role. A watch with no `iam_role` launches with
 `lagotto-instance-role`, which `lagotto setup` creates with spawn's spored/SSM
-baseline and nothing else. For more (an S3 bucket, say), an administrator creates
+baseline and nothing else, under spawn's permissions boundary
+(`spore-host/spawn-instance-boundary`, which setup creates if the account has
+none; it is spawn's, and `lagotto teardown` leaves it). For more (an S3 bucket, say), an administrator creates
 a role and authorizes it once:
 
 ```bash
