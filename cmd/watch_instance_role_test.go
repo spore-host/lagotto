@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/spf13/cobra"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
 	"github.com/spore-host/lagotto/pkg/watcher"
 )
@@ -244,5 +246,38 @@ func TestWatchSilencesUsageOnFinding(t *testing.T) {
 func TestRootSilencesCobraErrors(t *testing.T) {
 	if !rootCmd.SilenceErrors {
 		t.Error("rootCmd must set SilenceErrors: Execute() already prints the error")
+	}
+}
+
+// TestRunEErrorPrintsNoUsage (#386): an error a command returns from RunE is a
+// finding or a refusal, so the root's PersistentPreRunE silences the usage
+// block for every command, not only those that opt in. A bad flag still gets
+// the usage, from cobra, before the hook runs.
+func TestRunEErrorPrintsNoUsage(t *testing.T) {
+	sub := &cobra.Command{Use: "refuse-386", RunE: func(*cobra.Command, []string) error {
+		return errors.New("not deleting anything: blocked")
+	}}
+	rootCmd.AddCommand(sub)
+	t.Cleanup(func() { rootCmd.RemoveCommand(sub); rootCmd.SetArgs(nil); rootCmd.SetOut(nil); rootCmd.SetErr(nil) })
+
+	run := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		sub.SilenceUsage = false
+		rootCmd.SetOut(&buf)
+		rootCmd.SetErr(&buf)
+		rootCmd.SetArgs(args)
+		err := rootCmd.Execute()
+		return buf.String(), err
+	}
+	out, err := run("refuse-386")
+	if err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("err = %v, want the command's refusal", err)
+	}
+	if strings.Contains(out, "Usage:") {
+		t.Errorf("a RunE refusal printed the usage block:\n%s", out)
+	}
+	out, err = run("refuse-386", "--no-such-flag-386")
+	if err == nil || !strings.Contains(out, "Usage:") {
+		t.Errorf("a bad flag should still print the usage (err = %v):\n%s", err, out)
 	}
 }
