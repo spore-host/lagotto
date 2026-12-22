@@ -28,6 +28,17 @@ import (
 // tag still counts. The one exception is a grant gated on aws:CalledVia, which
 // authorizes a call another service makes on the poller's behalf and never the
 // poller's own call, so it is not counted.
+//
+// spawn's launch-time IAM setup (SetupSporedIAMRole) is cut out of the
+// inventory (iamcoverage.SkipSpawnIAMSetup, #387). launcher.Provision runs it
+// only when LaunchConfig.IamInstanceProfile is empty, and the poller always
+// sets it (SpawnConfigFile.InstanceProfileName: an authorized role or
+// lagotto's own, both provisioned by `lagotto setup`). Never granting what it
+// calls is the point: a poller that can write a role's policy and pass the
+// role launches with any permissions a stored watch asks for.
+// TestPollerMakesNoIAMWrite holds the rest of the inventory to that. (Before
+// #387 its IAM writes were listed one by one below; each spawn release that
+// grew the setup grew the list, which is how the boundary's arrived.)
 
 // pollerNotGranted are actions the poller's code can reach but the runtime
 // policy deliberately does not grant, each with why. The discovery is a sound
@@ -37,24 +48,6 @@ import (
 // An entry here must still be in the inventory (else it is stale) and must not
 // be granted (else it is pointless); TestPollerPolicyCoversItsCalls checks both.
 var pollerNotGranted = map[string]string{
-	// spawn's own IAM setup. launcher.Provision runs SetupSporedIAMRole only
-	// when LaunchConfig.IamInstanceProfile is empty; the poller always sets it
-	// (SpawnConfigFile.InstanceProfileName: an authorized role or lagotto's own,
-	// both created by `lagotto setup`). Never granting these is the point: a
-	// poller that can write a role's policy and pass the role launches with
-	// any permissions a stored watch asks for.
-	// iam:GetRole and iam:GetInstanceProfile used to be here too. They are
-	// granted now, read-only and on lagotto's own roles and instance profile
-	// only, for the idle teardown's footprint (lagotto#326); spawn's
-	// SetupSporedIAMRole reads other names, which stay denied.
-	"iam:CreateRole":               "spawn SetupSporedIAMRole only; the poller authors no IAM",
-	"iam:TagRole":                  "spawn SetupSporedIAMRole only (tag-on-create); the poller authors no IAM",
-	"iam:PutRolePolicy":            "spawn SetupSporedIAMRole only; the poller authors no IAM",
-	"iam:AttachRolePolicy":         "spawn SetupSporedIAMRole only; the poller authors no IAM",
-	"iam:CreateInstanceProfile":    "spawn SetupSporedIAMRole only; the poller authors no IAM",
-	"iam:TagInstanceProfile":       "spawn SetupSporedIAMRole only (tag-on-create); the poller authors no IAM",
-	"iam:AddRoleToInstanceProfile": "spawn SetupSporedIAMRole only; the poller authors no IAM",
-
 	// Multi-interface EFA launches (spawn#661): spawn's Client.Launch allocates
 	// and associates an Elastic IP only when the launch has more than one network
 	// interface, and Client.Terminate disassociates/releases one only when it is
@@ -66,12 +59,12 @@ var pollerNotGranted = map[string]string{
 	"ec2:DisassociateAddress": "EFA-only (spawn releaseInstanceElasticIPs, a spawn-managed EIP only an EFA launch creates) (#243)",
 	"ec2:ReleaseAddress":      "EFA-only (spawn attachLaunchElasticIP rollback / releaseInstanceElasticIPs) (#243)",
 
-	// spawn's PreflightNoPublicIP → DescribePrivateNetwork, gated on
-	// LaunchConfig.NoPublicIP, which lagotto never sets (no no_public_ip key).
-	// (The policy grants ec2:DescribeRouteTables only via aws:CalledVia FSx, which
-	// does not authorize this call.)
-	"ec2:DescribeRouteTables":  "NoPublicIP preflight only; lagotto never sets LaunchConfig.NoPublicIP (#243)",
-	"ec2:DescribeVpcEndpoints": "NoPublicIP preflight only; lagotto never sets LaunchConfig.NoPublicIP (#243)",
+	// ec2:DescribeRouteTables and ec2:DescribeVpcEndpoints used to be here:
+	// reached only by the NoPublicIP preflight, which lagotto never enables.
+	// spawn's VPC Block Public Access check (spawn#1691) now reads them on
+	// every launch with a public IP (PreflightBlockPublicAccess ->
+	// notPristine), and a read it cannot make turns a refused launch into one
+	// that retires at boot, so they are granted (#387).
 
 	// spawn's propagateSnapshotTagsToVolumes runs only for LaunchConfig.AttachVolumes
 	// (EBS volumes from snapshots), which ToLaunchConfig never sets; a denial is
@@ -200,9 +193,22 @@ func loadPollerProgram(t *testing.T) *iamcoverage.Program {
 	return pollerProg
 }
 
+// pollerInventory is what the poller can call: everything reachable from the
+// Lambda, less spawn's launch-time IAM setup, which the poller never runs
+// (iamcoverage.SkipSpawnIAMSetup fails the test if it could).
+func pollerInventory(t *testing.T) (*iamcoverage.Program, iamcoverage.Inventory) {
+	t.Helper()
+	prog := loadPollerProgram(t)
+	cut, err := prog.SkipSpawnIAMSetup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prog, prog.Calls(prog.Mains(), cut)
+}
+
 // TestPollerPolicyCoversItsCalls is the gate.
 func TestPollerPolicyCoversItsCalls(t *testing.T) {
-	prog := loadPollerProgram(t)
+	prog, inv := pollerInventory(t)
 	var sawHandler bool
 	for _, m := range prog.Mains() {
 		sawHandler = sawHandler || strings.HasSuffix(m.String(), "capacity-poller.handler")
@@ -210,7 +216,6 @@ func TestPollerPolicyCoversItsCalls(t *testing.T) {
 	if !sawHandler {
 		t.Fatalf("the Lambda handler is not among the entry points %v; the gate would scan only main", prog.Mains())
 	}
-	inv := prog.Calls(prog.Mains(), nil)
 	if inv.Reached < 1000 {
 		t.Fatalf("reached only %d functions from the poller; the call graph is broken", inv.Reached)
 	}
@@ -238,6 +243,81 @@ func TestPollerPolicyCoversItsCalls(t *testing.T) {
 	}
 	for _, p := range pollerCoverageProblems(inventory, pollerGrantedActions(t, doc), pollerNotGranted) {
 		t.Error(p)
+	}
+}
+
+// TestPollerMakesNoIAMWrite is "the poller creates and changes no IAM role"
+// (#387), from the code and from the policy:
+//
+//   - nothing the poller can reach makes an IAM write, once spawn's
+//     launch-time IAM setup is cut (which SkipSpawnIAMSetup allows only while
+//     lagotto's launch paths, which name an instance profile, are its only way
+//     in);
+//   - the cut is not stale: without it the inventory has IAM write sites it
+//     does not have with it, so it still removes something;
+//   - the runtime policy grants no IAM write but the service-linked role FSx
+//     creates as the caller on a filesystem's first create.
+func TestPollerMakesNoIAMWrite(t *testing.T) {
+	prog, inv := pollerInventory(t)
+	for _, action := range inv.Sorted() {
+		if !iamcoverage.IsIAMWrite(action) {
+			continue
+		}
+		for _, s := range inv.Actions[action] {
+			t.Errorf("the poller can make the IAM write %s: %s at %s, via %s", action, s.Op, s.Pos, strings.Join(inv.PathTo(s.Func), " -> "))
+		}
+	}
+
+	kept := map[string]bool{}
+	for _, sites := range inv.Actions {
+		for _, s := range sites {
+			kept[s.Op+" "+s.Pos] = true
+		}
+	}
+	var cutWrites int
+	for action, sites := range prog.Calls(prog.Mains(), nil).Actions {
+		for _, s := range sites {
+			if iamcoverage.IsIAMWrite(action) && !kept[s.Op+" "+s.Pos] {
+				cutWrites++
+			}
+		}
+	}
+	if cutWrites == 0 {
+		t.Errorf("cutting %s removes no IAM write from the poller's inventory: spawn's launcher no longer reaches IAM "+
+			"setup this way, so the cut is stale; remove it", iamcoverage.SpawnIAMSetup)
+	}
+
+	doc, err := PolicyDocumentFor("aws", "123456789012", Authorizations{
+		InstanceRoles:  []string{"my-instance-role"},
+		SageMakerRoles: []string{"arn:aws:iam::123456789012:role/service-role/my-sagemaker-role"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range mustGrants(t, doc) {
+		if !strings.EqualFold(g.Effect, "Allow") || !strings.HasPrefix(g.Action, "iam:") {
+			continue
+		}
+		fsxSLR := g.Action == "iam:CreateServiceLinkedRole" &&
+			strings.HasSuffix(g.Resource, ":role/aws-service-role/fsx.amazonaws.com/*") &&
+			strings.Contains(g.Condition, `"iam:AWSServiceName":"fsx.amazonaws.com"`)
+		if (iamcoverage.IsIAMWrite(g.Action) || strings.Contains(g.Action, "*")) && !fsxSLR {
+			t.Errorf("the runtime policy grants the IAM write %s on %s", g.Action, g.Resource)
+		}
+	}
+}
+
+// TestIsIAMWrite pins which IAM actions count as writes.
+func TestIsIAMWrite(t *testing.T) {
+	for action, want := range map[string]bool{
+		"iam:CreatePolicy": true, "iam:PutRolePermissionsBoundary": true, "iam:DeletePolicy": true,
+		"iam:TagPolicy": true, "iam:AttachRolePolicy": true, "iam:CreateServiceLinkedRole": true,
+		"iam:GetRole": false, "iam:ListRolePolicies": false, "iam:SimulatePrincipalPolicy": false,
+		"iam:PassRole": false, "ec2:CreateTags": false, "s3:PutObject": false,
+	} {
+		if got := iamcoverage.IsIAMWrite(action); got != want {
+			t.Errorf("IsIAMWrite(%s) = %v, want %v", action, got, want)
+		}
 	}
 }
 

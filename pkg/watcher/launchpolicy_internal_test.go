@@ -95,13 +95,17 @@ func TestSpawn_RefusesEditedPrivilegedConfig(t *testing.T) {
 	}
 }
 
-// TestSpawn_AlwaysNamesAnAdministratorProfile: the launch always carries an
-// instance profile, so spawn's launcher never runs its own IAM setup.
+// TestSpawn_AlwaysNamesAnAdministratorProfile: every launch carries an
+// instance profile, so spawn's launcher never runs its own IAM setup
+// (SetupSporedIAMRole, which writes IAM). Spawn and LaunchScheduled are the
+// only callers of the AZ sweep that reaches launcher.Provision; the IAM
+// coverage gates cut spawn's setup out of the poller's inventory on the
+// strength of this test (internal/iamcoverage SkipSpawnIAMSetup, #387).
 func TestSpawn_AlwaysNamesAnAdministratorProfile(t *testing.T) {
 	for role, want := range map[string]string{"": DefaultInstanceRoleName, "my-gpu-role": "my-gpu-role"} {
-		var got string
+		var got []string
 		sp := newSpawnerWithProvision(func(_ context.Context, _ *spawnaws.Client, cfg spawnaws.LaunchConfig, _ launcher.Options) (*spawnaws.LaunchResult, error) {
-			got = cfg.IamInstanceProfile
+			got = append(got, cfg.IamInstanceProfile)
 			return &spawnaws.LaunchResult{InstanceID: "i-x"}, nil
 		})
 		raw, _ := json.Marshal(SpawnConfigFile{InstanceType: "g5.xlarge", Region: "us-east-1", IAMRole: role})
@@ -109,8 +113,11 @@ func TestSpawn_AlwaysNamesAnAdministratorProfile(t *testing.T) {
 		if err := sp.Spawn(context.Background(), &Watch{WatchID: "w-1", LaunchConfigJSON: raw}, m); err != nil {
 			t.Fatalf("Spawn(%q): %v", role, err)
 		}
-		if got != want {
-			t.Errorf("iam_role %q: IamInstanceProfile = %q, want %q", role, got, want)
+		if _, err := sp.LaunchScheduled(context.Background(), &ScheduledLaunch{ScheduleID: "sl-1", Region: "us-east-1", LaunchConfigJSON: raw}); err != nil {
+			t.Fatalf("LaunchScheduled(%q): %v", role, err)
+		}
+		if len(got) != 2 || got[0] != want || got[1] != want {
+			t.Errorf("iam_role %q: IamInstanceProfile (Spawn, LaunchScheduled) = %q, want %q for both", role, got, want)
 		}
 	}
 }

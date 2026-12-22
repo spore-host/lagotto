@@ -398,6 +398,12 @@ func TestServiceGuardDoesNotBlindTheEvaluators(t *testing.T) {
 // policies, counted without whitespace.
 const maxRoleInlineChars = 10240
 
+// runtimePolicyHeadroom is the room the runtime policy must leave under
+// maxRoleInlineChars with the generous authorizations below. It was 1500 until
+// spawn's VPC Block Public Access reads (#387) took the policy to 8872
+// characters there, 1368 under the limit.
+const runtimePolicyHeadroom = 1300
+
 // TestRolePoliciesFitTheInlineLimit: PutRolePolicy fails once a role's inline
 // policies together pass 10,240 characters. The poller role, with a generous
 // set of authorizations, and the invoke role's two policies, each leave room.
@@ -411,8 +417,9 @@ func TestRolePoliciesFitTheInlineLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(runtime); n > maxRoleInlineChars-1500 {
-		t.Errorf("the runtime policy is %d characters with 10 instance and 10 SageMaker roles, within 1500 of IAM's %d", n, maxRoleInlineChars)
+	if n := len(runtime); n > maxRoleInlineChars-runtimePolicyHeadroom {
+		t.Errorf("the runtime policy is %d characters with 10 instance and 10 SageMaker roles, within %d of IAM's %d",
+			n, runtimePolicyHeadroom, maxRoleInlineChars)
 	}
 	invoke, err := SchedulerInvokePolicyDocument("aws", tdAccount)
 	if err != nil {

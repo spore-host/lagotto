@@ -19,10 +19,11 @@ type TestEnv struct {
 	AWSConfig aws.Config
 }
 
-// SubstrateServer starts a Substrate emulator and returns a TestEnv.
-func SubstrateServer(t *testing.T) *TestEnv {
+// SubstrateServer starts a Substrate emulator, with opts, and returns a
+// TestEnv.
+func SubstrateServer(t *testing.T, opts ...substrate.TestServerOption) *TestEnv {
 	t.Helper()
-	ts := substrate.StartTestServer(t)
+	ts := substrate.StartTestServer(t, opts...)
 
 	cfg, err := awsconfig.LoadDefaultConfig(
 		context.Background(),

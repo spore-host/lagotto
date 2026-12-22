@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Built on spawn v0.181.0 and substrate v0.137.0** (#387), with the AWS SDK,
+  truffle v0.64.1, pflag and x/tools updates Dependabot #359 proposed. Run
+  `lagotto setup` again after upgrading: the poller's runtime policy gains
+  read-only grants the new launch path needs (below).
+- **The poller may read what spawn's VPC Block Public Access preflight reads**
+  (#387): `ec2:DescribeVpcBlockPublicAccessOptions`,
+  `ec2:DescribeVpcBlockPublicAccessExclusions`, `ec2:DescribeRouteTables`,
+  `ec2:DescribeVpcEndpoints` and `ec2:DescribeNatGateways`, all read-only.
+  spawn runs the preflight before every launch with a public IP (spawn#1691).
+  Without these reads it cannot tell whether a subnet blocks public access, and
+  an instance launched into one retires at boot. `ec2:DescribeRouteTables` was
+  granted only through FSx before; it is now granted outright.
+- **`lagotto setup` creates spawn's permissions boundary,
+  `spore-host/spawn-instance-boundary`, when the account has none** (#387).
+  spawn's library, which setup has complete each instance role, now creates
+  it and sets it on the role. The boundary is spawn's: it is tagged
+  `spore-host:managed-by=spawn` and `spore-host:permanent=true`, and only
+  `spawn setup-account --remove` removes it. `lagotto footprint` does not
+  list it, and `lagotto teardown` never deletes it. The same goes for spawn's
+  `spore-host/spored-*` policies, which spawn now attaches to an instance
+  role in place of the inline `spored-baseline-policy`.
+
+### Fixed
+
+- **The poller still makes no IAM write on spawn v0.181.0** (#387). spawn's
+  launcher sets up IAM itself (the `spored-instance-role`, its grants and the
+  account's permissions boundary) only for a launch that names no instance
+  profile, and every launch lagotto makes names one that `lagotto setup`
+  provisioned. The IAM coverage gate now leaves that setup out of the
+  poller's reachable calls, and fails if any other code could reach it, if
+  the poller or `lagotto poll` could reach an IAM write, or if any command but
+  `lagotto setup` could reach one of spawn's IAM writes. A test also pins that
+  both of the poller's launch paths name a profile.
+
 ## [0.79.0] - 2026-12-20
 
 ### Added

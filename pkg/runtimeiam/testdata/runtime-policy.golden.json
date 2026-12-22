@@ -59,6 +59,11 @@
         "ssm:GetParameter",
         "ssm:GetParameters",
         "ec2:DescribeAddresses",
+        "ec2:DescribeVpcBlockPublicAccessOptions",
+        "ec2:DescribeVpcBlockPublicAccessExclusions",
+        "ec2:DescribeRouteTables",
+        "ec2:DescribeVpcEndpoints",
+        "ec2:DescribeNatGateways",
         "pricing:GetProducts",
         "pricing:GetAttributeValues",
         "servicequotas:GetServiceQuota",
@@ -193,7 +198,6 @@
     {
       "Effect": "Allow",
       "Action": [
-        "ec2:DescribeRouteTables",
         "ec2:GetSecurityGroupsForVpc"
       ],
       "Resource": "*",
