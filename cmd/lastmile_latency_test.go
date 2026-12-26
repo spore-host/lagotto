@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strings"
 	"sync"
@@ -46,8 +47,16 @@ import (
 //     account's IAM, takes about 13 s (live: 12.9-13.8 s).
 //   - An IAM call takes lmIAMLatency (0.2 s), as us-east-1's do: the 4.7 s
 //     a one-region footprint took live is about 22 such calls plus the CLI's
-//     start. Each probe and each delete is the number of IAM calls the real
-//     one makes (lmProbeCalls, lmDeleteCalls).
+//     start. Each probe is the number of IAM calls the real one makes
+//     (lmProbeCalls), and each delete at least as many as the real one
+//     (lmDeleteCalls: the roles with their policies, lagotto-cli-user with
+//     five versions, IAM's limit).
+//   - With the slow tail on (lmTail), each call's time is its latency
+//     scaled by one of lmJitter's factors, the same for the same call in
+//     every run: a little under, mostly, and one call in sixteen 2.5 times
+//     over. The mean is 1, so the calibration holds; a fan-out to every
+//     region, though, takes its slowest call, so the tail is a harsher
+//     account than the live one, whose fan-outs the calibration measured.
 //
 // The account is cycle A's, after the poller removed its region: the global
 // item ACTIVE from a deploy long past its grace, spawn's global item beside
@@ -93,19 +102,63 @@ var lmRegionCalls = map[string]int{
 	"TeardownJobs": 1, "Holds": 1, "Jobs": 1, "LegacyStack": 1, "BucketTags": 1,
 }
 
-// lmProbeCalls and lmDeleteCalls are the IAM (or, for the group, Scheduler)
-// requests each probe and each delete makes: runtimeiam.CanDeleteRole's
-// five, and deleteRole's list, inline-policy delete, list and delete; and so
-// on.
-var (
-	lmProbeCalls  = map[string]int{"role": 5, "profile": 3, "policy": 5, "group": 2}
-	lmDeleteCalls = map[string]int{"role": 4, "profile": 3, "policy": 4, "group": 2}
-)
+// lmProbeCalls are the IAM (or, for the group, Scheduler) requests each
+// probe makes: runtimeiam.CanDeleteRole's five, one of each kind of call
+// deleteRole makes; CanDeleteInstanceProfile's three for lagotto's own
+// profile; cliiam.CanDeletePolicy's five; CanDeleteScheduleGroup's two.
+var lmProbeCalls = map[string]int{"role": 5, "profile": 3, "policy": 5, "group": 2}
 
-// lmSleep waits d, or until ctx ends, and then returns ctx's error, as an
-// SDK call cut off by its context does.
-func lmSleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
+// lmDeleteCalls are the requests each delete makes, at least: deleteRole's
+// two lists, a delete of each inline policy and a detach of each managed
+// one, and the role's delete (the poller role holds one of each, the invoke
+// role two inline, the instance role two managed, here with an inline one
+// more); deleteProfile's read, its role's removal and its delete;
+// cliiam.DeletePolicy's read, its two lists, a delete of each of four
+// versions but the default (of five, IAM's limit) and the policy's delete;
+// the group's list and delete.
+var lmDeleteCalls = map[string]int{
+	"role " + runtimeiam.RoleName: 5, "role " + runtimeiam.SchedulerInvokeRoleName: 5, "role " + runtimeiam.InstanceRoleName: 6,
+	"profile": 3, "policy": 8, "group": 2,
+}
+
+// lmJitter is each call's time as a share of its latency, with the slow
+// tail switched on (lmTail): most calls a little under, one in sixteen 2.5
+// times over. Its mean is 1.
+var lmJitter = [...]float64{0.8, 0.9, 1.0, 0.85, 0.95, 0.9, 0.8, 1.0, 2.5, 0.9, 0.85, 0.95, 0.9, 0.8, 1.0, 0.9}
+
+// lmTail is the slow tail's switch, and each call's draw from lmJitter: the
+// n-th call of a kind (key: the region and the request, or the resource)
+// takes the factor its hash picks, so every run draws the same factor for
+// the same call, whichever goroutine makes it first.
+var lmTail struct {
+	mu    sync.Mutex
+	on    bool
+	calls map[string]int
+	slow  int // calls drawn at the tail
+}
+
+func lmFactor(key string) float64 {
+	lmTail.mu.Lock()
+	defer lmTail.mu.Unlock()
+	if !lmTail.on {
+		return 1
+	}
+	n := lmTail.calls[key]
+	lmTail.calls[key] = n + 1
+	h := fnv.New32a()
+	_, _ = fmt.Fprintf(h, "%s#%d", key, n) // a hash's Write never fails
+	f := lmJitter[h.Sum32()%uint32(len(lmJitter))]
+	if f > 2 {
+		lmTail.slow++
+	}
+	return f
+}
+
+// lmSleep waits d, scaled by key's draw from lmJitter (lmFactor), or until
+// ctx ends, and then returns ctx's error, as an SDK call cut off by its
+// context does.
+func lmSleep(ctx context.Context, key string, d time.Duration) error {
+	t := time.NewTimer(time.Duration(lmFactor(key) * float64(d)))
 	defer t.Stop()
 	select {
 	case <-t.C:
@@ -113,6 +166,16 @@ func lmSleep(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// lmCalls is n calls of key, one after another, each taking each (lmSleep).
+func lmCalls(ctx context.Context, key string, n int, each time.Duration) error {
+	for range n {
+		if err := lmSleep(ctx, key, each); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // lmLatencyModel is the account at its live latencies.
@@ -134,9 +197,18 @@ func (m *lmLatencyModel) footprintCall(region string, n int) time.Duration {
 	return time.Duration(float64(n) * lmGatherFactor * float64(lmCallLatency[region]))
 }
 
-// newLatencyModel installs the model in w's seams, with reap switched on.
-func newLatencyModel(t *testing.T, w *lmWorld) *lmLatencyModel {
+// newLatencyModel installs the model in w's seams, with reap switched on,
+// and lmJitter's slow tail if tail.
+func newLatencyModel(t *testing.T, w *lmWorld, tail bool) *lmLatencyModel {
 	t.Helper()
+	lmTail.mu.Lock()
+	lmTail.on, lmTail.calls, lmTail.slow = tail, map[string]int{}, 0
+	lmTail.mu.Unlock()
+	t.Cleanup(func() {
+		lmTail.mu.Lock()
+		lmTail.on = false
+		lmTail.mu.Unlock()
+	})
 	m := &lmLatencyModel{t: t, w: w, tables: map[string]*lifecycletest.Fake{}}
 	for _, r := range lmAWSDefaultRegions {
 		m.tables[r] = lifecycletest.New()
@@ -159,15 +231,17 @@ func newLatencyModel(t *testing.T, w *lmWorld) *lmLatencyModel {
 	lastMileReap = true
 	lastMileBudget = lastmile.DefaultBudget
 	lastMileRegions = func(ctx context.Context, _ aws.Config, _ string) ([]string, error) {
-		if err := lmSleep(ctx, m.call(lmEast)); err != nil { // DescribeRegions
+		if err := lmSleep(ctx, "DescribeRegions", m.call(lmEast)); err != nil {
 			return nil, err
 		}
 		return append([]string(nil), lmAWSDefaultRegions...), nil
 	}
-	w.api = func(region string) lifecycle.API { return lmTable{Fake: m.tables[region], d: m.call(region)} }
+	w.api = func(region string) lifecycle.API {
+		return lmTable{Fake: m.tables[region], region: region, d: m.call(region)}
+	}
 	newLifecycleClient = func(_ aws.Config, owner string) (*lifecycle.Client, error) {
 		return lifecycle.New(lifecycle.Options{
-			DynamoDB:      func(r string) (lifecycle.API, error) { return lmTable{Fake: m.tables[r], d: m.call(r)}, nil },
+			DynamoDB:      func(r string) (lifecycle.API, error) { return lmTable{Fake: m.tables[r], region: r, d: m.call(r)}, nil },
 			ControlRegion: lmEast, Owner: owner, Now: w.clock,
 		})
 	}
@@ -213,6 +287,23 @@ func newLatencyModel(t *testing.T, w *lmWorld) *lmLatencyModel {
 
 func (m *lmLatencyModel) source() inventory.Source { return lmSource{Source: m.src, m: m} }
 
+// global is lagotto's global item, read without the model's latency.
+func (m *lmLatencyModel) global(t *testing.T) lifecycle.Item {
+	t.Helper()
+	c, err := lifecycle.New(lifecycle.Options{
+		DynamoDB:      func(r string) (lifecycle.API, error) { return m.tables[r], nil },
+		ControlRegion: lmEast, Owner: "the test", Now: m.w.clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, _, err := c.Get(context.Background(), tags.ToolLagotto, lifecycle.ScopeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return it
+}
+
 func (m *lmLatencyModel) record(list *[]string, what string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -222,67 +313,68 @@ func (m *lmLatencyModel) record(list *[]string, what string) {
 // lmTable is a region's lifecycle table, each call lmCallLatency long.
 type lmTable struct {
 	*lifecycletest.Fake
-	d time.Duration
+	region string
+	d      time.Duration
 }
 
 func (t lmTable) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" GetItem", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.GetItem(ctx, in, o...)
 }
 
 func (t lmTable) Scan(ctx context.Context, in *dynamodb.ScanInput, o ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" Scan", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.Scan(ctx, in, o...)
 }
 
 func (t lmTable) DescribeTable(ctx context.Context, in *dynamodb.DescribeTableInput, o ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" DescribeTable", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.DescribeTable(ctx, in, o...)
 }
 
 func (t lmTable) CreateTable(ctx context.Context, in *dynamodb.CreateTableInput, o ...func(*dynamodb.Options)) (*dynamodb.CreateTableOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" CreateTable", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.CreateTable(ctx, in, o...)
 }
 
 func (t lmTable) DeleteTable(ctx context.Context, in *dynamodb.DeleteTableInput, o ...func(*dynamodb.Options)) (*dynamodb.DeleteTableOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" DeleteTable", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.DeleteTable(ctx, in, o...)
 }
 
 func (t lmTable) PutItem(ctx context.Context, in *dynamodb.PutItemInput, o ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" PutItem", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.PutItem(ctx, in, o...)
 }
 
 func (t lmTable) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" UpdateItem", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.UpdateItem(ctx, in, o...)
 }
 
 func (t lmTable) DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, o ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" DeleteItem", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.DeleteItem(ctx, in, o...)
 }
 
 func (t lmTable) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
-	if err := lmSleep(ctx, t.d); err != nil {
+	if err := lmSleep(ctx, t.region+" TransactWriteItems", t.d); err != nil {
 		return nil, err
 	}
 	return t.Fake.TransactWriteItems(ctx, in, o...)
@@ -295,14 +387,14 @@ type lmSource struct {
 }
 
 func (s lmSource) EnabledRegions(ctx context.Context) ([]string, error) {
-	if err := lmSleep(ctx, s.m.call(lmEast)); err != nil { // DescribeRegions
+	if err := lmSleep(ctx, "DescribeRegions", s.m.call(lmEast)); err != nil {
 		return nil, err
 	}
 	return s.Source.EnabledRegions(ctx)
 }
 
 func (s lmSource) ArtifactBucketRegions(ctx context.Context, acct string) ([]string, error) {
-	if err := lmSleep(ctx, s.m.footprintCall(lmEast, 1)); err != nil { // ListBuckets
+	if err := lmSleep(ctx, "ListBuckets", s.m.footprintCall(lmEast, 1)); err != nil {
 		return nil, err
 	}
 	return s.Source.ArtifactBucketRegions(ctx, acct)
@@ -325,7 +417,7 @@ type lmRegion struct {
 }
 
 func (r lmRegion) wait(ctx context.Context, method string, extra int) error {
-	return lmSleep(ctx, r.m.footprintCall(r.region, lmRegionCalls[method]+extra))
+	return lmCalls(ctx, r.region+" "+method, lmRegionCalls[method]+extra, r.m.footprintCall(r.region, 1))
 }
 
 func (r lmRegion) Tables(ctx context.Context, o inventory.Options) ([]inventory.Table, error) {
@@ -418,7 +510,7 @@ func (r lmRegion) BucketTags(ctx context.Context, region, acct string) (map[stri
 type lmAccountSource struct{ inventory.AccountSource }
 
 func (a lmAccountSource) Role(ctx context.Context, name string) (*inventory.Item, error) {
-	if err := lmSleep(ctx, lmIAMLatency); err != nil {
+	if err := lmSleep(ctx, "GetRole "+name, lmIAMLatency); err != nil {
 		return nil, err
 	}
 	return a.AccountSource.Role(ctx, name)
@@ -426,21 +518,21 @@ func (a lmAccountSource) Role(ctx context.Context, name string) (*inventory.Item
 
 func (a lmAccountSource) InstanceProfilesForRole(ctx context.Context, role string) ([]inventory.Profile, error) {
 	p, err := a.AccountSource.InstanceProfilesForRole(ctx, role)
-	if werr := lmSleep(ctx, time.Duration(1+len(p))*lmIAMLatency); werr != nil {
+	if werr := lmCalls(ctx, "InstanceProfilesForRole "+role, 1+len(p), lmIAMLatency); werr != nil {
 		return nil, werr
 	}
 	return p, err
 }
 
 func (a lmAccountSource) InstanceProfile(ctx context.Context, name string) (*inventory.Profile, error) {
-	if err := lmSleep(ctx, lmIAMLatency); err != nil {
+	if err := lmSleep(ctx, "GetInstanceProfile "+name, lmIAMLatency); err != nil {
 		return nil, err
 	}
 	return a.AccountSource.InstanceProfile(ctx, name)
 }
 
 func (a lmAccountSource) AuthorizedRoles(ctx context.Context) ([]string, error) {
-	if err := lmSleep(ctx, lmIAMLatency); err != nil { // GetRolePolicy
+	if err := lmSleep(ctx, "GetRolePolicy", lmIAMLatency); err != nil {
 		return nil, err
 	}
 	return a.AccountSource.AuthorizedRoles(ctx)
@@ -448,14 +540,14 @@ func (a lmAccountSource) AuthorizedRoles(ctx context.Context) ([]string, error) 
 
 func (a lmAccountSource) TaggedInstanceProfiles(ctx context.Context) ([]inventory.Profile, error) {
 	p, err := a.AccountSource.TaggedInstanceProfiles(ctx)
-	if werr := lmSleep(ctx, time.Duration(1+len(p))*lmIAMLatency); werr != nil {
+	if werr := lmCalls(ctx, "ListInstanceProfiles", 1+len(p), lmIAMLatency); werr != nil {
 		return nil, werr
 	}
 	return p, err
 }
 
 func (a lmAccountSource) CLIPolicy(ctx context.Context) (*inventory.Item, int32, error) {
-	if err := lmSleep(ctx, lmIAMLatency); err != nil {
+	if err := lmSleep(ctx, "GetPolicy", lmIAMLatency); err != nil {
 		return nil, 0, err
 	}
 	return a.AccountSource.CLIPolicy(ctx)
@@ -465,27 +557,31 @@ func (a lmAccountSource) CLIPolicy(ctx context.Context) (*inventory.Item, int32,
 // IAM calls as the real one makes.
 type lmAccountDeleter struct{ m *lmLatencyModel }
 
-func (d lmAccountDeleter) iam(ctx context.Context, n int) error {
-	return lmSleep(ctx, time.Duration(n)*lmIAMLatency)
+func (d lmAccountDeleter) iam(ctx context.Context, key string, n int) error {
+	return lmCalls(ctx, key, n, lmIAMLatency)
 }
 
 func (d lmAccountDeleter) CanDeleteRole(ctx context.Context, n string) error {
 	d.m.record(&d.m.probed, "role "+n)
-	return d.iam(ctx, lmProbeCalls["role"])
+	return d.iam(ctx, "probe role "+n, lmProbeCalls["role"])
 }
 
 func (d lmAccountDeleter) CanDeleteInstanceProfile(ctx context.Context, n string) error {
 	d.m.record(&d.m.probed, "profile "+n)
-	return d.iam(ctx, lmProbeCalls["profile"])
+	return d.iam(ctx, "probe profile "+n, lmProbeCalls["profile"])
 }
 
 func (d lmAccountDeleter) CanDeletePolicy(ctx context.Context) error {
 	d.m.record(&d.m.probed, "policy")
-	return d.iam(ctx, lmProbeCalls["policy"])
+	return d.iam(ctx, "probe policy", lmProbeCalls["policy"])
 }
 
 func (d lmAccountDeleter) DeleteRole(ctx context.Context, n string) (bool, error) {
-	if err := d.iam(ctx, lmDeleteCalls["role"]); err != nil {
+	calls, ok := lmDeleteCalls["role "+n]
+	if !ok {
+		return false, fmt.Errorf("the model has no delete of role %s", n)
+	}
+	if err := d.iam(ctx, "delete role "+n, calls); err != nil {
 		return false, err
 	}
 	d.m.record(&d.m.deleted, "role "+n)
@@ -493,7 +589,7 @@ func (d lmAccountDeleter) DeleteRole(ctx context.Context, n string) (bool, error
 }
 
 func (d lmAccountDeleter) DeleteInstanceProfile(ctx context.Context, n string) (bool, error) {
-	if err := d.iam(ctx, lmDeleteCalls["profile"]); err != nil {
+	if err := d.iam(ctx, "delete profile "+n, lmDeleteCalls["profile"]); err != nil {
 		return false, err
 	}
 	d.m.record(&d.m.deleted, "profile "+n)
@@ -501,7 +597,7 @@ func (d lmAccountDeleter) DeleteInstanceProfile(ctx context.Context, n string) (
 }
 
 func (d lmAccountDeleter) DeletePolicy(ctx context.Context) (cliiam.Deletion, error) {
-	if err := d.iam(ctx, lmDeleteCalls["policy"]); err != nil {
+	if err := d.iam(ctx, "delete policy", lmDeleteCalls["policy"]); err != nil {
 		return cliiam.Deletion{}, err
 	}
 	d.m.record(&d.m.deleted, "policy")
@@ -517,11 +613,11 @@ type lmRegionDeleter struct {
 
 func (d lmRegionDeleter) CanDeleteScheduleGroup(ctx context.Context, n string) error {
 	d.m.record(&d.m.probed, d.region+" group "+n)
-	return lmSleep(ctx, d.m.footprintCall(d.region, lmProbeCalls["group"]))
+	return lmCalls(ctx, d.region+" probe group "+n, lmProbeCalls["group"], d.m.footprintCall(d.region, 1))
 }
 
 func (d lmRegionDeleter) DeleteScheduleGroup(ctx context.Context, n string) (bool, error) {
-	if err := lmSleep(ctx, d.m.footprintCall(d.region, lmDeleteCalls["group"])); err != nil {
+	if err := lmCalls(ctx, d.region+" delete group "+n, lmDeleteCalls["group"], d.m.footprintCall(d.region, 1)); err != nil {
 		return false, err
 	}
 	d.m.record(&d.m.deleted, d.region+" group "+n)
@@ -622,7 +718,10 @@ func lmPoolTime(n int, each func(string) time.Duration) time.Duration {
 // pre-flight measured, a last mile whose global scope is past its grace
 // claims the global lease and removes the account-wide resources inside the
 // hook's budget (lastmile.DefaultBudget), with every check it makes before
-// and under the lease.
+// and under the lease; and the claim is only of what it can finish: the
+// run under the lease takes no more than it budgeted before the claim, at
+// those latencies and with a slow tail on them. With the tail, a run that
+// cannot fit says so before the claim and deletes nothing.
 func TestLastMileAccountWideAtLiveLatency(t *testing.T) {
 	// The model is the live account's, calibrated against the live
 	// numbers: lastmile.Run's sweep, one region after another, and a
@@ -641,9 +740,51 @@ func TestLastMileAccountWideAtLiveLatency(t *testing.T) {
 	if sweep < 8500*time.Millisecond || sweep > 10*time.Second || gather8 < 12*time.Second || gather8 > 14*time.Second {
 		t.Fatalf("the model is off the live numbers: a sweep of %s (live 9.25 s), a gather 8 at a time of %s (live 12.9-13.8 s)", sweep, gather8)
 	}
+	mean := 0.0
+	for _, f := range lmJitter {
+		mean += f / float64(len(lmJitter))
+	}
+	if mean < 0.999 || mean > 1.001 {
+		t.Fatalf("the tail's mean is %.3f, not 1: the model would be off the live numbers", mean)
+	}
+	t.Logf("model: sweep %s, gather 8 at a time %s", sweep, gather8)
 
+	t.Run("at the live latencies", func(t *testing.T) {
+		out, m := lmRunHook(t, false)
+		if _, claimed := out.first("account-wide REAP claim=ok"); !claimed {
+			end, _ := out.first("account-wide REAP outcome=")
+			t.Fatalf("not claimed (%s at %s)", end.text, end.at.Round(time.Millisecond))
+		}
+		lmCheckClaimed(t, out, m)
+	})
+	t.Run("with a slow tail", func(t *testing.T) {
+		out, m := lmRunHook(t, true)
+		if _, claimed := out.first("account-wide REAP claim=ok"); claimed {
+			lmCheckClaimed(t, out, m)
+			return
+		}
+		// It did not fit: it said so before the claim, and changed nothing
+		// it could not finish.
+		end, ok := out.first("account-wide REAP outcome=cannot-finish")
+		if !ok || !strings.Contains(end.text, "a claimed run needs") {
+			t.Errorf("neither claimed nor short of time before the claim:\n%s", out)
+		}
+		t.Logf("not claimed, at %s: %s", end.at.Round(time.Millisecond), end.text)
+		if len(m.deleted) != 0 {
+			t.Errorf("deleted %v without the claim", m.deleted)
+		}
+		if g := m.global(t); g.Lease != nil {
+			t.Errorf("the global lease is held: %+v", g)
+		}
+	})
+}
+
+// lmRunHook runs the hook once in a new model of the account (with lmJitter's
+// slow tail if tail), and returns its --verbose output.
+func lmRunHook(t *testing.T, tail bool) (*lmStamped, *lmLatencyModel) {
+	t.Helper()
 	w := newLMWorld(t)
-	m := newLatencyModel(t, w)
+	m := newLatencyModel(t, w, tail)
 	verbose = true
 	out := &lmStamped{}
 	cmd := listCmdForTest(t)
@@ -654,19 +795,34 @@ func TestLastMileAccountWideAtLiveLatency(t *testing.T) {
 	runLastMile(cmd)
 	took := time.Since(out.start)
 	lastMileInFlight.Wait()
-	t.Logf("model: sweep %s, gather 8 at a time %s; the hook took %s; lastmile.Run %s; gathers %v\n%s",
-		sweep, gather8, took.Round(time.Millisecond), w.result.Duration.Round(time.Millisecond), m.gathers, out)
+	lmTail.mu.Lock()
+	slow := lmTail.slow
+	lmTail.mu.Unlock()
+	t.Logf("the hook took %s; lastmile.Run %s; gathers %v; %d calls at the tail\n%s",
+		took.Round(time.Millisecond), w.result.Duration.Round(time.Millisecond), m.gathers, slow, out)
+	if took > lastmile.DefaultBudget {
+		t.Errorf("the hook took %s, over its %s budget", took, lastmile.DefaultBudget)
+	}
+	if strings.Contains(out.String(), "not finished within its") {
+		t.Errorf("the hook stopped waiting:\n%s", out)
+	}
+	return out, m
+}
 
-	claim, claimed := out.first("account-wide REAP claim=ok")
+// lmCheckClaimed checks a run that claimed the global lease: it removed the
+// account-wide resources inside the hook's budget, in no more than it
+// budgeted for the run under the lease.
+func lmCheckClaimed(t *testing.T, out *lmStamped, m *lmLatencyModel) {
+	t.Helper()
+	claim, _ := out.first("account-wide REAP claim=ok")
 	done, removed := out.first("account-wide REAP outcome=removed")
-	if !claimed || !removed {
+	if !removed {
 		end, _ := out.first("account-wide REAP outcome=")
-		t.Fatalf("not claimed and removed (%s at %s)", end.text, end.at.Round(time.Millisecond))
+		t.Fatalf("claimed, not removed (%s at %s)", end.text, end.at.Round(time.Millisecond))
 	}
-	if done.at >= lastmile.DefaultBudget || took > lastmile.DefaultBudget {
-		t.Errorf("removed at %s, the hook done at %s: over the %s budget", done.at, took, lastmile.DefaultBudget)
+	if done.at >= lastmile.DefaultBudget {
+		t.Errorf("removed at %s: over the %s budget", done.at, lastmile.DefaultBudget)
 	}
-	t.Logf("claim=ok at %s, removed at %s", claim.at.Round(time.Millisecond), done.at.Round(time.Millisecond))
 	// What it budgeted before the claim covers what the run under the lease
 	// took: the claim is only of what it can finish.
 	_, after, _ := strings.Cut(claim.text, " need=")
@@ -674,9 +830,13 @@ func TestLastMileAccountWideAtLiveLatency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no need on the claim line %q: %v", claim.text, err)
 	}
-	if under := done.at - claim.at; under > need {
+	under := done.at - claim.at
+	if under > need {
 		t.Errorf("the run under the lease took %s, over the %s budgeted for it", under.Round(time.Millisecond), need)
 	}
+	t.Logf("claim=ok at %s, removed at %s; under the lease %s of the %s budgeted (%s spare); %s of the hook's %s left",
+		claim.at.Round(time.Millisecond), done.at.Round(time.Millisecond), under.Round(time.Millisecond), need,
+		(need - under).Round(time.Millisecond), (lastmile.DefaultBudget - done.at).Round(time.Millisecond), lastmile.DefaultBudget)
 	sort.Strings(m.deleted)
 	want := []string{"policy", "profile " + runtimeiam.InstanceRoleName, "role " + runtimeiam.InstanceRoleName,
 		"role " + runtimeiam.RoleName, "role " + runtimeiam.SchedulerInvokeRoleName, lmEast + " group " + runtimeiam.TeardownScheduleGroup}
@@ -689,8 +849,5 @@ func TestLastMileAccountWideAtLiveLatency(t *testing.T) {
 	}
 	if g := m.tables[lmEast].Item(lifecycle.TableName, lifecycle.ItemKey(tags.ToolLagotto, lifecycle.ScopeGlobal)); g != nil {
 		t.Errorf("the global item is left: %v", g)
-	}
-	if strings.Contains(out.String(), "not finished within its") {
-		t.Errorf("the hook stopped waiting:\n%s", out)
 	}
 }

@@ -315,6 +315,16 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 	// limit and the back-off for both, as it did before. Report mode keeps
 	// the order: its lifecycle client is shared, and stops at the first
 	// AccessDenied (readOnlyLifecycle), so lagotto-cli-user is refused once.
+	//
+	// One overlap the order ruled out, and benign (lagotto#393 review):
+	// lastmile.Run may close a table it finds empty just as the account-wide
+	// teardown starts the global scope's grace in it, whose idle record is
+	// then the table's first item. If the close's sentinel is first, the
+	// idle write is refused (lifecycle.ErrTableClosing: "the control region's
+	// lifecycle table is closing") and the grace starts on a later run; if
+	// the idle record is first, the close finds it and keeps the table.
+	// Either way nothing in use is removed; only the grace's start can wait
+	// a run.
 	var sweep sync.WaitGroup
 	sweep.Add(1)
 	defer sweep.Wait() // even if the account-wide teardown panics

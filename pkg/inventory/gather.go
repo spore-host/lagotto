@@ -150,7 +150,7 @@ func Gather(ctx context.Context, src Source, accountID string, scope Scope, o Op
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			f.Regions[i], warnings[i] = gatherRegion(ctx, src.Region(region), region, o)
+			f.Regions[i], warnings[i] = gatherRegionSafely(ctx, src, region, o)
 		}(i, region)
 	}
 	wg.Wait()
@@ -261,8 +261,33 @@ func gatherStacks(ctx context.Context, src Source, a Account, warnings []string)
 	return stacks, warnings
 }
 
+// gatherRegionSafely is gatherRegion on src's region, with a panic outside
+// its reads (in src.Region, say) a failure to read the region, as a panic in
+// one of them is a failure of that read: on a goroutine of its own, a panic
+// would end the command after its output (lagotto#393).
+func gatherRegionSafely(ctx context.Context, src Source, region string, o Options) (r Region, warnings []string) {
+	var err error
+	defer func() {
+		if err != nil {
+			r = Region{Region: region, ActivityUnknown: true}
+			warnings = []string{fmt.Sprintf("%s: could not read the region: %v", region, err)}
+		}
+	}()
+	defer recovered(&err)
+	return gatherRegion(ctx, src.Region(region), region, o)
+}
+
+// recovered makes a panic in a read the read's error. It must be deferred
+// directly.
+func recovered(err *error) {
+	if p := recover(); p != nil {
+		*err = fmt.Errorf("internal error (a panic, recovered): %v", p)
+	}
+}
+
 // gatherRegion reads one region. Any failure makes the region's activity
-// unknown, so nothing in it is classed removable on a partial read.
+// unknown, so nothing in it is classed removable on a partial read; a read
+// that panics has failed.
 //
 // Its reads go to different services' endpoints (DynamoDB, Lambda, SNS,
 // CloudWatch Logs, Scheduler, EC2, SageMaker, CloudFormation), so they run at
@@ -288,14 +313,15 @@ func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options
 		schedulesErr, holdsErr, jobsErr, stackErr             error
 		wg                                                    sync.WaitGroup
 	)
-	read := func(f func()) {
+	read := func(err *error, f func()) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer recovered(err)
 			f()
 		}()
 	}
-	read(func() {
+	read(&tablesErr, func() {
 		r.Tables, tablesErr = rs.Tables(ctx, o)
 		present := map[string]bool{}
 		for _, t := range r.Tables {
@@ -310,17 +336,20 @@ func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options
 				scheduled = ""
 			}
 			actRead = true
-			act, actErr = rs.Activity(ctx, watches, scheduled)
+			func() {
+				defer recovered(&actErr)
+				act, actErr = rs.Activity(ctx, watches, scheduled)
+			}()
 		}
 	})
-	read(func() { r.Function, r.FunctionRole, fnErr = rs.Poller(ctx) })
-	read(func() { r.Topic, topicErr = rs.Topic(ctx) })
-	read(func() { r.LogGroup, logErr = rs.LogGroup(ctx) })
-	read(func() { r.Groups, groupsErr = rs.ScheduleGroups(ctx) })
-	read(func() { r.Schedules, schedulesErr = rs.Schedules(ctx) })
-	read(func() { r.Holds, holdsErr = rs.Holds(ctx) })
-	read(func() { r.Jobs, jobsErr = rs.Jobs(ctx) })
-	read(func() { r.Stack, stackErr = rs.LegacyStack(ctx, o.StackName) })
+	read(&fnErr, func() { r.Function, r.FunctionRole, fnErr = rs.Poller(ctx) })
+	read(&topicErr, func() { r.Topic, topicErr = rs.Topic(ctx) })
+	read(&logErr, func() { r.LogGroup, logErr = rs.LogGroup(ctx) })
+	read(&groupsErr, func() { r.Groups, groupsErr = rs.ScheduleGroups(ctx) })
+	read(&schedulesErr, func() { r.Schedules, schedulesErr = rs.Schedules(ctx) })
+	read(&holdsErr, func() { r.Holds, holdsErr = rs.Holds(ctx) })
+	read(&jobsErr, func() { r.Jobs, jobsErr = rs.Jobs(ctx) })
+	read(&stackErr, func() { r.Stack, stackErr = rs.LegacyStack(ctx, o.StackName) })
 	wg.Wait()
 
 	fail("lagotto's tables", tablesErr)

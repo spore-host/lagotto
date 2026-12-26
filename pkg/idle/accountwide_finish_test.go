@@ -441,6 +441,16 @@ func TestAccountWideRoomRightBeforeTheClaim(t *testing.T) {
 		}
 		roomAfter(t, w, d, 1500*time.Millisecond)
 	})
+	t.Run("the deletes are counted as their calls", func(t *testing.T) {
+		// Five probes of 200 ms: 1 s gone, and 1.48 s more counted for the
+		// deletes (the three roles' and the policy's 8/5 of their probes,
+		// the profile's its probe), past the 1.2 s left over the room. A
+		// delete counted as only its probe (1 s) would fit.
+		w := newFinishWorld(t)
+		d := w.deps()
+		d.Deleters.Account = slowProber{awProber: d.Deleters.Account.(awProber), each: 200 * time.Millisecond}
+		roomAfter(t, w, d, 2200*time.Millisecond)
+	})
 	t.Run("the deletes are counted as long as their probes", func(t *testing.T) {
 		// Five probes of 200 ms: 1 s gone, and 1 s more counted for the
 		// deletes, past the 1.5 s over the room.

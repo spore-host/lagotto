@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	fp "github.com/spore-host/libs/footprint"
 
 	"github.com/spore-host/lagotto/pkg/cliiam"
+	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
 )
 
@@ -524,4 +526,75 @@ func TestGatherAccountPanicIsTheCallers(t *testing.T) {
 	}()
 	_, _ = Gather(context.Background(), panickyAccount{realAccount()}, acct, Scope{AllRegions: true}, Options{})
 	t.Error("Gather returned")
+}
+
+// panickyRegions is a Source whose region reads panic: what panics names the
+// read ("<region> <method>"), or the region's source itself ("<region>").
+type panickyRegions struct {
+	*fakeSource
+	panics map[string]bool
+}
+
+func (s panickyRegions) Region(region string) RegionSource {
+	if s.panics[region] {
+		panic("no source for " + region)
+	}
+	return panickyRegion{RegionSource: s.fakeSource.Region(region), region: region, panics: s.panics}
+}
+
+type panickyRegion struct {
+	RegionSource
+	region string
+	panics map[string]bool
+}
+
+func (r panickyRegion) Poller(ctx context.Context) (*Item, string, error) {
+	if r.panics[r.region+" Poller"] {
+		panic("poller boom")
+	}
+	return r.RegionSource.Poller(ctx)
+}
+
+func (r panickyRegion) Activity(ctx context.Context, watches, scheduled string) (Activity, error) {
+	if r.panics[r.region+" Activity"] {
+		panic("activity boom")
+	}
+	return r.RegionSource.Activity(ctx, watches, scheduled)
+}
+
+// TestGatherRegionPanicIsAFailedRead (lagotto#393 review): a region's reads
+// run on goroutines of their own, where a panic would end the command after
+// its output; a read that panics has failed instead (a warning, the region's
+// activity unknown), and the other regions are read as before.
+func TestGatherRegionPanicIsAFailedRead(t *testing.T) {
+	for _, c := range []struct{ panics, warning string }{
+		{"us-west-2 Poller", "us-west-2: could not read the poller " + deploy.PollerFunctionName + ": internal error (a panic, recovered): poller boom"},
+		{"us-west-2 Activity", "us-west-2: could not read the active watches and scheduled launches: internal error (a panic, recovered): activity boom"},
+	} {
+		t.Run(c.panics, func(t *testing.T) {
+			f, err := Gather(context.Background(), panickyRegions{realAccount(), map[string]bool{c.panics: true}}, acct, Scope{AllRegions: true}, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(f.Warnings, c.warning) {
+				t.Errorf("warnings %q, want %q", f.Warnings, c.warning)
+			}
+			for _, r := range f.Regions {
+				if r.ActivityUnknown != (r.Region == "us-west-2") {
+					t.Errorf("%s: ActivityUnknown %t", r.Region, r.ActivityUnknown)
+				}
+			}
+			if len(f.Regions) != 4 || f.Regions[3].Region != "us-west-2" {
+				t.Errorf("regions %+v", f.Regions)
+			}
+		})
+	}
+	// A panic outside the reads, on the region's goroutine, is a failure to
+	// read the region. (Gather's caller reads each region's stacks itself,
+	// on its own goroutine: a panic there is the caller's, as before.)
+	r, w := gatherRegionSafely(context.Background(), panickyRegions{realAccount(), map[string]bool{"us-west-2": true}}, "us-west-2", Options{})
+	want := "us-west-2: could not read the region: internal error (a panic, recovered): no source for us-west-2"
+	if !r.ActivityUnknown || r.Region != "us-west-2" || len(w) != 1 || w[0] != want {
+		t.Errorf("%+v %q, want the region unknown and %q", r, w, want)
+	}
 }

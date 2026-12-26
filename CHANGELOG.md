@@ -31,9 +31,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   region at once, and budgets each part of the claimed run (the footprint read
   again, the re-checks, the deletes and their heartbeats, any dead region's
   item) as long as its read-only twin took in that run: the read, a timed
-  re-check, the permission probes. With `--verbose`, the `claim=ok` line shows
-  that budget (`need=`). Report mode keeps its order and makes the same
-  calls.
+  re-check, the permission probes. A delete is counted as long as its probe
+  and longer by the calls the delete can add: a role's with up to five
+  policies on it, the `lagotto-cli-user` policy's with five versions (IAM's
+  limit). With `--verbose`, the `claim=ok` line shows that budget (`need=`).
+  Report mode keeps its order and makes the same calls.
+- **A read under the global lease that fails, or that the deadline cuts off,
+  suspends the lease instead of giving it back** (#393). Giving it back
+  marks the global scope in use and restarts its 24 h grace, which is right
+  only for something actually in use: a creator's mark, a watch, an armed
+  launch, or an item changed since it was judged. Suspending keeps the grace,
+  so the next run that can read everything resumes at once. A failed read
+  now says what failed and why in its blocker.
+- **A footprint read that panics fails that read instead of crashing the
+  command** (#393). The reads now run on goroutines of their own, where a
+  panic would end the command after its output. Now it gives a warning and
+  marks the region's activity unknown, or, in the account-wide teardown's
+  re-check of each region, a blocker.
 - **A watch, or `setup --instance-role`, can no longer name one of spawn's
   shared `spawn-instance-*` roles** (#385). spawn's own launches rewrite
   those roles' grants, and spawn's reaper deletes their instance profiles once
