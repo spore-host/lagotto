@@ -7,8 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The footprint reads every region at once, and each of a region's reads
+  at once** (#393): `lagotto footprint`, `lagotto teardown`, the last mile,
+  and the poller's read of its own region before an idle teardown. A
+  footprint of the 17 regions AWS enables by default read 8 regions at a
+  time, one read after another, and took 13 to 14 s; now it takes about as
+  long as one region's slowest reads, with the account's IAM read alongside
+  the regions. Each read goes to its own region's endpoint for its own
+  service, so an endpoint sees one or two of them at once (EventBridge
+  Scheduler two), and the IAM reads stay one at a time.
+
 ### Fixed
 
+- **The last mile's account-wide teardown can claim and finish within the
+  hook's 30 s budget** (#393, part of spore-host/libs#79). Reap is not
+  switched on in this release; switched on, a run past the global scope's
+  grace always ended `outcome=cannot-finish`. It ran after the sweep of every
+  region, in what the sweep left of the budget, and budgeted a claim at twice
+  a 13 s footprint read plus a re-check before each delete. It now runs
+  alongside the sweep in reap mode, reads the footprint and re-checks every
+  region at once, and budgets each part of the claimed run (the footprint read
+  again, the re-checks, the deletes and their heartbeats, any dead region's
+  item) as long as its read-only twin took in that run: the read, a timed
+  re-check, the permission probes. A delete is counted as long as its probe
+  and longer by the calls the delete can add: a role's with up to five
+  policies on it, the `lagotto-cli-user` policy's with five versions (IAM's
+  limit). With `--verbose`, the `claim=ok` line shows that budget (`need=`).
+  Report mode keeps its order and makes the same calls.
+- **A read under the global lease that fails, or that the deadline cuts off,
+  suspends the lease instead of giving it back** (#393). Giving it back
+  marks the global scope in use and restarts its 24 h grace, which is right
+  only for something actually in use: a creator's mark, a watch, an armed
+  launch, or an item changed since it was judged. Those still give it back,
+  even past the deadline. Suspending keeps the grace, so the next run that
+  can read everything resumes at once. A failed read now says what failed
+  and why in its blocker.
+- **A footprint read that panics fails that read instead of crashing the
+  command** (#393). The reads now run on goroutines of their own, where a
+  panic would end the command after its output. Now it gives a warning and
+  marks the region's activity unknown, or, in the account-wide teardown's
+  re-check of each region, a blocker.
 - **A watch, or `setup --instance-role`, can no longer name one of spawn's
   shared `spawn-instance-*` roles** (#385). spawn's own launches rewrite
   those roles' grants, and spawn's reaper deletes their instance profiles once

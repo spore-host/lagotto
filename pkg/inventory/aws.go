@@ -420,43 +420,53 @@ func (r *awsRegion) ScheduleGroups(ctx context.Context) ([]Item, error) {
 
 func (r *awsRegion) Schedules(ctx context.Context) ([]Schedule, error) {
 	var out []Schedule
-	list := func(group, prefix string) error {
-		in := &scheduler.ListSchedulesInput{GroupName: aws.String(group)}
-		if prefix != "" {
-			in.NamePrefix = aws.String(prefix)
-		}
-		for page := 0; page < maxPages; page++ {
-			res, err := r.sched.ListSchedules(ctx, in)
-			if err != nil {
-				if group != schedgroup.Default && (schedgroup.IsNotFound(err) || isNotFound(err)) {
-					return nil
-				}
-				return fmt.Errorf("list the schedules in schedule group %s: %w", group, err)
-			}
-			for _, s := range res.Schedules {
-				name := aws.ToString(s.Name)
-				if !strings.HasPrefix(name, prefix) {
-					continue // an endpoint that ignores NamePrefix
-				}
-				sc := Schedule{Group: group, Name: name, State: string(s.State)}
-				if s.Target != nil {
-					sc.TargetARN = aws.ToString(s.Target.Arn)
-				}
-				out = append(out, sc)
-			}
-			if aws.ToString(res.NextToken) == "" {
-				return nil
-			}
-			in.NextToken = res.NextToken
-		}
-		return fmt.Errorf("list the schedules in schedule group %s: still paging after %d pages", group, maxPages)
-	}
 	for _, g := range deploy.ScheduleGroups {
-		if err := list(g, ""); err != nil {
+		ss, err := r.listSchedules(ctx, g, "")
+		if out = append(out, ss...); err != nil {
 			return out, err
 		}
 	}
-	return out, list(schedgroup.Default, deploy.SchedulePrefix)
+	ss, err := r.listSchedules(ctx, schedgroup.Default, deploy.SchedulePrefix)
+	return append(out, ss...), err
+}
+
+func (r *awsRegion) TeardownJobs(ctx context.Context) ([]Schedule, error) {
+	return r.listSchedules(ctx, runtimeiam.TeardownScheduleGroup, "")
+}
+
+// listSchedules lists the schedules in group whose names start with prefix;
+// a group of lagotto's that is not there holds none.
+func (r *awsRegion) listSchedules(ctx context.Context, group, prefix string) ([]Schedule, error) {
+	var out []Schedule
+	in := &scheduler.ListSchedulesInput{GroupName: aws.String(group)}
+	if prefix != "" {
+		in.NamePrefix = aws.String(prefix)
+	}
+	for page := 0; page < maxPages; page++ {
+		res, err := r.sched.ListSchedules(ctx, in)
+		if err != nil {
+			if group != schedgroup.Default && (schedgroup.IsNotFound(err) || isNotFound(err)) {
+				return out, nil
+			}
+			return out, fmt.Errorf("list the schedules in schedule group %s: %w", group, err)
+		}
+		for _, s := range res.Schedules {
+			name := aws.ToString(s.Name)
+			if !strings.HasPrefix(name, prefix) {
+				continue // an endpoint that ignores NamePrefix
+			}
+			sc := Schedule{Group: group, Name: name, State: string(s.State)}
+			if s.Target != nil {
+				sc.TargetARN = aws.ToString(s.Target.Arn)
+			}
+			out = append(out, sc)
+		}
+		if aws.ToString(res.NextToken) == "" {
+			return out, nil
+		}
+		in.NextToken = res.NextToken
+	}
+	return out, fmt.Errorf("list the schedules in schedule group %s: still paging after %d pages", group, maxPages)
 }
 
 // Holds lists the active and pending capacity reservations lagotto holds:

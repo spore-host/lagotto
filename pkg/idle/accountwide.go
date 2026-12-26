@@ -134,9 +134,11 @@ type AccountWideConfig struct {
 	// every lifecycle write is allowed (lifecycle ProbeTeardown, on the global
 	// item and each dead region's). Before a claim, also room before the
 	// context's deadline for the work under the lease (a second footprint
-	// read, the deletes, a re-check of every region before each) and the
-	// lease's end, checked before the probes, after them, and right before
-	// the claim. Anything it cannot tell is a no (AccountWideCannotFinish).
+	// read, a re-check of every region before each delete, the deletes and
+	// their heartbeats, the dead items' finishes, each as long as its
+	// read-only twin took in this run: finishCheck) and the lease's end,
+	// checked before the probes, after them, and right before the claim.
+	// Anything it cannot tell is a no (AccountWideCannotFinish).
 	// The last mile sets it: a lease a CLI could not end would keep every
 	// creator waiting until it went stale, and a grace it started but could
 	// never end would leave the global item, and its table, for good. An
@@ -151,8 +153,8 @@ type AccountWideConfig struct {
 	// exits. Zero is 30 s (freshContext) and 1 s pauses.
 	LeaseEnd time.Duration
 
-	// sequential reads the regions one at a time (the model check's
-	// scheduler needs one step at a time per actor).
+	// sequential reads the regions, and a region's reads, one at a time
+	// (the model check's scheduler needs one step at a time per actor).
 	sequential bool
 }
 
@@ -349,8 +351,9 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	if err != nil {
 		return log(AccountWideResult{Outcome: AccountWideFailed, Why: "could not read the footprint", Err: err})
 	}
-	gatherTook := time.Since(gatherStart)
 	blockers, dead, pending := accountWideBlockers(ctx, cfg, d, facts)
+	// The read and its judgement, which the run under the lease makes again.
+	gatherTook := time.Since(gatherStart)
 	planned, kept := accountWideResources(facts, cfg)
 	if len(planned) == 0 && !gok && len(dead) == 0 && len(blockers) == 0 {
 		if cfg.Reap {
@@ -451,7 +454,13 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		}
 		return log(AccountWideResult{Outcome: AccountWideFailed, Why: "the global lease was not taken", Err: err})
 	}
-	cfg.Logf("account-wide %s claim=ok lease=%s scope=%s", cfg.label(), shortToken(gl.Token()), lifecycle.ScopeGlobal)
+	if need > 0 {
+		// What FinishCheck budgeted for the run under the lease, to hold
+		// against the time it takes.
+		cfg.Logf("account-wide %s claim=ok lease=%s scope=%s need=%s", cfg.label(), shortToken(gl.Token()), lifecycle.ScopeGlobal, need.Round(time.Millisecond))
+	} else {
+		cfg.Logf("account-wide %s claim=ok lease=%s scope=%s", cfg.label(), shortToken(gl.Token()), lifecycle.ScopeGlobal)
+	}
 	// The lease's ends. Nothing a run that has exited leaves may make a
 	// creator wait: the lease is released (nothing deleted, or something in
 	// use), or suspended (an incomplete teardown, no lease, resumed by the
@@ -479,7 +488,7 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		}
 		return log(r)
 	}
-	suspend := func(why string, err error, plan *fp.Plan, res *fp.Result) AccountWideResult {
+	suspendFor := func(why string, err error, plan *fp.Plan, res *fp.Result, blockers []blocker) AccountWideResult {
 		if errors.Is(err, lifecycle.ErrLeaseLost) {
 			return log(AccountWideResult{Outcome: AccountWideLeaseLost, Why: why + ": the global lease was taken over; stopped", Err: err, Plan: plan, Result: res})
 		}
@@ -492,10 +501,18 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 			lease, err = "left held (the suspend failed: it goes stale in 20 min)", errors.Join(err, serr)
 		}
 		cfg.Logf("account-wide %s lease=%s reason=%q", cfg.label(), lease, why+"; the next run resumes it")
+		r := AccountWideResult{Outcome: AccountWideHeld, Why: why, Err: err, Plan: plan, Result: res}
 		if count(res, fp.OutcomeDeleted) == 0 && why != "could not finish the global lease" {
-			return log(AccountWideResult{Outcome: AccountWideFailed, Why: why + "; nothing was deleted, and the global lease was " + lease, Err: err, Plan: plan, Result: res})
+			r.Outcome, r.Why = AccountWideFailed, why+"; nothing was deleted, and the global lease was "+lease
 		}
-		return log(AccountWideResult{Outcome: AccountWideHeld, Why: why, Err: err, Plan: plan, Result: res})
+		for _, b := range blockers {
+			r.Blockers = append(r.Blockers, b.text)
+			r.ReadFailed = r.ReadFailed || b.readFailed
+		}
+		return log(r)
+	}
+	suspend := func(why string, err error, plan *fp.Plan, res *fp.Result) AccountWideResult {
+		return suspendFor(why, err, plan, res, nil)
 	}
 	facts, err = gatherAll(ctx, cfg, d)
 	if err != nil {
@@ -503,7 +520,13 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	}
 	_, kept = accountWideResources(facts, cfg)
 	if blockers, dead, _ = accountWideBlockers(ctx, cfg, d, facts); len(blockers) > 0 {
-		// Something appeared since: the lease goes back.
+		if !anyInUse(blockers) {
+			// Only reads that failed, or that the deadline cut off:
+			// suspended.
+			return suspendFor("could not read the footprint in full under the global lease", unreadErr(ctx, blockers), nil, nil, blockers)
+		}
+		// Something appeared since, deadline or not: the lease goes back
+		// (its end has a context of its own).
 		r := giveBack(blockedResult("the account-wide resources are needed again", blockers))
 		return r
 	}
@@ -511,7 +534,7 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		switch err := finishDeadRegion(ctx, cfg, lc, r); {
 		case errors.Is(err, lifecycle.ErrNotClaimable):
 			// It changed since it was judged dead (a creator, a watch
-			// --local, marked it): in use again.
+			// --local, marked it): in use again, deadline or not.
 			return giveBack(blockedResult("the account-wide resources are needed again", []blocker{inUse(r.region + ": its lifecycle item changed since it was judged dead")}))
 		case err != nil:
 			return suspend("could not finish "+r.region+"'s dead lifecycle item", err, nil, nil)
@@ -521,6 +544,11 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	plan, res, deps, err := accountWidePlan(ctx, cfg, d, facts, planned, gl)
 	kept = append(kept, deps...)
 	var be *blockedError
+	if errors.As(err, &be) && !anyInUse(be.blockers) {
+		// A re-check whose reads all failed, or that the deadline cut off:
+		// suspended, whether or not something was deleted.
+		return suspendFor("a re-check before a delete could not read every region", unreadErr(ctx, be.blockers), plan, res, be.blockers)
+	}
 	if errors.As(err, &be) {
 		// A creator arrived mid-run: the run stopped at its re-check. With
 		// nothing deleted the lease goes back at once, so the creator's
@@ -647,32 +675,76 @@ type regionCheck struct {
 }
 
 // regionChecks reads every region's lagotto item, and with live each
-// region's poller and one-shot jobs too, a few regions at a time.
+// region's poller and one-shot jobs too. Every region is read at once
+// (inventory.MaxParallelRegions), and with live a region's three reads too,
+// each a request to a service of its own (DynamoDB, Lambda, Scheduler):
+// a check of every region before each delete takes about one request's time
+// in the slowest region (lagotto#393). The model check reads one at a time.
+//
+// On a goroutine of its own, a read that panics has failed (its region's
+// check blocks), as has a check that panics outside its reads: a panic there
+// would end the command after its output, where nothing can recover it. One
+// at a time, a panic is the caller's, as before (the model check's crashes).
 func regionChecks(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, regions []string, live bool) []regionCheck {
 	check := func(region string) regionCheck {
 		c := regionCheck{region: region, live: live}
-		c.itemErr = retryOp(ctx, Config{Sleep: cfg.Sleep}, func() error {
-			var err error
-			c.item, c.hasItm, err = d.Lifecycle.Get(ctx, Tool, region)
-			return err
-		})
-		if live {
-			rs := d.Source.Region(region)
-			fn, _, err := rs.Poller(ctx)
-			c.poller = fn != nil
-			if err == nil {
-				var ss []inventory.Schedule
-				if ss, err = rs.Schedules(ctx); err == nil {
-					for _, s := range ss {
-						if s.Group == runtimeiam.TeardownScheduleGroup {
-							c.jobs = append(c.jobs, s.Name)
-						}
-					}
+		item := func() {
+			c.itemErr = retryOp(ctx, Config{Sleep: cfg.Sleep}, func() error {
+				var err error
+				c.item, c.hasItm, err = d.Lifecycle.Get(ctx, Tool, region)
+				return err
+			})
+		}
+		var wg sync.WaitGroup
+		read := func(err *error, f func()) {
+			if cfg.sequential || !live {
+				f() // on the check's goroutine: safe's, or the caller's
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer recovered(err)
+				f()
+			}()
+		}
+		if !live {
+			read(&c.itemErr, item)
+			return c
+		}
+		rs := d.Source.Region(region)
+		var fn *inventory.Item
+		var jobs []inventory.Schedule
+		var fnErr, jobsErr error
+		read(&c.itemErr, item)
+		read(&fnErr, func() { fn, _, fnErr = rs.Poller(ctx) })
+		read(&jobsErr, func() { jobs, jobsErr = rs.TeardownJobs(ctx) })
+		wg.Wait()
+		c.poller = fn != nil
+		if c.liveErr = fnErr; c.liveErr == nil {
+			c.liveErr = jobsErr
+		}
+		if c.liveErr == nil {
+			for _, s := range jobs {
+				if s.Group == runtimeiam.TeardownScheduleGroup {
+					c.jobs = append(c.jobs, s.Name)
 				}
 			}
-			c.liveErr = err
 		}
 		return c
+	}
+	safe := func(region string) (c regionCheck) {
+		var err error
+		defer func() {
+			if err != nil {
+				c = regionCheck{region: region, live: live, itemErr: err}
+				if live {
+					c.liveErr = err
+				}
+			}
+		}()
+		defer recovered(&err)
+		return check(region)
 	}
 	out := make([]regionCheck, len(regions))
 	if cfg.sequential {
@@ -682,18 +754,26 @@ func regionChecks(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps,
 		return out
 	}
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, inventory.MaxParallelRegions)
 	for i, region := range regions {
 		wg.Add(1)
 		go func(i int, region string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[i] = check(region)
+			out[i] = safe(region)
 		}(i, region)
 	}
 	wg.Wait()
 	return out
+}
+
+// recovered makes a panic in a read the read's error. It must be deferred
+// directly.
+func recovered(err *error) {
+	if p := recover(); p != nil {
+		*err = fmt.Errorf("internal error (a panic, recovered): %v", p)
+	}
 }
 
 // itemBlockers says what in checks blocks the account-wide teardown: an item
@@ -706,7 +786,7 @@ func itemBlockers(lc *lifecycle.Client, checks []regionCheck) []blocker {
 		name := c.region
 		switch {
 		case c.itemErr != nil:
-			out = append(out, unreadable(name+": could not read its lifecycle item"))
+			out = append(out, unreadable(fmt.Sprintf("%s: could not read its lifecycle item (%v)", name, c.itemErr)))
 		case !c.hasItm:
 		case c.live:
 			out = append(out, inUse(fmt.Sprintf("%s: it has a lifecycle item (%s)", name, c.item.State)))
@@ -724,7 +804,7 @@ func itemBlockers(lc *lifecycle.Client, checks []regionCheck) []blocker {
 		}
 		switch {
 		case c.liveErr != nil:
-			out = append(out, unreadable(name+": could not read its poller or one-shot jobs"))
+			out = append(out, unreadable(fmt.Sprintf("%s: could not read its poller or one-shot jobs (%v)", name, c.liveErr)))
 		case c.poller:
 			out = append(out, inUse(name+": a poller is deployed"))
 		}
@@ -944,23 +1024,54 @@ func teardownGroup(r fp.Resource) bool {
 }
 
 // accountWideLeaseRoom is the time FinishCheck keeps, on top of the work
-// under the lease (a second footprint read, the deletes, a re-check of every
-// region before each), for the claim and the lease's end.
+// under the lease it times (the footprint read again, the re-checks, the
+// deletes and their heartbeats, the dead items' finishes), for the claim and
+// the lease's end.
 const accountWideLeaseRoom = 2 * time.Second
+
+// probeWrites is how many writes lifecycle ProbeTeardown makes on an item
+// (the idle record, the claim's UpdateItem, Finish's DeleteItem): one of
+// them is about as long as a heartbeat on that item.
+const probeWrites = 3
+
+// deadEndProbes is how many of its probes a dead region's end is as long as:
+// its nine requests (finishDeadRegion), to the probe's three.
+const deadEndProbes = 3
 
 // finishCheck is FinishCheck (libs#79): why a reap of planned (from facts,
 // read in gatherTook) cannot be carried to its end with the caller's own
 // credentials, or "" when it can. It changes nothing: the plan runs in
 // report mode, and every write and delete is a permission probe.
 //
-// timed is the claim's check: room before ctx's deadline too, checked before
-// the probes and again after them, for a second footprint read, the deletes
-// (as long as that read), a re-check of every region before each delete
-// (timed here, read-only, as the run makes it), and accountWideLeaseRoom; the
-// room it needs is returned, for the caller to check once more right before
-// the claim. Untimed is the check before the grace's start, which claims
-// nothing: no room is needed, and no table to probe yet is no reason (the
-// grace's start makes it; the claim probes it).
+// timed is the claim's check: room before ctx's deadline too, for the work
+// under the lease and accountWideLeaseRoom, each part as long as its
+// read-only twin took here, in this run (lagotto#393):
+//
+//   - the footprint read again, and judged again (every region's item
+//     read): as long as the first read and its judgement (gatherTook);
+//   - a re-check of every region before each delete: one is made here, read
+//     only, as the run makes it;
+//   - the deletes: each as long as its probe, which sends each kind of call
+//     the delete makes, once, on a name that cannot exist, and longer by as
+//     many more calls as the delete can make (deleteCalls: a role's with
+//     its policies, the CLI policy's with its versions);
+//   - a heartbeat on the global lease before each delete: as long as one of
+//     the global item's probe writes (probeWrites);
+//   - each dead region's item finished, and its table closed: three times
+//     its probe's three writes (the idle record, the claim and the finish
+//     each a read and a write, or a write; the close's sentinel, scan,
+//     re-read and table delete).
+//
+// The room is checked before the probes, for what is known by then (the read
+// and the re-checks), and again after them, for all of it; it is returned,
+// for the caller to check once more right before the claim. Untimed is the
+// check before the grace's start, which claims nothing: no room is needed,
+// and no table to probe yet is no reason (the grace's start makes it; the
+// claim probes it).
+//
+// (Until lagotto#393 the deletes were counted as long as the footprint read:
+// a stand-in that held while a read took 13 s, and fell short of the deletes
+// once reads took under 2 s.)
 func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, facts inventory.Facts, planned []fp.Resource, dead []deadItem, gatherTook time.Duration, timed bool) (string, time.Duration) {
 	deletes := 0
 	var plan *fp.Plan
@@ -992,13 +1103,14 @@ func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, 
 			regionChecks(ctx, cfg, d, names, true)
 			recheck = time.Since(start)
 		}
-		need = 2*gatherTook + time.Duration(deletes)*recheck + accountWideLeaseRoom
+		need = gatherTook + time.Duration(deletes)*recheck + accountWideLeaseRoom
 		if why := roomFor(ctx, need); why != "" {
 			return why, need
 		}
 	}
+	probed := &timedProbes{Deleter: deleter}
 	if plan != nil {
-		if err := fp.Finishable(ctx, plan, res, deleter); err != nil {
+		if err := fp.Finishable(ctx, plan, res, probed); err != nil {
 			return err.Error(), need
 		}
 	}
@@ -1006,7 +1118,9 @@ func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, 
 	for _, r := range dead {
 		scopes = append(scopes, r.region)
 	}
-	for _, sc := range scopes {
+	var heartbeat, deadEnds time.Duration
+	for i, sc := range scopes {
+		start := time.Now()
 		err := d.Lifecycle.ProbeTeardown(ctx, Tool, sc)
 		switch {
 		case err == nil, !timed && errors.Is(err, lifecycle.ErrNoTable):
@@ -1015,12 +1129,53 @@ func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, 
 		default:
 			return fmt.Sprintf("cannot tell whether it may write lagotto's %s lifecycle item: %v", sc, err), need
 		}
+		if took := time.Since(start); i == 0 {
+			heartbeat = took / probeWrites
+		} else {
+			deadEnds += deadEndProbes * took
+		}
 	}
 	if timed {
-		// Again after the probes, which took their own time.
+		// Again after the probes, which took their own time, with what they
+		// timed.
+		need += probed.deletes + time.Duration(deletes)*heartbeat + deadEnds
 		return roomFor(ctx, need), need
 	}
 	return "", need
+}
+
+// timedProbes is a Deleter whose probes (fp.Finishable's) it times: deletes
+// is how long the deletes they stand for take, each its probe's time scaled
+// by deleteCalls.
+type timedProbes struct {
+	fp.Deleter
+	deletes time.Duration
+}
+
+func (t *timedProbes) CanDelete(ctx context.Context, r fp.Resource) error {
+	start := time.Now()
+	err := fp.CanDelete(ctx, t.Deleter, r)
+	calls, probeCalls := deleteCalls(r.Type)
+	t.deletes += time.Since(start) * time.Duration(calls) / time.Duration(probeCalls)
+	return err
+}
+
+// deleteCalls is how many calls a delete of a resource of type typ makes, at
+// most, to its probe's (lagotto#393). A role's delete lists its inline and
+// its attached policies, deletes or detaches each, and deletes the role: 8
+// calls with five policies on it (lagotto's roles have two), to the probe's
+// five, one of each kind. The CLI policy's reads it, lists what it is
+// attached to and its versions, deletes each version but the default, and
+// deletes the policy: 8 calls with five versions (IAM's limit), to the
+// probe's five. An instance profile's and a schedule group's make the calls
+// their probes do (a profile holds one role; a group is deleted only when
+// empty).
+func deleteCalls(typ string) (calls, probeCalls int) {
+	switch typ {
+	case inventory.TypeRole, inventory.TypePolicy:
+		return 8, 5
+	}
+	return 1, 1
 }
 
 // roomFor says why too little is left before ctx's deadline for need, or ""
@@ -1136,10 +1291,44 @@ func (e *blockedError) Error() string {
 	for i, b := range e.blockers {
 		texts[i] = b.text
 	}
-	return errAccountWideBlocked.Error() + ": " + strings.Join(texts, "; ")
+	what := errAccountWideBlocked.Error()
+	if !anyInUse(e.blockers) {
+		what = "the regions could not be re-checked" // a read that failed is not "needed"
+	}
+	return what + ": " + strings.Join(texts, "; ")
 }
 
 func (e *blockedError) Unwrap() error { return errAccountWideBlocked }
+
+// anyInUse reports whether a blocker is something in use, not a read that
+// failed. Under the global lease, one in use gives the lease back (Release:
+// the item ACTIVE, its grace restarted), whenever it is found: every such
+// blocker is a successful read of something real (a creator's mark, a
+// watch, an armed launch, an item changed since it was judged), which a
+// deadline cannot make up. Reads that failed, or that the deadline cut off,
+// are not activity (lagotto#393 review): with only those, the lease is
+// suspended (IDLE and incomplete, the grace kept), and the next run resumes
+// it once it can read everything. Releasing on them would restart the grace
+// each time, so that a run short of time every day would never remove
+// anything.
+func anyInUse(blockers []blocker) bool {
+	for _, b := range blockers {
+		if !b.readFailed {
+			return true
+		}
+	}
+	return false
+}
+
+// unreadErr is the error of a run under the lease that could not read
+// everything: what it could not read, and the deadline if it passed.
+func unreadErr(ctx context.Context, blockers []blocker) error {
+	texts := make([]string, len(blockers))
+	for i, b := range blockers {
+		texts[i] = b.text
+	}
+	return errors.Join(errors.New(strings.Join(texts, "; ")), ctx.Err())
+}
 
 // blocker is one thing that keeps the account-wide resources: something in
 // use, or a read that failed (which is not "in use", and is reported as a

@@ -151,10 +151,13 @@ func checkAccountWide(ctx context.Context, cfg aws.Config, account, region strin
 	}, idle.AccountWideDeps{Lifecycle: c, Source: accountWideSource(cfg, account), Deleters: newTeardownDeleters(cfg, account)})
 }
 
-// lastMileAccountWide is the last mile's account-wide teardown, after
-// lastmile.Run, in whatever time the budget has left (ctx's deadline). In
-// report mode it reads through the last mile's read-only lifecycle client
-// and the footprint lastmile.Run read (live), and writes nothing. Its report
+// lastMileAccountWide is the last mile's account-wide teardown, in what the
+// budget has left (ctx's deadline): after lastmile.Run in report mode, and
+// alongside it in reap mode (lagotto#393). Its first footprint read is the
+// last mile's (live), which it is the first to read (lastmile.Run reads it
+// only to plan a teardown of a scope, and tears none down: NoTeardown), so
+// FinishCheck times a real read. In report mode it reads through the last
+// mile's read-only lifecycle client, and writes nothing. Its report
 // is a forecast (lagotto#344): a region whose poller will remove it does not
 // block it, so it shows the plan reap mode makes once those pollers have
 // run (outcome would-remove-after-pollers, and which regions they are).
