@@ -3,6 +3,7 @@ package idle
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,11 +78,38 @@ func (r armedRegion) TeardownJobs(ctx context.Context) ([]inventory.Schedule, er
 	return []inventory.Schedule{{Group: runtimeiam.TeardownScheduleGroup, Name: "lagotto-teardown-us-west-2-9", State: "ENABLED"}}, nil
 }
 
-// panicSource is a Source whose us-west-2 one-shot jobs read panics.
-type panicSource struct{ inventory.Source }
+// panicSource is a Source whose us-west-2 one-shot jobs read panics, or,
+// with inRecheck, whose regions' sources themselves panic when the re-check
+// of every region (regionChecks) asks for them, and only then.
+type panicSource struct {
+	inventory.Source
+	inRecheck bool
+}
 
 func (s panicSource) Region(r string) inventory.RegionSource {
+	if s.inRecheck {
+		if calledFrom("idle.regionChecks") {
+			panic("no source for " + r)
+		}
+		return s.Source.Region(r)
+	}
 	return panicRegion{RegionSource: s.Source.Region(r), region: r}
+}
+
+// calledFrom reports whether fn (a package-qualified function name) is on
+// the caller's stack.
+func calledFrom(fn string) bool {
+	pc := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(2, pc)])
+	for {
+		f, more := frames.Next()
+		if strings.Contains(f.Function, fn) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 type panicRegion struct {
@@ -98,10 +126,10 @@ func (r panicRegion) TeardownJobs(ctx context.Context) ([]inventory.Schedule, er
 
 // TestAccountWideUnreadUnderTheLeaseSuspends (lagotto#393 review): what
 // blocks the run under the global lease gives the lease back (Release: the
-// item ACTIVE, its grace restarted) only when it is something in use. A read
-// that failed, or one the deadline cut off, is not activity: the lease is
-// suspended (IDLE and incomplete, the grace kept), within the lease end's
-// own time, and the next run resumes it.
+// item ACTIVE, its grace restarted) when it is something in use, deadline or
+// not. A read that failed, or one the deadline cut off, is not activity: with
+// only those, the lease is suspended (IDLE and incomplete, the grace kept),
+// within the lease end's own time, and the next run resumes it.
 func TestAccountWideUnreadUnderTheLeaseSuspends(t *testing.T) {
 	const deadline, leaseEnd = 400 * time.Millisecond, 500 * time.Millisecond
 	type run struct {
@@ -124,6 +152,18 @@ func TestAccountWideUnreadUnderTheLeaseSuspends(t *testing.T) {
 		r := TearDownAccountWide(ctx, cfg, d)
 		g, _ := w.global()
 		return run{w: w, r: r, took: time.Since(start), after: g}
+	}
+	givenBack := func(t *testing.T, got run) {
+		t.Helper()
+		if got.r.Outcome != AccountWideBlocked || !strings.Contains(got.r.Why, "needed again") || len(got.w.ev.list()) != 0 {
+			t.Errorf("%+v\n%s", got.r, got.w.log())
+		}
+		if g := got.after; g.State != lifecycle.StateActive || g.Lease != nil {
+			t.Errorf("the global lease was not given back: %+v", g)
+		}
+		if l := got.w.log(); strings.Contains(l, "could not read the footprint in full") || strings.Contains(l, "suspended") {
+			t.Errorf("something in use reported as a read that failed:\n%s", l)
+		}
 	}
 	suspended := func(t *testing.T, got run, why string) {
 		t.Helper()
@@ -160,28 +200,6 @@ func TestAccountWideUnreadUnderTheLeaseSuspends(t *testing.T) {
 		// The lease's end has its own time (LeaseEnd), and no more.
 		if got.took > deadline+leaseEnd+300*time.Millisecond {
 			t.Errorf("the run took %s, past the deadline and the lease end's %s", got.took, leaseEnd)
-		}
-	})
-	t.Run("the re-read cut off by the deadline, with something in use", func(t *testing.T) {
-		// A read the deadline cut off can make what it did read look in use
-		// (a poller with no schedule read is "a deploy that did not
-		// finish"): past the deadline, nothing counts as activity.
-		w := newAWWorld(t)
-		on := &atomic.Bool{}
-		d := w.deps()
-		d.Source = hangSource{Source: w.src, on: on, hang: "Poller", region: region}
-		d.Gather = func(ctx context.Context) (inventory.Facts, error) {
-			f, err := gatherAll(ctx, w.cfg(true, 0), d)
-			on.Store(true)
-			w.src.SetRegion(inventorytest.Deployed("us-west-2", acct))
-			return f, err
-		}
-		got := reap(t, w, d, deadline)
-		if got.r.Outcome != AccountWideFailed || !strings.Contains(got.r.Why, "suspended") {
-			t.Errorf("%+v\n%s", got.r, w.log())
-		}
-		if g := got.after; g.State != lifecycle.StateIdle || !g.Incomplete || g.Lease != nil {
-			t.Errorf("the global lease was not suspended: %+v", g)
 		}
 	})
 	t.Run("the first re-check cut off by the deadline", func(t *testing.T) {
@@ -223,7 +241,7 @@ func TestAccountWideUnreadUnderTheLeaseSuspends(t *testing.T) {
 		// one is a read that failed, not the end of the command.
 		w := newAWWorld(t)
 		d := w.deps()
-		d.Source = panicSource{w.src}
+		d.Source = panicSource{Source: w.src}
 		got := reap(t, w, d, 0)
 		suspended(t, got, "a re-check before a delete could not read every region")
 		if !strings.Contains(strings.Join(got.r.Blockers, "\n"), "us-west-2: could not read its poller or one-shot jobs (internal error (a panic, recovered): jobs boom)") {
@@ -231,17 +249,93 @@ func TestAccountWideUnreadUnderTheLeaseSuspends(t *testing.T) {
 		}
 	})
 
-	// Something in use under the lease still gives it back.
+	t.Run("a re-check that panics outside its reads", func(t *testing.T) {
+		// The region's source itself panics, on the re-check's goroutine
+		// for that region, before any of its reads (the footprint reads
+		// get theirs): every region's check fails, and the lease is
+		// suspended, not left live.
+		w := newAWWorld(t)
+		d := w.deps()
+		d.Source = panicSource{Source: w.src, inRecheck: true}
+		got := reap(t, w, d, 0)
+		suspended(t, got, "a re-check before a delete could not read every region")
+		if !strings.Contains(strings.Join(got.r.Blockers, "\n"), "could not read its poller or one-shot jobs (internal error (a panic, recovered): no source for ") {
+			t.Errorf("blockers %q", got.r.Blockers)
+		}
+	})
+
+	// Something in use under the lease still gives it back, deadline or
+	// not: every blocker in use is a read of something real, which a
+	// deadline cannot make up, and the lease's end has a context of its
+	// own.
+	t.Run("something in use under the lease, past the deadline", func(t *testing.T) {
+		// us-west-2 is deployed since the claim, and read so, while
+		// us-east-1's read hangs past the deadline.
+		w := newAWWorld(t)
+		on := &atomic.Bool{}
+		d := w.deps()
+		d.Source = hangSource{Source: w.src, on: on, hang: "Poller", region: region}
+		d.Gather = func(ctx context.Context) (inventory.Facts, error) {
+			f, err := gatherAll(ctx, w.cfg(true, 0), d)
+			on.Store(true)
+			w.src.SetRegion(inventorytest.Deployed("us-west-2", acct))
+			return f, err
+		}
+		got := reap(t, w, d, deadline)
+		givenBack(t, got)
+		if !strings.Contains(strings.Join(got.r.Blockers, "\n"), "us-west-2") {
+			t.Errorf("blockers %q, want us-west-2's", got.r.Blockers)
+		}
+		if got.took > deadline+leaseEnd+300*time.Millisecond {
+			t.Errorf("the run took %s, past the deadline and the lease end's %s", got.took, leaseEnd)
+		}
+	})
+	t.Run("a job armed before the first re-check, past the deadline", func(t *testing.T) {
+		// us-west-2's job is read pending while us-east-1's jobs read
+		// hangs past the deadline.
+		w := newAWWorld(t)
+		on := &atomic.Bool{}
+		on.Store(true) // only the re-check before each delete reads the jobs
+		d := w.deps()
+		d.Source = armedSource{hangSource{Source: w.src, on: on, hang: "TeardownJobs", region: region}}
+		got := reap(t, w, d, deadline)
+		givenBack(t, got)
+		if !strings.Contains(strings.Join(got.r.Blockers, "\n"), "lagotto-teardown-us-west-2-9") {
+			t.Errorf("blockers %q, want the armed job", got.r.Blockers)
+		}
+	})
+	t.Run("a dead item marked again as the deadline passes", func(t *testing.T) {
+		// us-west-2's item is dead (IDLE, no poller) until a watch --local
+		// marks it, just before the run's claim of it, which then returns
+		// past the deadline: in use again, so the lease goes back.
+		w := newAWWorld(t)
+		ctx := context.Background()
+		if _, _, err := w.client(PollerOwner("us-west-2")).Observe(ctx, Tool, "us-west-2", false); err != nil {
+			t.Fatal(err)
+		}
+		marked := false
+		w.tables["us-west-2"].Hook = func(ctx context.Context, op string) {
+			if op == "UpdateItem" && !marked { // the dead item's claim
+				marked = true
+				if err := w.client("watch --local").MarkActive(ctx, Tool, "us-west-2"); err != nil {
+					t.Error(err)
+				}
+				time.Sleep(deadline + 100*time.Millisecond)
+			}
+		}
+		got := reap(t, w, w.deps(), deadline)
+		if !marked {
+			t.Fatalf("the dead item was not claimed: %+v\n%s", got.r, w.log())
+		}
+		givenBack(t, got)
+		if !strings.Contains(strings.Join(got.r.Blockers, "\n"), "changed since it was judged dead") {
+			t.Errorf("blockers %q", got.r.Blockers)
+		}
+	})
 	t.Run("a job armed before the first re-check", func(t *testing.T) {
 		w := newAWWorld(t)
 		d := w.deps()
 		d.Source = armedSource{w.src}
-		got := reap(t, w, d, 0)
-		if got.r.Outcome != AccountWideBlocked || !strings.Contains(got.r.Why, "needed again") || len(w.ev.list()) != 0 {
-			t.Errorf("%+v\n%s", got.r, w.log())
-		}
-		if g := got.after; g.State != lifecycle.StateActive || g.Lease != nil {
-			t.Errorf("the global lease was not given back: %+v", g)
-		}
+		givenBack(t, reap(t, w, d, 0))
 	})
 }

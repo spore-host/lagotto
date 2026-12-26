@@ -520,19 +520,21 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	}
 	_, kept = accountWideResources(facts, cfg)
 	if blockers, dead, _ = accountWideBlockers(ctx, cfg, d, facts); len(blockers) > 0 {
-		if !inUseUnderLease(ctx, blockers) {
-			// Reads that failed, or that the deadline cut off: suspended.
+		if !anyInUse(blockers) {
+			// Only reads that failed, or that the deadline cut off:
+			// suspended.
 			return suspendFor("could not read the footprint in full under the global lease", unreadErr(ctx, blockers), nil, nil, blockers)
 		}
-		// Something appeared since: the lease goes back.
+		// Something appeared since, deadline or not: the lease goes back
+		// (its end has a context of its own).
 		r := giveBack(blockedResult("the account-wide resources are needed again", blockers))
 		return r
 	}
 	for _, r := range dead {
 		switch err := finishDeadRegion(ctx, cfg, lc, r); {
-		case errors.Is(err, lifecycle.ErrNotClaimable) && ctx.Err() == nil:
+		case errors.Is(err, lifecycle.ErrNotClaimable):
 			// It changed since it was judged dead (a creator, a watch
-			// --local, marked it): in use again.
+			// --local, marked it): in use again, deadline or not.
 			return giveBack(blockedResult("the account-wide resources are needed again", []blocker{inUse(r.region + ": its lifecycle item changed since it was judged dead")}))
 		case err != nil:
 			return suspend("could not finish "+r.region+"'s dead lifecycle item", err, nil, nil)
@@ -542,8 +544,8 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	plan, res, deps, err := accountWidePlan(ctx, cfg, d, facts, planned, gl)
 	kept = append(kept, deps...)
 	var be *blockedError
-	if errors.As(err, &be) && !inUseUnderLease(ctx, be.blockers) {
-		// A re-check whose reads failed, or that the deadline cut off:
+	if errors.As(err, &be) && !anyInUse(be.blockers) {
+		// A re-check whose reads all failed, or that the deadline cut off:
 		// suspended, whether or not something was deleted.
 		return suspendFor("a re-check before a delete could not read every region", unreadErr(ctx, be.blockers), plan, res, be.blockers)
 	}
@@ -1298,20 +1300,17 @@ func (e *blockedError) Error() string {
 
 func (e *blockedError) Unwrap() error { return errAccountWideBlocked }
 
-// inUseUnderLease reports whether blockers found under the global lease are
-// activity, which gives the lease back (Release: the item ACTIVE, its grace
-// restarted): something in use, read before the run's deadline. Reads that
-// failed, or that the deadline cut off, are not (lagotto#393 review): the
-// lease is suspended (IDLE and incomplete, the grace kept), and the next run
-// resumes it once it can read everything. Releasing on them would restart
-// the grace each time, so that a run short of time every day would never
-// remove anything.
-func inUseUnderLease(ctx context.Context, blockers []blocker) bool {
-	return ctx.Err() == nil && anyInUse(blockers)
-}
-
 // anyInUse reports whether a blocker is something in use, not a read that
-// failed.
+// failed. Under the global lease, one in use gives the lease back (Release:
+// the item ACTIVE, its grace restarted), whenever it is found: every such
+// blocker is a successful read of something real (a creator's mark, a
+// watch, an armed launch, an item changed since it was judged), which a
+// deadline cannot make up. Reads that failed, or that the deadline cut off,
+// are not activity (lagotto#393 review): with only those, the lease is
+// suspended (IDLE and incomplete, the grace kept), and the next run resumes
+// it once it can read everything. Releasing on them would restart the grace
+// each time, so that a run short of time every day would never remove
+// anything.
 func anyInUse(blockers []blocker) bool {
 	for _, b := range blockers {
 		if !b.readFailed {
