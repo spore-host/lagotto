@@ -555,7 +555,7 @@ func TestAccountWideRecheckBeforeEachDelete(t *testing.T) {
 				t.Error(err)
 			}
 		}},
-		{"an unreadable region", func(w *awWorld) { w.src.Fail("us-west-2 Schedules", errors.New("throttled")) }},
+		{"an unreadable region", func(w *awWorld) { w.src.Fail("us-west-2 TeardownJobs", errors.New("throttled")) }},
 	} {
 		t.Run(appear.name, func(t *testing.T) {
 			w := newAWWorld(t)

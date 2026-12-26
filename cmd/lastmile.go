@@ -72,10 +72,10 @@ import (
 // regions where lagotto's tables or schedules exist would need those same
 // per-region reads just to build the list. The cost, once per 6 h per
 // account, is one DescribeRegions and about two DynamoDB reads per region
-// (the lagotto item, a scan of the table), then the account-wide teardown's
-// read of every region's item and one footprint of every region; all of it
-// inside the budget, and a region the budget cuts off is checked an hour
-// later.
+// (the lagotto item, a scan of the table), and the account-wide teardown's
+// read of every region's item and one footprint of every region (each region
+// read at once, and each of its reads); all of it inside the budget, and a
+// region the budget cuts off is checked an hour later.
 
 // lastMileSkip are the top-level commands after which the last mile does not
 // run, and why.
@@ -137,8 +137,10 @@ var lastMileInFlight sync.WaitGroup
 const lastMileSlack = 250 * time.Millisecond
 
 // lastMileReserve is the fraction of the budget kept back from lastmile.Run
-// for the poller check and the account-wide teardown after it (10 s of the
-// default 30 s, as 1/lastMileReserve).
+// for what runs after it (10 s of the default 30 s, as 1/lastMileReserve):
+// the poller check, and in report mode the account-wide teardown. In reap
+// mode the account-wide teardown runs alongside lastmile.Run, to the end of
+// the budget (lagotto#393).
 const lastMileReserve = 3
 
 // lastMileLeaseReserve is the end of the budget the account-wide teardown's
@@ -292,12 +294,44 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 			return
 		}
 	}
-	res := lastMileRun(ctx, o)
-	logf("%s", res.Summary())
-	if res.Ran {
-		lastMilePollerless(ctx, cfg, account, seen.list(), logf)
-		lastMileAccountWide(ctx, reap, cfg, account, regions, lc, live, logf)
+	if !reap {
+		res := lastMileRun(ctx, o)
+		logf("%s", res.Summary())
+		if res.Ran {
+			lastMilePollerless(ctx, cfg, account, seen.list(), logf)
+			lastMileAccountWide(ctx, reap, cfg, account, regions, lc, live, logf)
+		}
+		return
 	}
+	// Reap: the account-wide teardown runs alongside lastmile.Run, not after
+	// it (lagotto#393). After it, it had what lastmile.Run's sweep of every
+	// region left of the budget (about 20 s of 30 with the 17 default
+	// regions, live), under what a claim of the global lease needs, so it
+	// could never claim. Neither waits for the other: lastmile.Run tears no
+	// lagotto scope down (NoTeardown) and reads no footprint, and the
+	// account-wide teardown, which has its own lifecycle client, already
+	// runs safely alongside another CLI's last mile; each table close
+	// re-checks under its sentinel. lastmile.Run still records the rate
+	// limit and the back-off for both, as it did before. Report mode keeps
+	// the order: its lifecycle client is shared, and stops at the first
+	// AccessDenied (readOnlyLifecycle), so lagotto-cli-user is refused once.
+	var sweep sync.WaitGroup
+	sweep.Add(1)
+	defer sweep.Wait() // even if the account-wide teardown panics
+	go func() {
+		defer sweep.Done()
+		defer func() {
+			if p := recover(); p != nil {
+				logf("lastmile: internal error (recovered): %v", p)
+			}
+		}()
+		res := lastMileRun(ctx, o)
+		logf("%s", res.Summary())
+		if res.Ran {
+			lastMilePollerless(ctx, cfg, account, seen.list(), logf)
+		}
+	}()
+	lastMileAccountWide(ctx, reap, cfg, account, regions, lc, live, logf)
 }
 
 // lastMileDue reports, from the state file alone, whether lastmile.Run has
@@ -316,8 +350,9 @@ func lastMileDue(account string, mode lastmile.Mode, statePath string) (bool, st
 // No scope is lastmile's to tear down (NoTeardown, every region and the
 // global scope): each region is its poller's, which resumes a teardown of it
 // whose holder died, and the global scope is the account-wide teardown's
-// (lastMileAccountWide, lagotto#340), which runs after lastmile.Run and checks
-// every region's poller, jobs and lifecycle item before it deletes anything.
+// (lastMileAccountWide, lagotto#340), which runs after lastmile.Run (alongside
+// it in reap mode) and checks every region's poller, jobs and lifecycle item
+// before it deletes anything.
 // So lastmile only reports a stale lease, and its idle check is off anyway.
 //
 // No residue is listed: lagotto's account-wide resources (the Scheduler

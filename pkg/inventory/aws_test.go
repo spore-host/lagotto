@@ -169,6 +169,60 @@ func TestAWSSchedules(t *testing.T) {
 	}
 }
 
+// teardownScheduler is fakeScheduler with a lagotto-teardown group holding
+// one job (or answering err), recording the groups listed.
+type teardownScheduler struct {
+	fakeScheduler
+	err    error
+	listed *[]string
+}
+
+func (s teardownScheduler) ListSchedules(ctx context.Context, in *scheduler.ListSchedulesInput, o ...func(*scheduler.Options)) (*scheduler.ListSchedulesOutput, error) {
+	*s.listed = append(*s.listed, aws.ToString(in.GroupName))
+	if aws.ToString(in.GroupName) != runtimeiam.TeardownScheduleGroup {
+		return s.fakeScheduler.ListSchedules(ctx, in, o...)
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &scheduler.ListSchedulesOutput{Schedules: []schedtypes.ScheduleSummary{
+		{Name: aws.String("lagotto-teardown-us-east-1-1"), State: schedtypes.ScheduleStateEnabled},
+	}}, nil
+}
+
+// TestAWSTeardownJobs (lagotto#393): the poller's pending teardown jobs, in
+// one list of the lagotto-teardown group: the jobs Schedules lists in it,
+// without the other groups.
+func TestAWSTeardownJobs(t *testing.T) {
+	ctx := context.Background()
+	var listed []string
+	r := &awsRegion{region: "us-east-1", accountID: acct, sched: teardownScheduler{listed: &listed}}
+	jobs, err := r.TeardownJobs(ctx)
+	want := Schedule{Group: runtimeiam.TeardownScheduleGroup, Name: "lagotto-teardown-us-east-1-1", State: "ENABLED"}
+	if err != nil || len(jobs) != 1 || jobs[0] != want || len(listed) != 1 {
+		t.Fatalf("jobs %+v, %v; listed %v", jobs, err, listed)
+	}
+	all, err := r.Schedules(ctx)
+	var inGroup []Schedule
+	for _, s := range all {
+		if s.Group == runtimeiam.TeardownScheduleGroup {
+			inGroup = append(inGroup, s)
+		}
+	}
+	if err != nil || len(inGroup) != 1 || inGroup[0] != want {
+		t.Errorf("Schedules' teardown jobs %+v, %v", inGroup, err)
+	}
+
+	// No group: no job. A list that fails is an error, not none.
+	if jobs, err := (&awsRegion{sched: fakeScheduler{}}).TeardownJobs(ctx); err != nil || len(jobs) != 0 {
+		t.Errorf("no group: %+v, %v", jobs, err)
+	}
+	throttled := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "slow down"}
+	if _, err := (&awsRegion{sched: teardownScheduler{err: throttled, listed: &listed}}).TeardownJobs(ctx); !errors.Is(err, throttled) {
+		t.Errorf("a throttled list: %v", err)
+	}
+}
+
 type fakeEC2 struct{}
 
 func (fakeEC2) DescribeRegions(context.Context, *ec2.DescribeRegionsInput, ...func(*ec2.Options)) (*ec2.DescribeRegionsOutput, error) {

@@ -48,6 +48,11 @@ type RegionSource interface {
 	// Schedules returns every schedule in lagotto's groups and every
 	// lagotto-* one in the default group.
 	Schedules(ctx context.Context) ([]Schedule, error)
+	// TeardownJobs returns the schedules in the lagotto-teardown group: the
+	// poller's pending one-shot teardown jobs, which the account-wide
+	// teardown re-checks before each delete (one list, of the three
+	// Schedules makes).
+	TeardownJobs(ctx context.Context) ([]Schedule, error)
 	Holds(ctx context.Context) ([]Item, error)
 	Jobs(ctx context.Context) ([]Item, error)
 	LegacyStack(ctx context.Context, name string) (*Item, error)
@@ -83,15 +88,27 @@ type Scope struct {
 	Regions    []string
 }
 
-// maxParallelRegions bounds how many regions Gather reads at once.
-const maxParallelRegions = 8
+// MaxParallelRegions bounds how many regions are read at once: Gather's
+// region reads, and the account-wide teardown's re-checks of every region
+// (lagotto#393). It is above the region count of any partition, so every
+// enabled region is read at once. That adds no load to any endpoint: each
+// region's reads go to that region's own endpoints, and the bound caps only
+// the goroutines and connections. (Eight at a time, the 17 regions AWS
+// enables by default took three rounds, 13 s; all at once, they take one,
+// the slowest region's time.)
+const MaxParallelRegions = 64
 
 // Gather reads lagotto's footprint in the account: the regions of scope, then
-// the artifact buckets of those regions, then the account-wide resources.
-// What cannot be read is a warning in Facts; a region with any such warning is
-// classed active throughout (Region.ActivityUnknown), and so are the
-// account-wide resources when one of them could not be read. Only failing to
-// list the regions is an error.
+// the artifact buckets of those regions, and alongside them the account-wide
+// resources. What cannot be read is a warning in Facts; a region with any
+// such warning is classed active throughout (Region.ActivityUnknown), and so
+// are the account-wide resources when one of them could not be read. Only
+// failing to list the regions is an error.
+//
+// The account-wide (IAM) reads stay one at a time, as before: IAM's limits
+// are the account's, shared by every caller in it. They go to IAM's endpoint,
+// not the regions', so they run alongside the region reads (lagotto#393), and
+// a footprint takes about the longer of the two rather than their sum.
 func Gather(ctx context.Context, src Source, accountID string, scope Scope, o Options) (Facts, error) {
 	o = o.withDefaults()
 	f := Facts{AccountID: accountID, AllRegions: scope.AllRegions}
@@ -108,10 +125,25 @@ func Gather(ctx context.Context, src Source, accountID string, scope Scope, o Op
 	regions = append([]string(nil), regions...)
 	sort.Strings(regions)
 
+	// The account-wide resources, alongside the regions; their warnings
+	// follow the regions' as before, and a panic in them is Gather's own, as
+	// it was when they were read here.
+	var account Account
+	var accountIncomplete bool
+	var accountWarnings []string
+	var accountPanic any
+	accountDone := make(chan struct{})
+	go func() {
+		defer close(accountDone)
+		defer func() { accountPanic = recover() }()
+		account, accountIncomplete, accountWarnings = gatherAccount(ctx, src.Account(), nil)
+		account.Stacks, accountWarnings = gatherStacks(ctx, src, account, accountWarnings)
+	}()
+
 	f.Regions = make([]Region, len(regions))
 	warnings := make([][]string, len(regions))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, maxParallelRegions)
+	sem := make(chan struct{}, MaxParallelRegions)
 	for i, region := range regions {
 		wg.Add(1)
 		go func(i int, region string) {
@@ -153,8 +185,12 @@ func Gather(ctx context.Context, src Source, accountID string, scope Scope, o Op
 		f.Warnings = append(f.Warnings, w...)
 	}
 
-	f.Account, f.AccountIncomplete, f.Warnings = gatherAccount(ctx, src.Account(), f.Warnings)
-	f.Account.Stacks, f.Warnings = gatherStacks(ctx, src, f.Account, f.Warnings)
+	<-accountDone
+	if accountPanic != nil {
+		panic(accountPanic)
+	}
+	f.Account, f.AccountIncomplete = account, accountIncomplete
+	f.Warnings = append(f.Warnings, accountWarnings...)
 	return f, nil
 }
 
@@ -227,6 +263,13 @@ func gatherStacks(ctx context.Context, src Source, a Account, warnings []string)
 
 // gatherRegion reads one region. Any failure makes the region's activity
 // unknown, so nothing in it is classed removable on a partial read.
+//
+// Its reads go to different services' endpoints (DynamoDB, Lambda, SNS,
+// CloudWatch Logs, Scheduler, EC2, SageMaker, CloudFormation), so they run at
+// once (lagotto#393), each read's own requests one after another as before,
+// and the activity after the tables it is read from: a region takes about
+// its longest read rather than the sum of them. What they found, and what
+// failed, are applied in the order they were read before.
 func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options) (Region, []string) {
 	r := Region{Region: region}
 	var warnings []string
@@ -238,42 +281,60 @@ func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options
 		r.ActivityUnknown = true
 		return true
 	}
-	var err error
-	r.Tables, err = rs.Tables(ctx, o)
-	fail("lagotto's tables", err)
-	present := map[string]bool{}
-	for _, t := range r.Tables {
-		present[t.Name] = true
+	var (
+		act                                                   Activity
+		actRead                                               bool
+		tablesErr, actErr, fnErr, topicErr, logErr, groupsErr error
+		schedulesErr, holdsErr, jobsErr, stackErr             error
+		wg                                                    sync.WaitGroup
+	)
+	read := func(f func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f()
+		}()
 	}
-	if len(r.Tables) > 0 || err != nil {
-		watches, scheduled := o.WatchesTable, o.ScheduledTable
-		if !present[watches] && err == nil {
-			watches = ""
+	read(func() {
+		r.Tables, tablesErr = rs.Tables(ctx, o)
+		present := map[string]bool{}
+		for _, t := range r.Tables {
+			present[t.Name] = true
 		}
-		if !present[scheduled] && err == nil {
-			scheduled = ""
+		if len(r.Tables) > 0 || tablesErr != nil {
+			watches, scheduled := o.WatchesTable, o.ScheduledTable
+			if !present[watches] && tablesErr == nil {
+				watches = ""
+			}
+			if !present[scheduled] && tablesErr == nil {
+				scheduled = ""
+			}
+			actRead = true
+			act, actErr = rs.Activity(ctx, watches, scheduled)
 		}
-		act, aerr := rs.Activity(ctx, watches, scheduled)
-		if !fail("the active watches and scheduled launches", aerr) {
-			r.ActiveWatches, r.ArmedLaunches, r.RecordedSchedules = act.ActiveWatches, act.ArmedLaunches, act.Recorded
-		}
+	})
+	read(func() { r.Function, r.FunctionRole, fnErr = rs.Poller(ctx) })
+	read(func() { r.Topic, topicErr = rs.Topic(ctx) })
+	read(func() { r.LogGroup, logErr = rs.LogGroup(ctx) })
+	read(func() { r.Groups, groupsErr = rs.ScheduleGroups(ctx) })
+	read(func() { r.Schedules, schedulesErr = rs.Schedules(ctx) })
+	read(func() { r.Holds, holdsErr = rs.Holds(ctx) })
+	read(func() { r.Jobs, jobsErr = rs.Jobs(ctx) })
+	read(func() { r.Stack, stackErr = rs.LegacyStack(ctx, o.StackName) })
+	wg.Wait()
+
+	fail("lagotto's tables", tablesErr)
+	if actRead && !fail("the active watches and scheduled launches", actErr) {
+		r.ActiveWatches, r.ArmedLaunches, r.RecordedSchedules = act.ActiveWatches, act.ArmedLaunches, act.Recorded
 	}
-	r.Function, r.FunctionRole, err = rs.Poller(ctx)
-	fail("the poller "+deploy.PollerFunctionName, err)
-	r.Topic, err = rs.Topic(ctx)
-	fail("the topic "+deploy.AlertsTopicName, err)
-	r.LogGroup, err = rs.LogGroup(ctx)
-	fail("the log group "+deploy.PollerLogGroupName, err)
-	r.Groups, err = rs.ScheduleGroups(ctx)
-	fail("the schedule groups", err)
-	r.Schedules, err = rs.Schedules(ctx)
-	fail("the schedules", err)
-	r.Holds, err = rs.Holds(ctx)
-	fail("the capacity reservations lagotto holds", err)
-	r.Jobs, err = rs.Jobs(ctx)
-	fail("the SageMaker training jobs", err)
-	r.Stack, err = rs.LegacyStack(ctx, o.StackName)
-	fail("the legacy CloudFormation stack "+o.StackName, err)
+	fail("the poller "+deploy.PollerFunctionName, fnErr)
+	fail("the topic "+deploy.AlertsTopicName, topicErr)
+	fail("the log group "+deploy.PollerLogGroupName, logErr)
+	fail("the schedule groups", groupsErr)
+	fail("the schedules", schedulesErr)
+	fail("the capacity reservations lagotto holds", holdsErr)
+	fail("the SageMaker training jobs", jobsErr)
+	fail("the legacy CloudFormation stack "+o.StackName, stackErr)
 	return r, warnings
 }
 

@@ -134,9 +134,11 @@ type AccountWideConfig struct {
 	// every lifecycle write is allowed (lifecycle ProbeTeardown, on the global
 	// item and each dead region's). Before a claim, also room before the
 	// context's deadline for the work under the lease (a second footprint
-	// read, the deletes, a re-check of every region before each) and the
-	// lease's end, checked before the probes, after them, and right before
-	// the claim. Anything it cannot tell is a no (AccountWideCannotFinish).
+	// read, a re-check of every region before each delete, the deletes and
+	// their heartbeats, the dead items' finishes, each as long as its
+	// read-only twin took in this run: finishCheck) and the lease's end,
+	// checked before the probes, after them, and right before the claim.
+	// Anything it cannot tell is a no (AccountWideCannotFinish).
 	// The last mile sets it: a lease a CLI could not end would keep every
 	// creator waiting until it went stale, and a grace it started but could
 	// never end would leave the global item, and its table, for good. An
@@ -151,8 +153,8 @@ type AccountWideConfig struct {
 	// exits. Zero is 30 s (freshContext) and 1 s pauses.
 	LeaseEnd time.Duration
 
-	// sequential reads the regions one at a time (the model check's
-	// scheduler needs one step at a time per actor).
+	// sequential reads the regions, and a region's reads, one at a time
+	// (the model check's scheduler needs one step at a time per actor).
 	sequential bool
 }
 
@@ -349,8 +351,9 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 	if err != nil {
 		return log(AccountWideResult{Outcome: AccountWideFailed, Why: "could not read the footprint", Err: err})
 	}
-	gatherTook := time.Since(gatherStart)
 	blockers, dead, pending := accountWideBlockers(ctx, cfg, d, facts)
+	// The read and its judgement, which the run under the lease makes again.
+	gatherTook := time.Since(gatherStart)
 	planned, kept := accountWideResources(facts, cfg)
 	if len(planned) == 0 && !gok && len(dead) == 0 && len(blockers) == 0 {
 		if cfg.Reap {
@@ -451,7 +454,13 @@ func TearDownAccountWide(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		}
 		return log(AccountWideResult{Outcome: AccountWideFailed, Why: "the global lease was not taken", Err: err})
 	}
-	cfg.Logf("account-wide %s claim=ok lease=%s scope=%s", cfg.label(), shortToken(gl.Token()), lifecycle.ScopeGlobal)
+	if need > 0 {
+		// What FinishCheck budgeted for the run under the lease, to hold
+		// against the time it takes.
+		cfg.Logf("account-wide %s claim=ok lease=%s scope=%s need=%s", cfg.label(), shortToken(gl.Token()), lifecycle.ScopeGlobal, need.Round(time.Millisecond))
+	} else {
+		cfg.Logf("account-wide %s claim=ok lease=%s scope=%s", cfg.label(), shortToken(gl.Token()), lifecycle.ScopeGlobal)
+	}
 	// The lease's ends. Nothing a run that has exited leaves may make a
 	// creator wait: the lease is released (nothing deleted, or something in
 	// use), or suspended (an incomplete teardown, no lease, resumed by the
@@ -647,30 +656,55 @@ type regionCheck struct {
 }
 
 // regionChecks reads every region's lagotto item, and with live each
-// region's poller and one-shot jobs too, a few regions at a time.
+// region's poller and one-shot jobs too. Every region is read at once
+// (inventory.MaxParallelRegions), and with live a region's three reads too,
+// each a request to a service of its own (DynamoDB, Lambda, Scheduler):
+// a check of every region before each delete takes about one request's time
+// in the slowest region (lagotto#393). The model check reads one at a time.
 func regionChecks(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, regions []string, live bool) []regionCheck {
 	check := func(region string) regionCheck {
 		c := regionCheck{region: region, live: live}
-		c.itemErr = retryOp(ctx, Config{Sleep: cfg.Sleep}, func() error {
-			var err error
-			c.item, c.hasItm, err = d.Lifecycle.Get(ctx, Tool, region)
-			return err
-		})
-		if live {
-			rs := d.Source.Region(region)
-			fn, _, err := rs.Poller(ctx)
-			c.poller = fn != nil
-			if err == nil {
-				var ss []inventory.Schedule
-				if ss, err = rs.Schedules(ctx); err == nil {
-					for _, s := range ss {
-						if s.Group == runtimeiam.TeardownScheduleGroup {
-							c.jobs = append(c.jobs, s.Name)
-						}
-					}
+		item := func() {
+			c.itemErr = retryOp(ctx, Config{Sleep: cfg.Sleep}, func() error {
+				var err error
+				c.item, c.hasItm, err = d.Lifecycle.Get(ctx, Tool, region)
+				return err
+			})
+		}
+		if !live {
+			item()
+			return c
+		}
+		rs := d.Source.Region(region)
+		var fn *inventory.Item
+		var jobs []inventory.Schedule
+		var fnErr, jobsErr error
+		var wg sync.WaitGroup
+		read := func(f func()) {
+			if cfg.sequential {
+				f()
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				f()
+			}()
+		}
+		read(item)
+		read(func() { fn, _, fnErr = rs.Poller(ctx) })
+		read(func() { jobs, jobsErr = rs.TeardownJobs(ctx) })
+		wg.Wait()
+		c.poller = fn != nil
+		if c.liveErr = fnErr; c.liveErr == nil {
+			c.liveErr = jobsErr
+		}
+		if c.liveErr == nil {
+			for _, s := range jobs {
+				if s.Group == runtimeiam.TeardownScheduleGroup {
+					c.jobs = append(c.jobs, s.Name)
 				}
 			}
-			c.liveErr = err
 		}
 		return c
 	}
@@ -682,7 +716,7 @@ func regionChecks(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps,
 		return out
 	}
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, inventory.MaxParallelRegions)
 	for i, region := range regions {
 		wg.Add(1)
 		go func(i int, region string) {
@@ -944,23 +978,53 @@ func teardownGroup(r fp.Resource) bool {
 }
 
 // accountWideLeaseRoom is the time FinishCheck keeps, on top of the work
-// under the lease (a second footprint read, the deletes, a re-check of every
-// region before each), for the claim and the lease's end.
+// under the lease it times (the footprint read again, the re-checks, the
+// deletes and their heartbeats, the dead items' finishes), for the claim and
+// the lease's end.
 const accountWideLeaseRoom = 2 * time.Second
+
+// probeWrites is how many writes lifecycle ProbeTeardown makes on an item
+// (the idle record, the claim's UpdateItem, Finish's DeleteItem): one of
+// them is about as long as a heartbeat on that item.
+const probeWrites = 3
+
+// deadEndProbes is how many of its probes a dead region's end is as long as:
+// its nine requests (finishDeadRegion), to the probe's three.
+const deadEndProbes = 3
 
 // finishCheck is FinishCheck (libs#79): why a reap of planned (from facts,
 // read in gatherTook) cannot be carried to its end with the caller's own
 // credentials, or "" when it can. It changes nothing: the plan runs in
 // report mode, and every write and delete is a permission probe.
 //
-// timed is the claim's check: room before ctx's deadline too, checked before
-// the probes and again after them, for a second footprint read, the deletes
-// (as long as that read), a re-check of every region before each delete
-// (timed here, read-only, as the run makes it), and accountWideLeaseRoom; the
-// room it needs is returned, for the caller to check once more right before
-// the claim. Untimed is the check before the grace's start, which claims
-// nothing: no room is needed, and no table to probe yet is no reason (the
-// grace's start makes it; the claim probes it).
+// timed is the claim's check: room before ctx's deadline too, for the work
+// under the lease and accountWideLeaseRoom, each part as long as its
+// read-only twin took here, in this run (lagotto#393):
+//
+//   - the footprint read again, and judged again (every region's item
+//     read): as long as the first read and its judgement (gatherTook);
+//   - a re-check of every region before each delete: one is made here, read
+//     only, as the run makes it;
+//   - the deletes: as long as their probes, which send each kind of call a
+//     delete makes, once, on names that cannot exist (a delete with more
+//     policies to remove makes more; the room is for that too);
+//   - a heartbeat on the global lease before each delete: as long as one of
+//     the global item's probe writes (probeWrites);
+//   - each dead region's item finished, and its table closed: three times
+//     its probe's three writes (the idle record, the claim and the finish
+//     each a read and a write, or a write; the close's sentinel, scan,
+//     re-read and table delete).
+//
+// The room is checked before the probes, for what is known by then (the read
+// and the re-checks), and again after them, for all of it; it is returned,
+// for the caller to check once more right before the claim. Untimed is the
+// check before the grace's start, which claims nothing: no room is needed,
+// and no table to probe yet is no reason (the grace's start makes it; the
+// claim probes it).
+//
+// (Until lagotto#393 the deletes were counted as long as the footprint read:
+// a stand-in that held while a read took 13 s, and fell short of the deletes
+// once reads took under 2 s.)
 func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, facts inventory.Facts, planned []fp.Resource, dead []deadItem, gatherTook time.Duration, timed bool) (string, time.Duration) {
 	deletes := 0
 	var plan *fp.Plan
@@ -992,21 +1056,25 @@ func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, 
 			regionChecks(ctx, cfg, d, names, true)
 			recheck = time.Since(start)
 		}
-		need = 2*gatherTook + time.Duration(deletes)*recheck + accountWideLeaseRoom
+		need = gatherTook + time.Duration(deletes)*recheck + accountWideLeaseRoom
 		if why := roomFor(ctx, need); why != "" {
 			return why, need
 		}
 	}
+	start := time.Now()
 	if plan != nil {
 		if err := fp.Finishable(ctx, plan, res, deleter); err != nil {
 			return err.Error(), need
 		}
 	}
+	probes := time.Since(start)
 	scopes := []string{lifecycle.ScopeGlobal}
 	for _, r := range dead {
 		scopes = append(scopes, r.region)
 	}
-	for _, sc := range scopes {
+	var heartbeat, deadEnds time.Duration
+	for i, sc := range scopes {
+		start := time.Now()
 		err := d.Lifecycle.ProbeTeardown(ctx, Tool, sc)
 		switch {
 		case err == nil, !timed && errors.Is(err, lifecycle.ErrNoTable):
@@ -1015,9 +1083,16 @@ func finishCheck(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, 
 		default:
 			return fmt.Sprintf("cannot tell whether it may write lagotto's %s lifecycle item: %v", sc, err), need
 		}
+		if took := time.Since(start); i == 0 {
+			heartbeat = took / probeWrites
+		} else {
+			deadEnds += deadEndProbes * took
+		}
 	}
 	if timed {
-		// Again after the probes, which took their own time.
+		// Again after the probes, which took their own time, with what they
+		// timed.
+		need += probes + time.Duration(deletes)*heartbeat + deadEnds
 		return roomFor(ctx, need), need
 	}
 	return "", need

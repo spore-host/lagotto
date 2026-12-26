@@ -3,8 +3,10 @@ package inventory
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	fp "github.com/spore-host/libs/footprint"
 
@@ -64,6 +66,15 @@ func (f *fakeRegionSource) ScheduleGroups(context.Context) ([]Item, error) {
 }
 func (f *fakeRegionSource) Schedules(context.Context) ([]Schedule, error) {
 	return f.r.Schedules, f.err("Schedules")
+}
+func (f *fakeRegionSource) TeardownJobs(context.Context) ([]Schedule, error) {
+	var out []Schedule
+	for _, s := range f.r.Schedules {
+		if s.Group == runtimeiam.TeardownScheduleGroup {
+			out = append(out, s)
+		}
+	}
+	return out, f.err("TeardownJobs")
 }
 func (f *fakeRegionSource) Holds(context.Context) ([]Item, error) { return f.r.Holds, f.err("Holds") }
 func (f *fakeRegionSource) Jobs(context.Context) ([]Item, error)  { return f.r.Jobs, f.err("Jobs") }
@@ -393,4 +404,124 @@ func TestGatherReadsAccountWideStacksByID(t *testing.T) {
 			t.Errorf("%s: warnings %v", tc.name, f.Warnings)
 		}
 	}
+}
+
+// slowReads is a RegionSource whose every read takes each.
+type slowReads struct {
+	RegionSource
+	each time.Duration
+}
+
+func (r slowReads) wait() { time.Sleep(r.each) }
+func (r slowReads) Tables(ctx context.Context, o Options) ([]Table, error) {
+	r.wait()
+	return r.RegionSource.Tables(ctx, o)
+}
+func (r slowReads) Activity(ctx context.Context, w, s string) (Activity, error) {
+	r.wait()
+	return r.RegionSource.Activity(ctx, w, s)
+}
+func (r slowReads) Poller(ctx context.Context) (*Item, string, error) {
+	r.wait()
+	return r.RegionSource.Poller(ctx)
+}
+func (r slowReads) Topic(ctx context.Context) (*Item, error) {
+	r.wait()
+	return r.RegionSource.Topic(ctx)
+}
+func (r slowReads) LogGroup(ctx context.Context) (*Item, error) {
+	r.wait()
+	return r.RegionSource.LogGroup(ctx)
+}
+func (r slowReads) ScheduleGroups(ctx context.Context) ([]Item, error) {
+	r.wait()
+	return r.RegionSource.ScheduleGroups(ctx)
+}
+func (r slowReads) Schedules(ctx context.Context) ([]Schedule, error) {
+	r.wait()
+	return r.RegionSource.Schedules(ctx)
+}
+func (r slowReads) Holds(ctx context.Context) ([]Item, error) {
+	r.wait()
+	return r.RegionSource.Holds(ctx)
+}
+func (r slowReads) Jobs(ctx context.Context) ([]Item, error) {
+	r.wait()
+	return r.RegionSource.Jobs(ctx)
+}
+func (r slowReads) LegacyStack(ctx context.Context, name string) (*Item, error) {
+	r.wait()
+	return r.RegionSource.LegacyStack(ctx, name)
+}
+
+type slowRegions struct {
+	*fakeSource
+	each time.Duration
+}
+
+func (s slowRegions) Region(region string) RegionSource {
+	return slowReads{s.fakeSource.Region(region), s.each}
+}
+
+// TestGatherReadsAtOnce (lagotto#393): every region is read at once, and so
+// is every read in a region (activity after the tables it reads), so a
+// footprint of 20 regions takes about two reads' time, not 20 regions' worth
+// of a dozen reads each (8 regions at a time, one read after another, took
+// 13 s live). The warnings are in the same order every time.
+func TestGatherReadsAtOnce(t *testing.T) {
+	src := &fakeSource{regions: map[string]Region{}, account: account(0)}
+	for i := range 20 {
+		r := fmt.Sprintf("xx-test-%d", i)
+		src.enabled = append(src.enabled, r)
+		src.regions[r] = deployed(r)
+	}
+	src.errs = map[string]error{
+		"xx-test-3 Poller":    errors.New("throttled"),
+		"xx-test-3 Topic":     errors.New("throttled"),
+		"xx-test-3 Schedules": errors.New("throttled"),
+	}
+	const each = 50 * time.Millisecond
+	start := time.Now()
+	f, err := Gather(context.Background(), slowRegions{src, each}, acct, Scope{AllRegions: true}, Options{})
+	took := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One read after another, 8 regions at a time, it is 3 rounds of 10
+	// reads: 1.5 s.
+	if took > 12*each {
+		t.Errorf("the footprint took %s, over %s: not read at once", took, 12*each)
+	}
+	var got []string
+	for _, w := range f.Warnings {
+		if strings.Contains(w, "xx-test-3") {
+			got = append(got, w)
+		}
+	}
+	if len(got) != 3 || !strings.Contains(got[0], "poller") || !strings.Contains(got[1], "topic") || !strings.Contains(got[2], "schedules") {
+		t.Errorf("warnings %q, want the poller's, the topic's and the schedules', in that order", got)
+	}
+}
+
+// panickyAccount is a Source whose account-wide reads panic.
+type panickyAccount struct{ *fakeSource }
+
+func (panickyAccount) Account() AccountSource { return panickyAccountSource{} }
+
+type panickyAccountSource struct{ AccountSource }
+
+func (panickyAccountSource) Role(context.Context, string) (*Item, error) { panic("boom") }
+
+// TestGatherAccountPanicIsTheCallers (lagotto#393): the account-wide reads
+// run alongside the regions, and a panic in them still reaches Gather's
+// caller, which can recover it (the last mile does), as when they ran on its
+// goroutine.
+func TestGatherAccountPanicIsTheCallers(t *testing.T) {
+	defer func() {
+		if p := recover(); p != "boom" {
+			t.Errorf("recovered %v, want the account read's panic", p)
+		}
+	}()
+	_, _ = Gather(context.Background(), panickyAccount{realAccount()}, acct, Scope{AllRegions: true}, Options{})
+	t.Error("Gather returned")
 }

@@ -394,17 +394,92 @@ func TestAccountWideRoomRightBeforeTheClaim(t *testing.T) {
 	t.Run("the per-delete re-checks are counted", func(t *testing.T) {
 		w := newFinishWorld(t)
 		d := w.deps()
-		// Every region read under the lease, before each of the deletes,
-		// takes 100 ms: the deletes' re-checks need more than the room.
+		// Every region's poller read takes 100 ms (the regions read at
+		// once): the footprint read and the timed re-check take 200 ms, and
+		// the five deletes' re-checks 500 ms more, past the 550 ms over the
+		// room.
 		d.Source = slowSource{Source: w.src, each: 100 * time.Millisecond}
 		cfg := w.cfg(true, DefaultGrace)
 		cfg.FinishCheck = true
-		ctx, cancel := context.WithTimeout(context.Background(), accountWideLeaseRoom+800*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), accountWideLeaseRoom+550*time.Millisecond)
 		defer cancel()
 		r := TearDownAccountWide(ctx, cfg, d)
 		if r.Outcome != AccountWideCannotFinish || !strings.Contains(r.Why, "left before the deadline") || len(w.ev.list()) != 0 {
 			t.Errorf("%+v, deleted %v", r, w.ev.list())
 		}
+	})
+
+	// lagotto#393: each part of the run under the lease is counted as long
+	// as its read-only twin took. In each, the time left after the probes
+	// covers the room and what the probes took, but not the part counted
+	// from them as well: a check that left that part out would claim.
+	roomAfter := func(t *testing.T, w *finishWorld, d AccountWideDeps, extra time.Duration) AccountWideResult {
+		t.Helper()
+		cfg := w.cfg(true, DefaultGrace)
+		cfg.FinishCheck = true
+		ctx, cancel := context.WithTimeout(context.Background(), accountWideLeaseRoom+extra)
+		defer cancel()
+		before := w.globalRaw()
+		r := TearDownAccountWide(ctx, cfg, d)
+		if r.Outcome != AccountWideCannotFinish || !strings.Contains(r.Why, "a claimed run needs") {
+			t.Errorf("%+v\n%s", r, w.log())
+		}
+		if len(w.ev.list()) != 0 || !reflect.DeepEqual(w.globalRaw(), before) {
+			t.Errorf("deleted %v, or the global item was written", w.ev.list())
+		}
+		return r
+	}
+	t.Run("the footprint read again is counted", func(t *testing.T) {
+		// The footprint read takes 1 s, and the read under the lease is
+		// counted as 1 s more, past the 1.5 s over the room.
+		w := newFinishWorld(t)
+		d := w.deps()
+		cfg := w.cfg(true, DefaultGrace)
+		d.Gather = func(ctx context.Context) (inventory.Facts, error) {
+			time.Sleep(time.Second)
+			return gatherAll(ctx, cfg, d)
+		}
+		roomAfter(t, w, d, 1500*time.Millisecond)
+	})
+	t.Run("the deletes are counted as long as their probes", func(t *testing.T) {
+		// Five probes of 200 ms: 1 s gone, and 1 s more counted for the
+		// deletes, past the 1.5 s over the room.
+		w := newFinishWorld(t)
+		d := w.deps()
+		d.Deleters.Account = slowProber{awProber: d.Deleters.Account.(awProber), each: 200 * time.Millisecond}
+		roomAfter(t, w, d, 1500*time.Millisecond)
+		if len(w.probed) != len(allAccountWide) {
+			t.Errorf("probed %v, want the %d deletes", w.probed, len(allAccountWide))
+		}
+	})
+	t.Run("the heartbeats are counted as long as a probe write", func(t *testing.T) {
+		// The global item's probe takes 900 ms, one of its three writes
+		// 300 ms: a heartbeat before each of the five deletes is 1.5 s more,
+		// past the 1.8 s over the room.
+		w := newFinishWorld(t)
+		w.tables[region].Err = func(op string, in any) error {
+			if tx, ok := in.(*dynamodb.TransactWriteItemsInput); ok && probeTx(tx) {
+				time.Sleep(900 * time.Millisecond)
+			}
+			return nil
+		}
+		roomAfter(t, w, w.deps(), 1800*time.Millisecond)
+	})
+	t.Run("a dead region's end is counted", func(t *testing.T) {
+		// us-west-2's item is dead (IDLE, no poller): its probe takes
+		// 400 ms, and its end three times that, 1.2 s more, past the 1 s
+		// over the room.
+		w := newFinishWorld(t)
+		if _, _, err := w.client(PollerOwner("us-west-2")).Observe(context.Background(), Tool, "us-west-2", false); err != nil {
+			t.Fatal(err)
+		}
+		w.tables["us-west-2"].Err = func(op string, in any) error {
+			if tx, ok := in.(*dynamodb.TransactWriteItemsInput); ok && probeTx(tx) {
+				time.Sleep(400 * time.Millisecond)
+			}
+			return nil
+		}
+		roomAfter(t, w, w.deps(), time.Second)
 	})
 }
 

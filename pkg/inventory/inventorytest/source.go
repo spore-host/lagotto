@@ -174,6 +174,17 @@ func (f *regionSource) Schedules(context.Context) ([]inventory.Schedule, error) 
 	return f.r().Schedules, err
 }
 
+func (f *regionSource) TeardownJobs(context.Context) ([]inventory.Schedule, error) {
+	err := f.err("TeardownJobs")
+	var out []inventory.Schedule
+	for _, s := range f.r().Schedules {
+		if s.Group == runtimeiam.TeardownScheduleGroup {
+			out = append(out, s)
+		}
+	}
+	return out, err
+}
+
 func (f *regionSource) Holds(context.Context) ([]inventory.Item, error) {
 	err := f.err("Holds")
 	return f.r().Holds, err
