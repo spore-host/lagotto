@@ -77,19 +77,35 @@ jobs:
           subject-path: 'dist/checksums.txt'
 
       # Nudge the umbrella docs repo to vendor this release's generated reference
-      # (docs/gen/lagotto/). Needs a cross-repo PAT (DOCS_SYNC_TOKEN); skips
-      # cleanly when absent — the weekly sync schedule is the backstop.
+      # (docs/gen/lagotto/). The dispatch needs contents write on spore-host/spore-host,
+      # which this job's GITHUB_TOKEN cannot have, so it mints a token from the
+      # spore-host-docs App: installed on that repo alone, and narrowed to its
+      # contents. Skips cleanly when the App is not configured — the weekly sync
+      # schedule is the backstop.
+      - name: Mint the docs dispatch token
+        id: docs-token
+        if: ${{ !cancelled() && vars.DOCS_APP_CLIENT_ID != '' }}
+        # A docs nudge must not fail a release that has already published.
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DOCS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DOCS_APP_PRIVATE_KEY }}
+          owner: spore-host
+          repositories: spore-host
+          permission-contents: write
+
       - name: Notify docs site of new release
         if: ${{ !cancelled() }}
         env:
-          DOCS_SYNC_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+          DOCS_TOKEN: ${{ steps.docs-token.outputs.token }}
         run: |
-          if [ -z "${DOCS_SYNC_TOKEN:-}" ]; then
-            echo "DOCS_SYNC_TOKEN not set — skipping docs dispatch (weekly sync will catch up)."
+          if [ -z "${DOCS_TOKEN:-}" ]; then
+            echo "No docs App token (DOCS_APP_CLIENT_ID unset or minting failed) — skipping docs dispatch (weekly sync will catch up)."
             exit 0
           fi
           curl -fsS -X POST \
-            -H "Authorization: Bearer ${DOCS_SYNC_TOKEN}" \
+            -H "Authorization: Bearer ${DOCS_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/spore-host/spore-host/dispatches \
             -d '{"event_type":"cli-docs-updated","client_payload":{"cli":"lagotto"}}'
