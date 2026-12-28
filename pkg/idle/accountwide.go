@@ -822,7 +822,7 @@ func itemBlockers(lc *lifecycle.Client, checks []regionCheck) []blocker {
 // instead of blocking.
 func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWideDeps, facts inventory.Facts) (blockers []blocker, dead []deadItem, pending []string) {
 	if !facts.AllRegions || facts.AccountIncomplete {
-		blockers = append(blockers, unreadable("the footprint could not be read in full"))
+		blockers = append(blockers, unreadable(inventory.WithReadErrors("the footprint could not be read in full", facts.AccountReadErrors())))
 	}
 	names := make([]string, len(facts.Regions))
 	for i, r := range facts.Regions {
@@ -839,7 +839,7 @@ func accountWideBlockers(ctx context.Context, cfg AccountWideConfig, d AccountWi
 		switch {
 		case ours:
 		case r.ActivityUnknown:
-			b = append(b, unreadable(r.Region+": could not be read in full"))
+			b = append(b, unreadable(inventory.WithReadErrors(r.Region+": could not be read in full", facts.RegionReadErrors(r.Region))))
 		case r.Active():
 			b = append(b, inUse(r.Region+": in use ("+strings.Join(r.ActiveReasons(), "; ")+")"))
 		}

@@ -331,6 +331,46 @@ type Facts struct {
 	Warnings []string
 }
 
+// RegionReadErrors are the warnings about what in region could not be read,
+// and why, without the "<region>: " they begin with. A blocker that says a
+// region could not be read in full carries them, so the reason is in the
+// log line that reports the run blocked (lagotto#398).
+func (f Facts) RegionReadErrors(region string) []string {
+	var out []string
+	for _, w := range f.Warnings {
+		if rest, ok := strings.CutPrefix(w, region+": "); ok {
+			out = append(out, rest)
+		}
+	}
+	return out
+}
+
+// AccountReadErrors are the warnings that belong to no one region of
+// Regions: the account-wide reads (IAM, the region list, the bucket list).
+func (f Facts) AccountReadErrors() []string {
+	regions := make(map[string]bool, len(f.Regions))
+	for _, r := range f.Regions {
+		regions[r.Region] = true
+	}
+	var out []string
+	for _, w := range f.Warnings {
+		if k, _, ok := strings.Cut(w, ": "); ok && regions[k] {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+// WithReadErrors is text followed by the read errors in parentheses, or text
+// alone when there are none.
+func WithReadErrors(text string, errs []string) string {
+	if len(errs) == 0 {
+		return text
+	}
+	return text + " (" + strings.Join(errs, "; ") + ")"
+}
+
 // ScheduleARN is a schedule's ARN, in region's partition (lagotto#347), as
 // are the ARNs of a region's other resources below.
 func ScheduleARN(region, accountID, group, name string) string {
