@@ -305,8 +305,8 @@ func TestAccountWideBlockers(t *testing.T) {
 				return nil
 			}
 		}, "us-west-2: could not read its lifecycle item", ""},
-		"a region that cannot be read": {func(w *awWorld) { w.src.Fail("us-west-2 Poller", errors.New("AccessDenied")) }, "us-west-2: could not be read in full", ""},
-		"IAM that cannot be read":      {func(w *awWorld) { w.src.Fail("global CLIPolicy", errors.New("AccessDenied")) }, "the footprint could not be read in full", ""},
+		"a region that cannot be read": {func(w *awWorld) { w.src.Fail("us-west-2 Poller", errors.New("AccessDenied")) }, "us-west-2: could not be read in full (could not read", ""},
+		"IAM that cannot be read":      {func(w *awWorld) { w.src.Fail("global CLIPolicy", errors.New("AccessDenied")) }, "the footprint could not be read in full (", ""},
 		"an active region": {func(w *awWorld) {
 			w.src.SetRegion(inventory.Region{Region: "us-west-2", Tables: inventorytest.Deployed("us-west-2", acct).Tables, ActiveWatches: 1})
 		}, "us-west-2: in use", ""},
