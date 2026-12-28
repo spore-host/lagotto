@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **An account-wide teardown blocked by a read says which read failed, and
+  why** (#398). The blocker `<region>: could not be read in full`, and the
+  account-level `the footprint could not be read in full`, now carry the
+  failed reads' errors in parentheses, in the last mile's, `lagotto teardown`'s
+  and the poller's `outcome=blocked` line. Before, the error was dropped: a
+  proof run blocked by one EC2 read in ap-south-1 that never reached AWS
+  logged only the region.
+
 - **The footprint reads every region at once, and each of a region's reads
   at once** (#393): `lagotto footprint`, `lagotto teardown`, the last mile,
   and the poller's read of its own region before an idle teardown. A
