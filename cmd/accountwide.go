@@ -23,8 +23,8 @@ import (
 // idle.TearDownAccountWide, under the global lease:
 //
 //   - the lazy last mile after a command, with the global grace period,
-//     report-only until lastMileReapEnabled is switched on, and then
-//     claiming nothing it cannot finish (FinishCheck, libs#79);
+//     claiming nothing it cannot finish (FinishCheck, libs#79), or only
+//     reporting under SPORE_LASTMILE=report;
 //   - `lagotto teardown --plan --mode reap`, for the plan's account-wide
 //     steps, with no grace (lagotto#346);
 //   - `lagotto teardown --iam-roles`, with no grace (lagotto#346).

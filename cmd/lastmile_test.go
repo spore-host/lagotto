@@ -448,16 +448,27 @@ func TestLastMileModes(t *testing.T) {
 // TestLastMileReapIsSwitchedOff pins this release's default (libs#79): the
 // last mile reports. Switching reap on is the owner's decision, made by
 // flipping lastMileReapEnabled (and this test) in a release of its own.
-func TestLastMileReapIsSwitchedOff(t *testing.T) {
-	if lastMileReapEnabled {
-		t.Fatal("lastMileReapEnabled is on: the last mile reaps by default")
+// TestLastMileReapIsSwitchedOn: the last mile reaps by default (libs#79),
+// SPORE_LASTMILE=report or off turn it down, and a value it does not know is
+// report: a typo never reaps.
+func TestLastMileReapIsSwitchedOn(t *testing.T) {
+	if !lastMileReapEnabled {
+		t.Fatal("lastMileReapEnabled is off: the last mile only reports")
 	}
 	prev := lastMileReap
 	t.Cleanup(func() { lastMileReap = prev })
 	lastMileReap = lastMileReapEnabled
-	t.Setenv(lastmile.EnvVar, "")
-	if mode, _ := lastMileMode(); mode != lastmile.ModeReport {
-		t.Errorf("the default mode is %q, want report", mode)
+	for env, want := range map[string]lastmile.Mode{
+		"":       lastmile.ModeReap,
+		"reap":   lastmile.ModeReap,
+		"report": lastmile.ModeReport,
+		"off":    lastmile.ModeOff,
+		"raep":   lastmile.ModeReport,
+	} {
+		t.Setenv(lastmile.EnvVar, env)
+		if mode, asked := lastMileMode(); mode != want || asked != want {
+			t.Errorf("SPORE_LASTMILE=%q: mode %q (asked %q), want %q", env, mode, asked, want)
+		}
 	}
 }
 
