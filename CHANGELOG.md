@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.82.0] - 2026-12-29
+
 ### Fixed
 
 - **A dead region's lease end is bounded like the global lease's** (#395). Under the global lease, the account-wide teardown's give-back of a dead region's item (after a finish that failed, or a claim whose answer was lost) ran on a detached 30 s context with 1 s pauses. The last mile's hook keeps only a 2 s reserve for lease ends, so a DynamoDB stall at the wrong moment could leave the process exiting with that write still in flight; a later run recovered the stale lease. That give-back now runs on the same `LeaseEnd` bound and pauses as the global lease's ends. Every end of one run shares one bound, `LeaseEnd` past the run's deadline, so a dead region's end followed by the global suspend still fits the reserve. The poller and the explicit teardown keep their 30 s.
@@ -3495,7 +3497,8 @@ Initial tagged release from the standalone `spore-host/lagotto` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/lagotto/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/lagotto/compare/v0.81.0...HEAD
+[Unreleased]: https://github.com/spore-host/lagotto/compare/v0.82.0...HEAD
+[0.82.0]: https://github.com/spore-host/lagotto/compare/v0.81.0...v0.82.0
 [0.81.0]: https://github.com/spore-host/lagotto/compare/v0.80.0...v0.81.0
 [0.80.0]: https://github.com/spore-host/lagotto/compare/v0.79.0...v0.80.0
 [0.79.0]: https://github.com/spore-host/lagotto/compare/v0.78.0...v0.79.0
