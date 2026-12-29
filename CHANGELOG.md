@@ -19,6 +19,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The CLI's last mile removes lagotto's idle account-wide resources**
+  (libs#79). Its reap is switched on: after a command, at most every 6 h, it
+  removes the account-wide IAM and the `lagotto-teardown` groups once the
+  account has been idle for the global 24 h grace. That is the poller roles,
+  `lagotto-instance-role` and its profile, and `lagotto-cli-user` once
+  nothing is attached. Until now it only reported them, and they stayed until
+  `lagotto teardown --iam-roles`.
+  - **Safety:** it claims nothing it can't finish. Before claiming, it checks
+    each delete and lifecycle write, changing nothing. A read it can't make
+    counts as in use.
+  - **A failed delete:** the run suspends the lease inside its 30 s budget,
+    and the next run resumes it.
+  - **Turning it down:** `SPORE_LASTMILE=report` makes it only report, and
+    `SPORE_LASTMILE=off` stops it.
+  - **Proofs:** it was switched on after live proofs in a dev account,
+    recorded on libs#79:
+    - no permission writes nothing;
+    - a clean removal;
+    - an exact Deny refused and suspended;
+    - a resume at grace 0, and a resume to completion;
+    - a creator not blocked by a suspended teardown.
+
 - **A region whose read never reached AWS is read once more** (#398). On a
   cold DNS cache a footprint's first burst of lookups, two hundred or more
   across the regions, could fail one (`lookup

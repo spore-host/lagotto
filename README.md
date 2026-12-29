@@ -648,8 +648,9 @@ group to one-shot EventBridge Scheduler jobs in the `lagotto-teardown` group,
 and then deletes its own schedule and the `lagotto` schedule group
 (lagotto#328). A watch, a launch or a redeploy in the region restarts the grace.
 The account-wide IAM (the poller's roles, `lagotto-instance-role` and
-`lagotto-cli-user`) is left for the CLI; its lazy last mile only reports it for
-now (libs#79), so remove it with `lagotto teardown --iam-roles`. **The match
+`lagotto-cli-user`) is left for the CLI; its lazy last mile removes it after
+the account's own 24 h grace (libs#79), and `lagotto teardown --iam-roles`
+removes it at once. **The match
 history goes with the tables**, so keep it first:
 
 ```bash
@@ -660,8 +661,8 @@ lagotto footprint --all-regions                            # what lagotto has, a
 [DEPLOYMENT.md](DEPLOYMENT.md#idle-teardown-what-lagotto-removes-when-nothing-is-active)
 has the whole path: the lease, the order things are removed in, the
 self-removal jobs and their offsets, what stays (the account-wide IAM and the
-`lagotto-teardown` groups, which the CLI's lazy last mile reports;
-`SPORE_LASTMILE=off` turns it off), and how to tear down by hand with
+`lagotto-teardown` groups, which the CLI's lazy last mile removes;
+`SPORE_LASTMILE=report` makes it only report, and `off` turns it off), and how to tear down by hand with
 `lagotto teardown --plan`.
 
 ### Checking a deployment

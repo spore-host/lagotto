@@ -41,19 +41,17 @@ How to read it:
 
 What runs outside every command's own code: startup, the root command's
 persistent pre-run (the `--account` guard) and its post-run, the last mile
-(libs#78), which after a command succeeds reports what lagotto left behind.
-In this release the last mile only reads, and a read your identity is not
-allowed is skipped silently (one debug line under `--verbose`), so none of
-these is needed for any command to work. `lagotto-cli-user` deliberately does
-not grant its reads of the `spore-host-lifecycle` table or of the footprint:
-they serve an administrator's report. The delete and write actions below are
-the static over-approximation of the shared teardown executor
-(`footprint.Execute`) and of lagotto's account-wide teardown (lagotto#340),
-whose reap paths are compiled in but switched off in this release (libs#79):
-the last mile runs in report mode, and its lifecycle client and deleter refuse
-every write, so it never makes one of them. Once reap is switched on, the last
-mile makes them only after it has checked, changing nothing, that each would
-be allowed (each is first made on a name that cannot exist, or under a
+(libs#78), which after a command succeeds checks what lagotto left behind.
+A read your identity is not allowed is skipped silently (one debug line under
+`--verbose`), so none of these is needed for any command to work.
+`lagotto-cli-user` deliberately does not grant its reads of the
+`spore-host-lifecycle` table or of the footprint: they serve an
+administrator's report. The delete and write actions below are the static
+over-approximation of the shared teardown executor (`footprint.Execute`) and
+of lagotto's account-wide teardown (lagotto#340), which the last mile runs
+once the account is idle (libs#79; `SPORE_LASTMILE=report` makes it only
+read). It makes them only after it has checked, changing nothing, that each
+would be allowed (each is first made on a name that cannot exist, or under a
 condition that cannot hold); a refusal, or an answer it cannot read, and it
 claims and deletes nothing.
 

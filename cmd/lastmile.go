@@ -33,16 +33,15 @@ import (
 // empty spore-host-lifecycle table, and a lagotto item in a region with no
 // poller (`watch --local`), which nothing will ever observe idle.
 //
-// It reports, or with reap switched on (lastMileReapEnabled, libs#79) also
-// removes, and never gets in the way of the command:
+// It removes (reap, the default since lastMileReapEnabled was switched on,
+// libs#79) or only reports, and never gets in the way of the command:
 //
-//   - In report mode (this release's only mode) it changes nothing:
+//   - In report mode (SPORE_LASTMILE=report) it changes nothing:
 //     libs/lastmile runs in report mode, the lifecycle client it is given
 //     refuses every DynamoDB write (readOnlyLifecycle), and its Deleter
-//     refuses Delete (reportOnlyDeleter). SPORE_LASTMILE=reap reports too,
-//     and says so, until lastMileReapEnabled is switched on.
-//   - In reap mode (lastMileReapEnabled; SPORE_LASTMILE=report or off still
-//     turn it down) both are replaced: the lifecycle client writes
+//     refuses Delete (reportOnlyDeleter).
+//   - In reap mode (the default; SPORE_LASTMILE=report or off turn it down)
+//     both are replaced: the lifecycle client writes
 //     (lastMileTable) and the Deleter is lagotto's own (lastMileDeleter).
 //     lastmile.Run then closes the empty lifecycle tables; it tears no scope
 //     down (NoTeardown: each region is its poller's, the global scope the
@@ -92,12 +91,15 @@ var lastMileSkip = map[string]string{
 }
 
 // lastMileReapEnabled is the one switch that lets the last mile reap
-// (libs#79). Off in this release: the last mile reports. Switched on, an
-// unset SPORE_LASTMILE is reap (SPORE_LASTMILE=report or off still turn it
-// down), the last mile's lifecycle client writes and its Deleter deletes, and
-// the account-wide teardown removes what nothing needs, each claiming only
-// what it can finish.
-const lastMileReapEnabled = false
+// (libs#79). On: an unset SPORE_LASTMILE is reap (SPORE_LASTMILE=report or off
+// turn it down), the last mile's lifecycle client writes and its Deleter
+// deletes, and the account-wide teardown removes what nothing needs, each
+// claiming only what it can finish. It was switched on after live proofs in a
+// dev account (libs#79): no permission writes nothing, a clean removal, an
+// exact Deny refused and suspended inside the budget, a resume at grace 0, a
+// resume to completion, and a creator not blocked by a suspended teardown.
+// Off, the last mile only reports, and SPORE_LASTMILE=reap reports too.
+const lastMileReapEnabled = true
 
 // Seams. Tests replace them; production uses the values here.
 var (

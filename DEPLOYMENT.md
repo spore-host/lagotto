@@ -637,8 +637,9 @@ spawn's account setup: the permissions boundary
 `spore-host/spawn-user-lifecycle`, both removed only by
 `spawn setup-account --remove`. This section is the whole path, end to end.
 **Each poller deletes its own region once the grace has passed** (lagotto#328).
-The account-wide IAM it leaves for the CLI, whose lazy last mile still only
-reports it (libs#79); `lagotto teardown --iam-roles` removes it.
+The account-wide IAM it leaves for the CLI, whose lazy last mile removes it
+once the account has been idle for its own 24 h grace (libs#79);
+`lagotto teardown --iam-roles` removes it at once.
 
 ### Who decides that a region is idle
 
@@ -930,14 +931,13 @@ reads every region, with the caller's own credentials, and nothing it removes
 is something a running poller or a pending job needs. The IAM roles and policy
 cost nothing while they wait.
 
-**In this release the last mile only reports it** (with `--verbose`, as
-`debug: lastmile: account-wide REPORT ...` lines on stderr): it writes and
-deletes nothing, and `SPORE_LASTMILE=reap` still reports. Its reap is
-compiled in but switched off (libs#79): a later release switches it on, and
-then `SPORE_LASTMILE=report` or `off` turn it down. `lagotto teardown
---iam-roles` and `--plan --mode reap` delete.
+**The last mile removes it** (libs#79): with `--verbose`, as
+`debug: lastmile: account-wide REAP ...` lines on stderr, and silently
+otherwise. `SPORE_LASTMILE=report` makes it only report (`account-wide REPORT
+...`), writing and deleting nothing, and `SPORE_LASTMILE=off` stops it.
+`lagotto teardown --iam-roles` and `--plan --mode reap` delete with no grace.
 
-**Switched on, the last mile claims nothing it cannot finish** (libs#79).
+**The last mile claims nothing it cannot finish** (libs#79).
 Before it claims the global lease, it checks, with your credentials and
 changing nothing, that each of these would be allowed:
 
@@ -953,8 +953,10 @@ grants none of these deletes, nor the last mile's lifecycle reads, so for
 its users the last mile goes on reporting. A grant on exact names only, or one conditioned on tags, can make
 a check say no where the delete would have worked: it then claims nothing,
 which is safe. A deny on exact names under a broader allow can make it say
-yes where the delete fails: the teardown then gives the lease back at once,
-as any failed delete does. The checks show in CloudTrail as calls refused or
+yes where the delete fails: the teardown then suspends the lease, as any
+failed delete does, and leaves the global item IDLE and marked incomplete. The
+next run that is due resumes it at once, with no new grace, and finishes once
+the delete is allowed. A command run meanwhile is not blocked by it. The checks show in CloudTrail as calls refused or
 not found.
 
 **The last mile's report is a forecast** (lagotto#344). A report that waited
@@ -1145,12 +1147,13 @@ own credentials. It reports:
 - a lagotto item in a region with no poller.
 
 Then it runs the account-wide teardown above, which covers the account-wide
-IAM and the `lagotto-teardown` groups. A run that its budget cut off is
-retried an hour later, not on the next command. **In this release it only
-reports, and only with `--verbose`** (lines prefixed `debug: lastmile:` on
-stderr). Until its reap is switched on, run `lagotto teardown --iam-roles`
-to remove the account-wide resources. To remove the groups too, once their
-jobs have run, use `lagotto teardown --plan`.
+IAM and the `lagotto-teardown` groups, and removes what nothing needs once the
+global grace has passed. A run that its budget cut off is retried an hour
+later, not on the next command. **It writes its lines only with `--verbose`**
+(prefixed `debug: lastmile:` on stderr); otherwise it is silent.
+`SPORE_LASTMILE=report` makes it only report. `lagotto teardown --iam-roles`
+removes the account-wide resources at once; to remove the groups too, once
+their jobs have run, use `lagotto teardown --plan`.
 
 ### Keep the match history: `lagotto history export`
 
@@ -1183,8 +1186,8 @@ Run it in each region that has a poller or tables.
 
 ### Opting out
 
-- **The CLI last mile:** `SPORE_LASTMILE=off` stops it running at all (it is
-  report-only either way).
+- **The CLI last mile:** `SPORE_LASTMILE=off` stops it running at all;
+  `SPORE_LASTMILE=report` keeps it running but deleting nothing.
 - **The poller's idle teardown:** there is no off switch. It needs nothing
   lagotto manages to be active for the whole grace period, so a lagotto in use
   is never torn down; to wait longer, set `LAGOTTO_IDLE_GRACE` on the function
