@@ -306,7 +306,7 @@ func TestGatherRegionReadsOnlyPresentTables(t *testing.T) {
 	reg.Tables = reg.Tables[2:] // only the scheduled-launches table
 	var asked [2]string
 	rs := &recordingRegionSource{fakeRegionSource: fakeRegionSource{r: reg, err: func(string) error { return nil }}, asked: &asked}
-	if _, w := gatherRegion(context.Background(), rs, "us-east-1", Options{}.withDefaults()); len(w) != 0 {
+	if _, w, _ := gatherRegion(context.Background(), rs, "us-east-1", Options{}.withDefaults()); len(w) != 0 {
 		t.Fatalf("warnings %v", w)
 	}
 	if asked != [2]string{"", "lagotto-scheduled-launches"} {
@@ -592,7 +592,7 @@ func TestGatherRegionPanicIsAFailedRead(t *testing.T) {
 	// A panic outside the reads, on the region's goroutine, is a failure to
 	// read the region. (Gather's caller reads each region's stacks itself,
 	// on its own goroutine: a panic there is the caller's, as before.)
-	r, w := gatherRegionSafely(context.Background(), panickyRegions{realAccount(), map[string]bool{"us-west-2": true}}, "us-west-2", Options{})
+	r, w, _ := gatherRegionSafely(context.Background(), panickyRegions{realAccount(), map[string]bool{"us-west-2": true}}, "us-west-2", Options{})
 	want := "us-west-2: could not read the region: internal error (a panic, recovered): no source for us-west-2"
 	if !r.ActivityUnknown || r.Region != "us-west-2" || len(w) != 1 || w[0] != want {
 		t.Errorf("%+v %q, want the region unknown and %q", r, w, want)

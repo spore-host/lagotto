@@ -30,12 +30,13 @@ type Source struct {
 	// tagged are the profiles TaggedInstanceProfiles lists.
 	tagged []inventory.Profile
 	errs   map[string]error // "<region> <Method>" or "global <Method>"
+	once   map[string]error // as errs, for the next read only
 	reads  map[string]int   // "<region> <Method>" -> calls
 }
 
 // New returns a Source with these regions enabled and holding nothing.
 func New(enabled ...string) *Source {
-	return &Source{enabled: enabled, regions: map[string]inventory.Region{}, errs: map[string]error{}, reads: map[string]int{}}
+	return &Source{enabled: enabled, regions: map[string]inventory.Region{}, errs: map[string]error{}, once: map[string]error{}, reads: map[string]int{}}
 }
 
 // SetRegion makes region hold r.
@@ -76,6 +77,14 @@ func (s *Source) Fail(key string, err error) {
 	s.errs[key] = err
 }
 
+// FailOnce makes the next read of key fail with err, and the reads after it
+// answer as before.
+func (s *Source) FailOnce(key string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.once[key] = err
+}
+
 // Reads reports how many times a read ran ("<region> <Method>").
 func (s *Source) Reads(key string) int {
 	s.mu.Lock()
@@ -87,6 +96,10 @@ func (s *Source) read(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads[key]++
+	if err, ok := s.once[key]; ok {
+		delete(s.once, key)
+		return err
+	}
 	return s.errs[key]
 }
 

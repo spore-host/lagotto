@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A region whose read never reached AWS is read once more** (#398). On a
+  cold DNS cache a footprint's first burst of lookups, two hundred or more
+  across the regions, could fail one (`lookup
+  api.sagemaker.ap-northeast-1.amazonaws.com: no such host`), which the SDK
+  does not retry. The region was then unreadable, so the last mile's
+  account-wide teardown was blocked until its next run, hours later. It
+  happened on the first run of both libs#79 proofs. Now `inventory.Gather`
+  reads such a region again once the others are done. A read AWS answered,
+  even with an error such as AccessDenied, is not repeated, and a region
+  still unreadable after the second read blocks as before.
+
 - **An account-wide teardown blocked by a read says which read failed, and
   why** (#398). The blocker `<region>: could not be read in full`, and the
   account-level `the footprint could not be read in full`, now carry the
