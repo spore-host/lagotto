@@ -52,7 +52,7 @@ func cliIAMCommands() (rootPre []any, runnable []cliIAMCommand) {
 	rootPre = persistentOf(rootCmd)
 	var walk func(c *cobra.Command, pre []any)
 	walk = func(c *cobra.Command, pre []any) {
-		if c.Hidden {
+		if c.Hidden || cobraDefault(c) {
 			return
 		}
 		if c != rootCmd {
@@ -71,6 +71,26 @@ func cliIAMCommands() (rootPre []any, runnable []cliIAMCommand) {
 	walk(rootCmd, nil)
 	sort.Slice(runnable, func(i, j int) bool { return runnable[i].path < runnable[j].path })
 	return rootPre, runnable
+}
+
+// cobraDefault reports whether c is a command cobra adds to rootCmd itself
+// when it runs (the subcommands of its default `completion` command), not
+// one lagotto declares: its Run is a closure in cobra's own package. An
+// earlier test that executes rootCmd leaves it on the tree, so without this
+// the walk depends on test order (lagotto#396: `go test -count=2 ./cmd/`
+// found `lagotto completion bash` on its second pass, and matched no SSA
+// function in package cmd). It calls no AWS.
+func cobraDefault(c *cobra.Command) bool {
+	for _, fn := range []any{c.RunE, c.Run} {
+		if reflect.ValueOf(fn).IsNil() {
+			continue
+		}
+		if rf := runtime.FuncForPC(reflect.ValueOf(fn).Pointer()); rf != nil &&
+			strings.HasPrefix(rf.Name(), "github.com/spf13/cobra.") {
+			return true
+		}
+	}
+	return false
 }
 
 // ssaForFunc matches a function value from the live command tree to its SSA
