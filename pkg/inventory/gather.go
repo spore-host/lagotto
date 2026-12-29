@@ -2,10 +2,13 @@ package inventory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
+
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/spore-host/lagotto/pkg/awsarn"
 	"github.com/spore-host/lagotto/pkg/deploy"
@@ -142,6 +145,7 @@ func Gather(ctx context.Context, src Source, accountID string, scope Scope, o Op
 
 	f.Regions = make([]Region, len(regions))
 	warnings := make([][]string, len(regions))
+	unsent := make([]bool, len(regions)) // a read failed before AWS answered
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, MaxParallelRegions)
 	for i, region := range regions {
@@ -150,8 +154,33 @@ func Gather(ctx context.Context, src Source, accountID string, scope Scope, o Op
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			f.Regions[i], warnings[i] = gatherRegionSafely(ctx, src, region, o)
+			f.Regions[i], warnings[i], unsent[i] = gatherRegionSafely(ctx, src, region, o)
 		}(i, region)
+	}
+	wg.Wait()
+	// A region with a read that never reached AWS is read once more, now that
+	// the others are done (lagotto#398). On a cold DNS cache a footprint's
+	// first burst of lookups, two hundred or more at once across the regions,
+	// can fail one ("lookup api.sagemaker.ap-northeast-1.amazonaws.com: no such
+	// host"), which the SDK does not retry. Counting that region unreadable is
+	// the safe answer, but it blocked the last mile's whole account-wide
+	// teardown until its next run, hours later, every time the cache was cold.
+	// A read AWS answered, even with an error, is not repeated: AccessDenied
+	// would only be answered again.
+	var again []int
+	for i := range regions {
+		if unsent[i] {
+			again = append(again, i)
+		}
+	}
+	for _, i := range again {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			f.Regions[i], warnings[i], _ = gatherRegionSafely(ctx, src, regions[i], o)
+		}(i)
 	}
 	wg.Wait()
 	for _, w := range warnings {
@@ -265,12 +294,16 @@ func gatherStacks(ctx context.Context, src Source, a Account, warnings []string)
 // its reads (in src.Region, say) a failure to read the region, as a panic in
 // one of them is a failure of that read: on a goroutine of its own, a panic
 // would end the command after its output (lagotto#393).
-func gatherRegionSafely(ctx context.Context, src Source, region string, o Options) (r Region, warnings []string) {
+//
+// unsent reports that a read failed before AWS answered it (sendFailed), so
+// reading the region again may succeed; a panic is not.
+func gatherRegionSafely(ctx context.Context, src Source, region string, o Options) (r Region, warnings []string, unsent bool) {
 	var err error
 	defer func() {
 		if err != nil {
 			r = Region{Region: region, ActivityUnknown: true}
 			warnings = []string{fmt.Sprintf("%s: could not read the region: %v", region, err)}
+			unsent = false
 		}
 	}()
 	defer recovered(&err)
@@ -295,15 +328,17 @@ func recovered(err *error) {
 // and the activity after the tables it is read from: a region takes about
 // its longest read rather than the sum of them. What they found, and what
 // failed, are applied in the order they were read before.
-func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options) (Region, []string) {
+func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options) (Region, []string, bool) {
 	r := Region{Region: region}
 	var warnings []string
+	unsent := false
 	fail := func(what string, err error) bool {
 		if err == nil {
 			return false
 		}
 		warnings = append(warnings, fmt.Sprintf("%s: could not read %s: %v", region, what, err))
 		r.ActivityUnknown = true
+		unsent = unsent || sendFailed(err)
 		return true
 	}
 	var (
@@ -364,7 +399,16 @@ func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options
 	fail("the capacity reservations lagotto holds", holdsErr)
 	fail("the SageMaker training jobs", jobsErr)
 	fail("the legacy CloudFormation stack "+o.StackName, stackErr)
-	return r, warnings
+	return r, warnings, unsent
+}
+
+// sendFailed reports that err is a request that failed before AWS answered
+// it: a DNS lookup, a connection or a TLS handshake that failed. The SDK
+// wraps every such failure in a smithyhttp.RequestSendError; an error AWS
+// returned (AccessDenied, throttling) is not one.
+func sendFailed(err error) bool {
+	var send *smithyhttp.RequestSendError
+	return errors.As(err, &send)
 }
 
 // gatherAccount reads the account-wide resources. incomplete reports that one
