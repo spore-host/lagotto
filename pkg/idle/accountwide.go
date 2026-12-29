@@ -158,13 +158,29 @@ type AccountWideConfig struct {
 	sequential bool
 }
 
-// leaseEndContext is the context of a lease's end: ctx uncancelled, for at
-// most LeaseEnd (freshContext's 30 s when unset).
+// leaseEndContext is the context of a lease's end: ctx uncancelled, until
+// LeaseEnd from now or LeaseEnd past ctx's deadline, whichever is first
+// (freshContext's 30 s when LeaseEnd is unset). Every end of one run is
+// made from the run's own ctx, so the ends share that one bound: one after
+// another (a dead region's give-back, then the global lease's suspend),
+// they still end within LeaseEnd of the run's deadline, the reserve the
+// last mile's hook keeps for them (lagotto#395).
 func (c AccountWideConfig) leaseEndContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if c.LeaseEnd <= 0 {
 		return freshContext(ctx)
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), c.LeaseEnd)
+	by := time.Now().Add(c.LeaseEnd)
+	if d, ok := ctx.Deadline(); ok && d.Add(c.LeaseEnd).Before(by) {
+		by = d.Add(c.LeaseEnd)
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), by)
+}
+
+// end is how this run's leases end when the work under them fails: on
+// leaseEndContext, paced by leaseEndSleep. A dead region's give-back is one
+// (finishDeadRegion), so it is bounded like the global lease's.
+func (c AccountWideConfig) end() leaseEnd {
+	return leaseEnd{ctx: c.leaseEndContext, sleep: c.leaseEndSleep()}
 }
 
 // leaseEndSleep is the pause between a lease end's tries: LeaseEnd/8 when
@@ -1372,7 +1388,7 @@ func finishDeadRegion(ctx context.Context, cfg AccountWideConfig, lc *lifecycle.
 	// A closer that died left its sentinel: the idle write takes it over
 	// (lifecycle SetIdleIfUnchanged); a live closer's fails it, and the
 	// next run tries again.
-	if err := finishAsJudged(ctx, lc, r.region, r.expect, cfg.Sleep); err != nil {
+	if err := finishAsJudged(ctx, lc, r.region, r.expect, cfg.Sleep, cfg.end()); err != nil {
 		return err
 	}
 	if _, err := lc.CloseTableIfEmpty(ctx, r.region); err != nil {

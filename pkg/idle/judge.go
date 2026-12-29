@@ -117,7 +117,7 @@ func claimJudged(ctx context.Context, lc *lifecycle.Client, scope string, accept
 	if err != nil {
 		return nil, !ok, err
 	}
-	l, err := claimAsJudged(ctx, lc, scope, e, !ok, sleep)
+	l, err := claimAsJudged(ctx, lc, scope, e, !ok, defaultEnd(sleep))
 	return l, !ok, err
 }
 
@@ -138,7 +138,7 @@ func finishIfDead(ctx context.Context, lc *lifecycle.Client, scope string, sleep
 		// and give-back both failed: it finishes it (AdoptLease).
 		if l, err := lc.AdoptLease(ctx, Tool, scope); err == nil {
 			if err := finishLease(ctx, sleep, lc, scope, l); err != nil {
-				if rerr := releaseLease(ctx, sleep, l); rerr != nil {
+				if rerr := releaseLease(ctx, defaultEnd(sleep), l); rerr != nil {
 					err = errors.Join(err, fmt.Errorf("giving the lease back: %w (it goes stale in 20 min)", rerr))
 				}
 				return false, "", err
@@ -149,7 +149,7 @@ func finishIfDead(ctx context.Context, lc *lifecycle.Client, scope string, sleep
 	if why := WhyInUse(lc, it); why != "" {
 		return false, "in use: " + why, nil
 	}
-	if err := finishAsJudged(ctx, lc, scope, lifecycle.ExpectOf(it, ok), sleep); err != nil {
+	if err := finishAsJudged(ctx, lc, scope, lifecycle.ExpectOf(it, ok), sleep, defaultEnd(sleep)); err != nil {
 		if errors.Is(err, lifecycle.ErrNotClaimable) {
 			return false, err.Error(), nil // changed since it was judged
 		}
@@ -162,18 +162,19 @@ func finishIfDead(ctx context.Context, lc *lifecycle.Client, scope string, sleep
 // recorded IDLE if it is not (idleAsJudged), claimed (claimAsJudged), each
 // only if it has not changed since (a *lifecycle.NotClaimableError: a
 // creator marked it), and finished. A finish that fails gives the lease
-// back, so no creator waits for it.
-func finishAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e lifecycle.Expect, sleep func(context.Context, time.Duration) error) error {
+// back, so no creator waits for it. sleep paces the finish's tries; end is
+// how the lease ends when the claim's answer is lost or the finish fails.
+func finishAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e lifecycle.Expect, sleep func(context.Context, time.Duration) error, end leaseEnd) error {
 	expect, err := idleAsJudged(ctx, lc, scope, e)
 	if err != nil {
 		return err
 	}
-	l, err := claimAsJudged(ctx, lc, scope, expect, false, sleep)
+	l, err := claimAsJudged(ctx, lc, scope, expect, false, end)
 	if err != nil {
 		return err
 	}
 	if err := finishLease(ctx, sleep, lc, scope, l); err != nil {
-		if rerr := releaseLease(ctx, sleep, l); rerr != nil {
+		if rerr := releaseLease(ctx, end, l); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("giving the lease back: %w (it goes stale in 20 min)", rerr))
 		}
 		return err
@@ -188,17 +189,19 @@ func finishAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e l
 // (the item was absent when judged, so idleAsJudged made the one claimed)
 // it is finished instead (finishOwn), as a caller that gives up on a fresh
 // claim does: given back, it would be left ACTIVE (lagotto#377).
-func claimAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e lifecycle.Expect, fresh bool, sleep func(context.Context, time.Duration) error) (*lifecycle.Lease, error) {
+func claimAsJudged(ctx context.Context, lc *lifecycle.Client, scope string, e lifecycle.Expect, fresh bool, end leaseEnd) (*lifecycle.Lease, error) {
 	l, err := lc.ClaimIfUnchanged(ctx, Tool, scope, 0, e)
 	if err != nil && !errors.Is(err, lifecycle.ErrNotClaimable) {
-		fctx, cancel := freshContext(ctx)
+		fctx, cancel := end.ctx(ctx)
 		defer cancel()
 		if _, aerr := lc.AdoptLease(fctx, Tool, scope); aerr == nil {
-			end := giveBackOwn
+			var note string
 			if fresh {
-				end = finishOwn
+				note = finishOwn(fctx, lc, scope, end.sleep)
+			} else {
+				note = giveBackOwn(fctx, lc, scope, end.sleep)
 			}
-			err = fmt.Errorf("%w (%s)", err, end(fctx, lc, scope, sleep))
+			err = fmt.Errorf("%w (%s)", err, note)
 		}
 	}
 	return l, err
@@ -228,7 +231,7 @@ func finishOwn(ctx context.Context, c *lifecycle.Client, scope string, sleep fun
 		return ownLeaseNote + "; it was gone already"
 	}
 	if l != nil {
-		if rerr := releaseLease(ctx, sleep, l); rerr == nil {
+		if rerr := releaseOn(ctx, sleep, l); rerr == nil {
 			return ownLeaseNote + "; it could not be finished (" + err.Error() + "), and was given back"
 		}
 	}
@@ -255,11 +258,20 @@ func finishLease(ctx context.Context, sleep func(context.Context, time.Duration)
 	return err
 }
 
-// releaseLease gives l back (lifecycle Release), tried again on failure; a
-// lease already gone is not an error.
-func releaseLease(ctx context.Context, sleep func(context.Context, time.Duration) error, l *lifecycle.Lease) error {
-	ctx, cancel := freshContext(ctx)
+// releaseLease gives l back (lifecycle Release) on a context of end's
+// (end.ctx: ctx's values, not its cancellation, and bounded), tried again
+// on failure with end.sleep between tries; a lease already gone is not an
+// error.
+func releaseLease(ctx context.Context, end leaseEnd, l *lifecycle.Lease) error {
+	ctx, cancel := end.ctx(ctx)
 	defer cancel()
+	return releaseOn(ctx, end.sleep, l)
+}
+
+// releaseOn is releaseLease on ctx as it is, for a caller already on a lease
+// end's context (finishOwn): a context of its own would outlast that end's
+// bound.
+func releaseOn(ctx context.Context, sleep func(context.Context, time.Duration) error, l *lifecycle.Lease) error {
 	err := retryOp(ctx, Config{Sleep: sleep}, func() error {
 		if err := l.Release(ctx); errors.Is(err, lifecycle.ErrLeaseLost) {
 			return &final{err}
@@ -271,6 +283,23 @@ func releaseLease(ctx context.Context, sleep func(context.Context, time.Duration
 		return nil
 	}
 	return err
+}
+
+// leaseEnd is how a lease ends once the work under it has failed or been
+// cut off: a give-back (Release), or, after a claim whose answer was lost,
+// the lease adopted and given back or finished. ctx makes the context it
+// runs on, which the caller's cancellation does not reach; sleep is the
+// pause between its tries. defaultEnd is freshContext's 30 s with the
+// caller's own sleep; the account-wide teardown bounds its ends by
+// LeaseEnd, one shared end for the run (AccountWideConfig.end,
+// lagotto#395).
+type leaseEnd struct {
+	ctx   func(context.Context) (context.Context, context.CancelFunc)
+	sleep func(context.Context, time.Duration) error
+}
+
+func defaultEnd(sleep func(context.Context, time.Duration) error) leaseEnd {
+	return leaseEnd{ctx: freshContext, sleep: sleep}
 }
 
 // freshContext is a short context for giving a lease back, or ending a mark,

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A dead region's lease end is bounded like the global lease's** (#395). Under the global lease, the account-wide teardown's give-back of a dead region's item (after a finish that failed, or a claim whose answer was lost) ran on a detached 30 s context with 1 s pauses. The last mile's hook keeps only a 2 s reserve for lease ends, so a DynamoDB stall at the wrong moment could leave the process exiting with that write still in flight; a later run recovered the stale lease. That give-back now runs on the same `LeaseEnd` bound and pauses as the global lease's ends. Every end of one run shares one bound, `LeaseEnd` past the run's deadline, so a dead region's end followed by the global suspend still fits the reserve. The poller and the explicit teardown keep their 30 s.
+
 ### Changed
 
 - **The last mile says when it removed something** (spore-host/libs#110). With reap on (v0.81.0), a last mile that deleted lagotto's idle leftovers after an unrelated command did so silently unless `--verbose` was set. Now any run that removed something prints one line to stderr, at any verbosity, naming what it removed and how to keep it next time: `lagotto: removed 2 unused lagotto resources (idle 24h): …; set SPORE_LASTMILE=report to keep them`. The line covers what the account-wide teardown deleted and the lifecycle tables the last mile closed. A report, a blocked run and a run that deleted nothing stay silent, and stdout and the exit status are untouched. The line comes from `lastmile.NoticeLine` in libs, so every tool's last mile says it the same way.
