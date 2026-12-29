@@ -648,9 +648,10 @@ group to one-shot EventBridge Scheduler jobs in the `lagotto-teardown` group,
 and then deletes its own schedule and the `lagotto` schedule group
 (lagotto#328). A watch, a launch or a redeploy in the region restarts the grace.
 The account-wide IAM (the poller's roles, `lagotto-instance-role` and
-`lagotto-cli-user`) is left for the CLI; its lazy last mile removes it after
-the account's own 24 h grace (libs#79), and `lagotto teardown --iam-roles`
-removes it at once. **The match
+`lagotto-cli-user`) is left for the CLI, and so is the `lagotto-teardown`
+group once its jobs have run; its lazy last mile removes them after the
+account's own 24 h grace (libs#79), and `lagotto teardown --iam-roles`
+removes them at once. **The match
 history goes with the tables**, so keep it first:
 
 ```bash
@@ -687,8 +688,9 @@ including the exact missing or extra IAM grants.
 `lagotto deploy --teardown` removes one region's poller (schedule, Lambda,
 its log group, topic) and its lagotto-managed artifact bucket. `lagotto teardown` removes the
 region's three DynamoDB tables and the per-launch `lagotto-launch-sl-*` schedules, and
-`lagotto teardown --iam-roles` the two account-wide IAM roles once no region
-runs a poller. [DEPLOYMENT.md](DEPLOYMENT.md#teardown) has what each one deletes
+`lagotto teardown --iam-roles` the account-wide IAM and each region's empty
+`lagotto-teardown` schedule group once no region runs a poller or has a
+one-shot job pending. [DEPLOYMENT.md](DEPLOYMENT.md#teardown) has what each one deletes
 and what it leaves.
 `lagotto footprint --all-regions` lists everything lagotto has in the account and
 what of it may be removed, and `lagotto teardown --plan` reports (and, later,
