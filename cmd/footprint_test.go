@@ -150,6 +150,13 @@ type recordingDeleters struct {
 	// "group" with its error; the rest are allowed. probes records each.
 	deny   map[string]error
 	probes []string
+	// failGroup fails DeleteScheduleGroup in a region (lagotto#382: its
+	// schedules could not be listed again, or one is there now); goneGroup
+	// is a region whose group is gone by the delete.
+	failGroup map[string]error
+	goneGroup map[string]bool
+	// after, when set, runs after each delete is recorded.
+	after func(call string)
 }
 
 func (r *recordingDeleters) probe(kind, s string) error {
@@ -161,8 +168,12 @@ func (r *recordingDeleters) probe(kind, s string) error {
 
 func (r *recordingDeleters) rec(s string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.calls = append(r.calls, s)
+	after := r.after
+	r.mu.Unlock()
+	if after != nil {
+		after(s)
+	}
 }
 
 type recRegion struct {
@@ -198,6 +209,12 @@ func (d recRegion) DeleteSchedule(_ context.Context, g, n string) (bool, error) 
 	return true, nil
 }
 func (d recRegion) DeleteScheduleGroup(_ context.Context, n string) (bool, error) {
+	if err := d.r.failGroup[d.region]; err != nil {
+		return false, err
+	}
+	if d.r.goneGroup[d.region] {
+		return false, nil
+	}
 	d.r.rec(d.region + " group " + n)
 	return true, nil
 }

@@ -234,7 +234,7 @@ func TestCLIActionInventoryIsCurrent(t *testing.T) {
 var nonEverydayCommands = map[string]string{
 	"lagotto deploy":    "administrator: creates the poller's Lambda, topic, schedule, tables and IAM roles",
 	"lagotto setup":     "administrator: creates both IAM roles, writes their policies, and writes the lagotto-cli-user policy (it creates no table, #325)",
-	"lagotto teardown":  "administrator: deletes lagotto's DynamoDB tables and, with --iam-roles, its IAM roles and the lagotto-cli-user policy; with --plan, any of lagotto's resources",
+	"lagotto teardown":  "administrator: deletes lagotto's DynamoDB tables and, with --iam-roles, its IAM roles, the lagotto-cli-user policy and the empty lagotto-teardown schedule groups; with --plan, any of lagotto's resources",
 	"lagotto footprint": "administrator: reads every lagotto resource in the account, IAM included, to classify it for teardown (#325)",
 	"lagotto history export": "administrator: Scans the whole match-history table, every owner's rows, to keep it before a teardown " +
 		"deletes it (#327); lagotto-cli-user's item access is owner-scoped and grants no Scan",

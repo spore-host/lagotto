@@ -96,6 +96,18 @@ is attached to it: while any user, group or role has it, it is kept and reported
 (detach it yourself first if you mean to remove it). A policy of that name without
 lagotto's lagotto:managed=cli tag is left in place and reported.
 
+--iam-roles also deletes each region's empty lagotto-teardown schedule group
+(lagotto#382). A poller's idle teardown leaves it: its one-shot jobs, which
+remove the poller's function and log group, run from it as the invoke role.
+Only a group tagged spore-host:managed-by=lagotto is deleted, and only once no
+schedule is left in it, listed again right before the delete (deleting a group
+deletes its schedules). A job still pending in any region refuses the whole
+run, the IAM roles included; a group of that name without lagotto's tag is left
+in place and reported. It then waits, up to 2 minutes, until each deleted
+group is gone rather than DELETING, so that 'lagotto footprint' no longer
+lists it; one still DELETING then is reported, and EventBridge Scheduler
+finishes it.
+
 The account-wide resources are removed by one code path, the same one the lazy
 last mile uses (lagotto#340, #346): under lagotto's global teardown lease
 (tool#lagotto#global in the spore-host-lifecycle table of the partition's control
@@ -145,7 +157,8 @@ func init() {
 	rootCmd.AddCommand(teardownCmd)
 	teardownCmd.Flags().BoolVar(&teardownForce, "force", false, "Delete even if the tables still contain records")
 	teardownCmd.Flags().BoolVar(&teardownIAMRoles, "iam-roles", false,
-		"Also delete lagotto's account-global IAM roles (the poller's two and its instance role) and the lagotto-cli-user policy (once nothing is attached to it), "+
+		"Also delete lagotto's account-global IAM roles (the poller's two and its instance role), the lagotto-cli-user policy (once nothing is attached to it) "+
+			"and each region's empty lagotto-teardown schedule group, "+
 			"under the global teardown lease; refused while a poller, a pending teardown job or a live lifecycle item exists in any region")
 }
 
@@ -266,6 +279,9 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 		}
 		r := run(ctx, cfg, acct, nil, logf)
 		writeAccountWide(out, r)
+		// Each lagotto-teardown group it deleted is DELETING for a while,
+		// and listed by the footprint until it is gone (lagotto#382).
+		waitDeletedGroups(ctx, cfg, r, out)
 		if err := accountWideError(r); err != nil {
 			return err
 		}

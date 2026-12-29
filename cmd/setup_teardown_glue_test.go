@@ -329,6 +329,7 @@ func stubTeardown(t *testing.T, tables *fakeTables, roles runtimeiam.RoleDeleteA
 	t.Cleanup(func() { teardownPollerExists = oldPoller })
 	stubRegionStack(t, deploy.RegionStackRead{})
 	installFakeLeases(t, lifecycletest.New())
+	stubGroupWait(t, &fakeGroupWait{})
 	teardownIAMRoles, teardownForce = iamRoles, force
 	t.Cleanup(func() {
 		newTeardownStore, teardownAccountWide, teardownIAMRoles, teardownForce, setupCallerAccount = oldStore, oldAW, oldRoles, oldForce, oldAcct

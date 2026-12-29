@@ -5,22 +5,28 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	fp "github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 
 	"github.com/spore-host/lagotto/pkg/idle"
 	"github.com/spore-host/lagotto/pkg/inventory"
 	"github.com/spore-host/lagotto/pkg/runtimeiam"
+	"github.com/spore-host/lagotto/pkg/schedgroup"
 )
 
 // The CLI is the single actor that removes lagotto's account-wide resources
 // (lagotto#340): the poller role, the Scheduler invoke role,
 // lagotto-instance-role and its profile, the profiles setup made for
-// authorized roles, and lagotto-cli-user once nothing is attached to it. Each
-// poller removes only its own region. Three paths run the one teardown,
-// idle.TearDownAccountWide, under the global lease:
+// authorized roles, and lagotto-cli-user once nothing is attached to it; and
+// with them each region's empty lagotto-teardown schedule group, which a
+// poller's one-shot jobs run from (lagotto#382). Each poller removes only its
+// own region. Three paths run the one teardown, idle.TearDownAccountWide,
+// under the global lease:
 //
 //   - the lazy last mile after a command, with the global grace period,
 //     claiming nothing it cannot finish (FinishCheck, libs#79), or only
@@ -227,35 +233,61 @@ func resourceKind(typ string) string {
 		return "instance profile"
 	case inventory.TypePolicy:
 		return "IAM policy"
+	case inventory.TypeScheduleGroup:
+		return "schedule group"
 	}
 	return strings.TrimPrefix(typ, "AWS::")
 }
 
+// where is " in <region>" for a regional resource (a lagotto-teardown
+// group), and "" for an account-wide one.
+func where(region string) string {
+	if region == "" || region == inventory.Global {
+		return ""
+	}
+	return " in " + region
+}
+
+// actionRegion is the region of the i-th action of plan's result: its plan
+// step's (footprint.Execute records the actions in the plan's order), or
+// else the region its ARN names ("" for IAM's).
+func actionRegion(plan *fp.Plan, i int, a fp.Action) string {
+	if plan != nil && i < len(plan.Steps) && plan.Steps[i].Resource.ARN == a.ARN {
+		return plan.Steps[i].Resource.Region
+	}
+	if parts := strings.SplitN(a.ARN, ":", 5); len(parts) == 5 && parts[0] == "arn" {
+		return parts[3]
+	}
+	return ""
+}
+
 // writeAccountWide prints what an explicit teardown's account-wide run did,
-// one line per resource, and what it kept, with why (lagotto-cli-user while
-// something is attached to it, what is not lagotto's to delete).
+// one line per resource (a lagotto-teardown group with its region), and what
+// it kept, with why (lagotto-cli-user while something is attached to it,
+// what is not lagotto's to delete).
 func writeAccountWide(out io.Writer, r idle.AccountWideResult) {
 	said := map[string]bool{}
 	defer func() {
 		for _, k := range r.Kept {
 			if !said[k.Resource.ARN] {
 				said[k.Resource.ARN] = true
-				_, _ = fmt.Fprintf(out, "Kept %s %s (%s)\n", resourceKind(k.Resource.Type), k.Resource.Name, k.Reason)
+				_, _ = fmt.Fprintf(out, "Kept %s %s%s (%s)\n", resourceKind(k.Resource.Type), k.Resource.Name, where(k.Resource.Region), k.Reason)
 			}
 		}
 	}()
 	if r.Result == nil {
 		return
 	}
-	for _, a := range r.Result.Actions {
+	for i, a := range r.Result.Actions {
 		said[a.ARN] = true
+		name := a.Name + where(actionRegion(r.Plan, i, a))
 		switch a.Outcome {
 		case fp.OutcomeDeleted:
-			_, _ = fmt.Fprintf(out, "Deleted %s %s\n", resourceKind(a.Type), a.Name)
+			_, _ = fmt.Fprintf(out, "Deleted %s %s\n", resourceKind(a.Type), name)
 		case fp.OutcomeGone:
-			_, _ = fmt.Fprintf(out, "Already absent: %s %s\n", resourceKind(a.Type), a.Name)
+			_, _ = fmt.Fprintf(out, "Already absent: %s %s\n", resourceKind(a.Type), name)
 		default:
-			line := fmt.Sprintf("Not deleted: %s %s (%s", resourceKind(a.Type), a.Name, a.Outcome)
+			line := fmt.Sprintf("Not deleted: %s %s (%s", resourceKind(a.Type), name, a.Outcome)
 			if a.Reason != "" {
 				line += ": " + a.Reason
 			}
@@ -263,6 +295,64 @@ func writeAccountWide(out io.Writer, r idle.AccountWideResult) {
 				line += ": " + a.Err.Error()
 			}
 			_, _ = fmt.Fprintln(out, line+")")
+		}
+	}
+}
+
+// Seams for waitDeletedGroups. Tests replace them.
+var (
+	// newScheduleGroupAPI reads schedule groups in region.
+	newScheduleGroupAPI = func(cfg aws.Config, region string) schedgroup.GroupAPI {
+		return scheduler.NewFromConfig(cfg, func(o *scheduler.Options) { o.Region = region })
+	}
+	// scheduleGroupMaxWait bounds the wait for each group.
+	scheduleGroupMaxWait = schedgroup.GoneMaxWait
+	// scheduleGroupSleep is the pause between its reads (nil: a timer).
+	scheduleGroupSleep func(context.Context, time.Duration) error
+)
+
+// waitDeletedGroups waits out the DELETING state of each schedule group r
+// deleted (each region's lagotto-teardown group, lagotto#382): EventBridge
+// Scheduler removes a deleted group only after a while, and until then `lagotto
+// footprint` still lists it. The regions are waited on at once, each for at
+// most scheduleGroupMaxWait (schedgroup.WaitGone). A group still there then,
+// or one that cannot be read, is a warning, not an error: its delete was
+// accepted, and EventBridge Scheduler finishes it by itself.
+func waitDeletedGroups(ctx context.Context, cfg aws.Config, r idle.AccountWideResult, out io.Writer) {
+	if r.Result == nil {
+		return
+	}
+	type deleted struct {
+		region, name, state string
+		err                 error
+	}
+	var groups []*deleted
+	for i, a := range r.Result.Actions {
+		if a.Type != inventory.TypeScheduleGroup || a.Outcome != fp.OutcomeDeleted {
+			continue
+		}
+		if region := actionRegion(r.Plan, i, a); region != "" {
+			groups = append(groups, &deleted{region: region, name: a.Name})
+		}
+	}
+	var wg sync.WaitGroup
+	for _, g := range groups {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			g.state, g.err = schedgroup.WaitGone(ctx, newScheduleGroupAPI(cfg, g.region), g.name,
+				scheduleGroupMaxWait, schedgroup.GonePollInterval, scheduleGroupSleep)
+		}()
+	}
+	wg.Wait()
+	for _, g := range groups {
+		switch {
+		case g.err != nil:
+			_, _ = fmt.Fprintf(out, "warning: could not tell whether schedule group %s in %s is gone yet (scheduler:GetScheduleGroup): %v\n",
+				g.name, g.region, g.err)
+		case g.state != "":
+			_, _ = fmt.Fprintf(out, "warning: schedule group %s in %s is still %s after %s; EventBridge Scheduler removes it by itself, "+
+				"and 'lagotto footprint' lists it until then\n", g.name, g.region, g.state, scheduleGroupMaxWait)
 		}
 	}
 }

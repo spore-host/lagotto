@@ -334,7 +334,7 @@ the `lagotto` group, finishes the lease, and closes the region's lifecycle
 table if no tool's item is left in it. Everything account-wide is listed as
 `phase=kept`, left for the CLI. The log lines start `idle-verdict` and
 `idle-teardown REAP`; the last one of a run that removed its region is
-`idle-teardown REAP region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<k> lease=finished`.
+`idle-teardown REAP region=<r> deleted=<n> handed_off=<h> kept=<m> failed=<f> one_shots=<k> lease=finished`.
 A poller from v0.77.0 or earlier runs the same plan in report mode
 (`idle-teardown REPORT`, ending `lease=released`) and deletes nothing, but
 for a region torn down while the run observed (below). A deploy, like a watch
@@ -586,11 +586,17 @@ To leave nothing behind in an account:
 3. `lagotto teardown --iam-roles`: the two IAM roles and their policies,
    `lagotto-instance-role` and its profile, the profiles setup made for authorized
    roles, and the `lagotto-cli-user` policy once nothing is attached to it (an
-   attached one is kept and reported: detach it first if you mean to remove it).
+   attached one is kept and reported: detach it first if you mean to remove it);
+   and each region's `lagotto-teardown` schedule group, which a poller's idle
+   teardown leaves, once it is empty (lagotto#382). It deletes only a group
+   tagged `spore-host:managed-by=lagotto`, lists its schedules again right
+   before the delete, and then waits, up to 2 minutes, until each group is gone
+   rather than `DELETING`, so that `lagotto footprint` no longer lists it.
    It refuses while a poller, a pending one-shot job or a lifecycle item in use
-   exists in any enabled region. It prints what it kept and why (`Kept IAM
-   policy lagotto-cli-user (in use: attached to ...)`, or `not lagotto's to
-   delete` for one it did not tag).
+   exists in any enabled region. It prints what it deleted, the region of each
+   group (`Deleted schedule group lagotto-teardown in us-west-2`), and what it
+   kept and why (`Kept IAM policy lagotto-cli-user (in use: attached to ...)`,
+   or `not lagotto's to delete` for one it did not tag).
 
 `lagotto doctor` warns about what a partial teardown leaves: an artifact bucket
 in a region with no poller (`artifact-buckets`) and a per-launch schedule that no
@@ -997,12 +1003,16 @@ and `at=`, each account-wide resource a `phase=kept` line (`left for the CLI`),
 and the last line of a run that removed its region is
 
 ```text
-idle-teardown REAP region=<r> would_delete=<n> kept=<m> failed=<f> one_shots=<k> lease=finished
+idle-teardown REAP region=<r> deleted=<n> handed_off=<h> kept=<m> failed=<f> one_shots=<k> lease=finished
 ```
 
-`would_delete` counts what the run deleted and what it handed to a job. A run
-that stops short ends `lease=released` (it committed nothing, and the poller
-stays to try again) or `lease=held` (it stopped after its commit; step 8).
+`deleted` counts what the run deleted itself (its tables, bucket, topic, rate
+schedule and `lagotto` group), and `handed_off` what it handed to its one-shot
+jobs (its function and log group), once it committed: a run whose jobs were
+rolled back handed off nothing (lagotto#382). Report mode's line says
+`would_delete=<n>` instead, both together. A run that stops short ends
+`lease=released` (it committed nothing, and the poller stays to try again) or
+`lease=held` (it stopped after its commit; step 8).
 
 A poller from v0.77.0 or earlier runs steps 1 to 7 as a report: it claims the
 lease, re-checks, plans, re-checks every step against the live account, logs
@@ -1160,8 +1170,8 @@ later, not on the next command. **It writes its lines only with `--verbose`**
 (prefixed `debug: lastmile:` on stderr). Without it, only a run that removed
 something prints, one line on stderr naming what it removed (libs#110).
 `SPORE_LASTMILE=report` makes it only report. `lagotto teardown --iam-roles`
-removes the account-wide resources at once; to remove the groups too, once
-their jobs have run, use `lagotto teardown --plan`.
+removes the account-wide resources at once, the empty `lagotto-teardown`
+groups included (lagotto#382).
 
 ### Keep the match history: `lagotto history export`
 

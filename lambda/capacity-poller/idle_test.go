@@ -281,7 +281,7 @@ func TestPollerIdleTeardownReapsItsRegion(t *testing.T) {
 		"idle-teardown REAP region=us-east-1 phase=one-shot name=lagotto-teardown-function offset=+1h32m0s",
 		"idle-teardown REAP region=us-east-1 phase=one-shot name=lagotto-teardown-log-group offset=+1h47m0s",
 		"left for the CLI: account-wide: the CLI removes it once no poller is left (lagotto#340)",
-		"idle-teardown REAP region=us-east-1 would_delete=9 ",
+		"idle-teardown REAP region=us-east-1 deleted=7 handed_off=2 ",
 		" failed=0 one_shots=2 lease=finished",
 	} {
 		if !strings.Contains(log(), want) {

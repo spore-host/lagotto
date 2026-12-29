@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
@@ -79,6 +80,72 @@ func IsAccessDenied(err error) bool {
 		return true
 	}
 	return false
+}
+
+// GroupAPI is the slice of EventBridge Scheduler [WaitGone] needs.
+type GroupAPI interface {
+	GetScheduleGroup(ctx context.Context, in *scheduler.GetScheduleGroupInput, optFns ...func(*scheduler.Options)) (*scheduler.GetScheduleGroupOutput, error)
+}
+
+// How long, and how often, [WaitGone] reads a deleted group: the bounds of
+// lagotto's other waits on AWS.
+const (
+	GoneMaxWait      = 2 * time.Minute
+	GonePollInterval = 2 * time.Second
+)
+
+// WaitGone waits until the schedule group name is gone (lagotto#382).
+// DeleteScheduleGroup returns at once and leaves the group DELETING until
+// EventBridge Scheduler has removed it; until then GetScheduleGroup still
+// returns it, so `lagotto footprint` still lists it. WaitGone reads it every
+// interval for at most maxWait, bounded by the number of reads as well as by
+// the clock (so a sleep that returns at once cannot make it spin), sleeping
+// with sleep (nil: a timer that ctx cuts short).
+//
+// It returns "" once the group is gone (ResourceNotFoundException, so a group
+// already gone is no error), the state it was last read in when maxWait ran
+// out first (DELETING, say), and the error of a read that failed, or ctx's.
+func WaitGone(ctx context.Context, api GroupAPI, name string, maxWait, interval time.Duration,
+	sleep func(context.Context, time.Duration) error) (string, error) {
+	if sleep == nil {
+		sleep = sleepFor
+	}
+	if interval <= 0 {
+		interval = GonePollInterval
+	}
+	deadline := time.Now().Add(maxWait)
+	reads := int(maxWait/interval) + 1
+	for i := 1; ; i++ {
+		out, err := api.GetScheduleGroup(ctx, &scheduler.GetScheduleGroupInput{Name: aws.String(name)})
+		switch {
+		case IsNotFound(err):
+			return "", nil
+		case err != nil:
+			return "", fmt.Errorf("read schedule group %s: %w", name, err)
+		}
+		state := string(out.State)
+		if state == "" {
+			state = "present"
+		}
+		if i >= reads || !time.Now().Before(deadline) {
+			return state, nil
+		}
+		if err := sleep(ctx, interval); err != nil {
+			return state, err
+		}
+	}
+}
+
+// sleepFor sleeps d, or until ctx is done.
+func sleepFor(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // Find reads the schedule name from lagotto's group, and from the default

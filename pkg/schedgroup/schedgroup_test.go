@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
@@ -128,5 +129,66 @@ func TestARNInEachPartition(t *testing.T) {
 		if got := ARN(region, "123456789012"); got != want {
 			t.Errorf("ARN(%s) = %q, want %q", region, got, want)
 		}
+	}
+}
+
+// groupReads answers GetScheduleGroup with states in turn (the last one
+// repeated); "" is ResourceNotFoundException. err, when set, fails every read.
+type groupReads struct {
+	states []string
+	err    error
+	reads  int
+}
+
+func (g *groupReads) GetScheduleGroup(_ context.Context, in *scheduler.GetScheduleGroupInput, _ ...func(*scheduler.Options)) (*scheduler.GetScheduleGroupOutput, error) {
+	g.reads++
+	if g.err != nil {
+		return nil, g.err
+	}
+	s := g.states[min(g.reads, len(g.states))-1]
+	if s == "" {
+		return nil, &schedulertypes.ResourceNotFoundException{Message: aws.String("no " + aws.ToString(in.Name))}
+	}
+	return &scheduler.GetScheduleGroupOutput{Name: in.Name, State: schedulertypes.ScheduleGroupState(s)}, nil
+}
+
+// TestWaitGone (lagotto#382): it reads a deleted group until it is gone, at
+// most maxWait/interval+1 times, even with a sleep that returns at once; a
+// group already gone is no error; a read that fails is the error, and so is
+// a sleep that ctx cut short.
+func TestWaitGone(t *testing.T) {
+	ctx := context.Background()
+	var slept []time.Duration
+	sleep := func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }
+
+	g := &groupReads{states: []string{"DELETING", "DELETING", ""}}
+	if state, err := WaitGone(ctx, g, "lagotto-teardown", time.Minute, 2*time.Second, sleep); state != "" || err != nil || g.reads != 3 {
+		t.Errorf("gone after two DELETING reads: %q, %v, %d reads", state, err, g.reads)
+	}
+	if len(slept) != 2 || slept[0] != 2*time.Second {
+		t.Errorf("slept %v", slept)
+	}
+
+	g = &groupReads{states: []string{""}}
+	if state, err := WaitGone(ctx, g, "lagotto-teardown", time.Minute, time.Second, sleep); state != "" || err != nil || g.reads != 1 {
+		t.Errorf("already gone: %q, %v, %d reads", state, err, g.reads)
+	}
+
+	// Bounded by the number of reads: 10s every 2s is 6 reads.
+	g = &groupReads{states: []string{"DELETING"}}
+	if state, err := WaitGone(ctx, g, "lagotto-teardown", 10*time.Second, 2*time.Second, sleep); state != "DELETING" || err != nil || g.reads != 6 {
+		t.Errorf("still deleting: %q, %v, %d reads", state, err, g.reads)
+	}
+
+	g = &groupReads{err: errDenied}
+	if _, err := WaitGone(ctx, g, "lagotto-teardown", time.Minute, time.Second, sleep); !IsAccessDenied(err) || g.reads != 1 {
+		t.Errorf("a refused read: %v, %d reads", err, g.reads)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	g = &groupReads{states: []string{"DELETING"}}
+	if state, err := WaitGone(cctx, g, "lagotto-teardown", time.Minute, time.Second, nil); state != "DELETING" || !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %q, %v", state, err)
 	}
 }

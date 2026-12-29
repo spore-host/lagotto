@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
@@ -34,6 +35,40 @@ func TestDeleteScheduleGroupForFootprint(t *testing.T) {
 	sc.groupExists, sc.listByGroup = true, map[string][][]string{"lagotto": {{"lagotto-capacity-poller"}}}
 	if gone, err := d.deleteScheduleGroupIfEmpty(ctx); gone || err != nil {
 		t.Errorf("deleteScheduleGroupIfEmpty on a non-empty group: %v, %v", gone, err)
+	}
+}
+
+// TestDeleteTeardownGroupIfEmpty (lagotto#382): the lagotto-teardown group,
+// which `teardown --iam-roles` deletes with the account-wide resources, goes
+// only once its schedules, listed again right before the delete, are none:
+// one holding a job is kept (DeleteScheduleGroup would delete the job too);
+// a list that fails deletes nothing; a group gone at the list or at the
+// delete is (false, nil), not an error.
+func TestDeleteTeardownGroupIfEmpty(t *testing.T) {
+	ctx := context.Background()
+	const group = "lagotto-teardown"
+	sc := &fakeScheduler{groupExists: true, listByGroup: map[string][][]string{group: {{"lagotto-teardown-log-group"}}}}
+	d, _ := testDeployer(nil, nil, sc)
+	if gone, err := d.DeleteScheduleGroup(ctx, group); !errors.Is(err, ErrScheduleGroupNotEmpty) || gone || sc.groupDeletes != 0 {
+		t.Errorf("holding a job: gone %v, err %v, deletes %d", gone, err, sc.groupDeletes)
+	}
+	sc.listByGroup, sc.listErr = map[string][][]string{}, &smithyAccessDenied{}
+	if gone, err := d.DeleteScheduleGroup(ctx, group); err == nil || gone || sc.groupDeletes != 0 {
+		t.Errorf("unlistable: gone %v, err %v, deletes %d", gone, err, sc.groupDeletes)
+	}
+	sc.listErr = nil
+	n := len(sc.listInputs)
+	if gone, err := d.DeleteScheduleGroup(ctx, group); !gone || err != nil || sc.groupDeletes != 1 ||
+		len(sc.listInputs) != n+1 || aws.ToString(sc.listInputs[n].GroupName) != group {
+		t.Errorf("empty: gone %v, err %v, deletes %d, lists %d", gone, err, sc.groupDeletes, len(sc.listInputs)-n)
+	}
+	// Gone by the delete (the fake's group was deleted above).
+	if gone, err := d.DeleteScheduleGroup(ctx, group); gone || err != nil {
+		t.Errorf("gone at the delete: gone %v, err %v", gone, err)
+	}
+	sc.listErr = &schedulertypes.ResourceNotFoundException{}
+	if gone, err := d.DeleteScheduleGroup(ctx, group); gone || err != nil || sc.groupDeletes != 2 {
+		t.Errorf("gone at the list: gone %v, err %v, deletes %d", gone, err, sc.groupDeletes)
 	}
 }
 

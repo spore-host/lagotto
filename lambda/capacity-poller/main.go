@@ -73,10 +73,16 @@ var (
 // the Scheduler invoke role, lagotto-instance-role and its profile, the
 // profiles of authorized roles, and lagotto-cli-user. It leaves the
 // lagotto-teardown group too, which holds the jobs: that is the account-wide
-// teardown's, once the jobs have run (lagotto#382). The CLI's last mile
-// reports all of those, and with its reap switched on removes them, claiming
-// nothing it cannot finish (libs#79); `lagotto teardown --iam-roles` and
-// `lagotto teardown --plan` remove them.
+// teardown's, once the jobs have run (lagotto#382). The CLI removes all of
+// those through that one teardown, which refuses while any region still has a
+// poller or a pending job: its last mile, once the account has been idle for
+// the global 24 h grace, claiming nothing it cannot finish (libs#79); `lagotto
+// teardown --iam-roles` at once, each region's empty lagotto-teardown group
+// included (it waits until each is gone); and `lagotto teardown --plan --mode
+// reap`, the ones its plan names.
+//
+// Its last line says what a run did: deleted=<n> (by the poller itself) and
+// handed_off=<k> (to its jobs); report mode's says would_delete=<n>.
 //
 // Report mode (false), which deleted nothing, ran from lagotto#326 until its
 // reports had been read on real accounts. It is a constant on purpose: no

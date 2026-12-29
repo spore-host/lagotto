@@ -275,8 +275,8 @@ type Plan struct {
 	OneShots []OneShot
 }
 
-// WouldDelete counts the resources the teardown removes (or, in reap mode,
-// removed or handed to a job).
+// WouldDelete counts the resources the teardown removes, itself or by a job
+// (in reap mode, removed or handed to a job): report mode's would_delete.
 func (p *Plan) WouldDelete() int {
 	n := 0
 	for _, r := range []*fp.Result{p.Direct, p.Self, p.Final} {
@@ -285,6 +285,30 @@ func (p *Plan) WouldDelete() int {
 		}
 	}
 	return n
+}
+
+// Deleted counts the resources the teardown deleted itself (reap mode's
+// deleted): its direct and final deletes. The self-removal phase always runs
+// in report mode, so what it passes is handed to a job, not deleted.
+func (p *Plan) Deleted() int {
+	n := 0
+	for _, r := range []*fp.Result{p.Direct, p.Self, p.Final} {
+		if r != nil {
+			n += r.Count(fp.OutcomeDeleted)
+		}
+	}
+	return n
+}
+
+// HandedOff counts the resources a committed run handed to its one-shot jobs
+// (reap mode's handed_off): its own function and log group, as they passed
+// the self-removal check. A run that did not commit, or rolled its jobs
+// back, handed off nothing.
+func (p *Plan) HandedOff(committed bool) int {
+	if !committed || p.Self == nil {
+		return 0
+	}
+	return p.Self.Count(fp.OutcomeWouldDelete)
 }
 
 // KeptCount counts what stays: kept by the plan, and refused, skipped or kept
@@ -800,9 +824,18 @@ func (t *run) logRow(ph string, p *fp.Plan, r *fp.Result) {
 	}
 }
 
+// summary logs the run's last line. Report mode says what it would delete
+// (would_delete: what it deletes and what it hands to a job); reap mode says
+// what it did, apart (lagotto#382): what it deleted itself, and what it
+// handed to its one-shot jobs.
 func (t *run) summary(plan *Plan, res *Result, lease string) {
 	if res.Outcome == OutcomeLeaseLost && lease == "released" {
 		lease = "lost"
+	}
+	if t.cfg.Reap {
+		t.cfg.Logf("idle-teardown %s region=%s deleted=%d handed_off=%d kept=%d failed=%d one_shots=%d lease=%s",
+			t.cfg.label(), t.cfg.Region, plan.Deleted(), plan.HandedOff(res.committed), plan.KeptCount(), plan.Failed(), len(plan.OneShots), lease)
+		return
 	}
 	t.cfg.Logf("idle-teardown %s region=%s would_delete=%d kept=%d failed=%d one_shots=%d lease=%s",
 		t.cfg.label(), t.cfg.Region, plan.WouldDelete(), plan.KeptCount(), plan.Failed(), len(plan.OneShots), lease)

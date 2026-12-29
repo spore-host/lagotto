@@ -11,9 +11,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A dead region's lease end is bounded like the global lease's** (#395). Under the global lease, the account-wide teardown's give-back of a dead region's item (after a finish that failed, or a claim whose answer was lost) ran on a detached 30 s context with 1 s pauses. The last mile's hook keeps only a 2 s reserve for lease ends, so a DynamoDB stall at the wrong moment could leave the process exiting with that write still in flight; a later run recovered the stale lease. That give-back now runs on the same `LeaseEnd` bound and pauses as the global lease's ends. Every end of one run shares one bound, `LeaseEnd` past the run's deadline, so a dead region's end followed by the global suspend still fits the reserve. The poller and the explicit teardown keep their 30 s.
 
+- **`lagotto teardown --iam-roles` waits until each `lagotto-teardown`
+  schedule group it deletes is gone** (#382). Since v0.79.0 it deletes each
+  region's empty group with the account-wide IAM. But EventBridge Scheduler
+  keeps a deleted group `DELETING` for a while, and `lagotto footprint` lists
+  it as litter until it is gone.
+  - **The wait:** it reads each group every 2 s, for up to 2 minutes, until
+    EventBridge Scheduler has removed it.
+  - **When it runs out:** a group still `DELETING`, or one it cannot read,
+    is a warning, not an error. The delete was accepted, and Scheduler
+    finishes it.
+  - **No new permission:** `scheduler:GetScheduleGroup` is already one of
+    `teardown`'s actions.
+
+- **`teardown --iam-roles` names the region of each schedule group** it
+  deletes or keeps, as in `Deleted schedule group lagotto-teardown in
+  us-west-2`. Before, it printed `Deleted Scheduler::ScheduleGroup
+  lagotto-teardown` once for each region.
+
 ### Changed
 
 - **The last mile says when it removed something** (spore-host/libs#110). With reap on (v0.81.0), a last mile that deleted lagotto's idle leftovers after an unrelated command did so silently unless `--verbose` was set. Now any run that removed something prints one line to stderr, at any verbosity, naming what it removed and how to keep it next time: `lagotto: removed 2 unused lagotto resources (idle 24h): …; set SPORE_LASTMILE=report to keep them`. The line covers what the account-wide teardown deleted and the lifecycle tables the last mile closed. A report, a blocked run and a run that deleted nothing stay silent, and stdout and the exit status are untouched. The line comes from `lastmile.NoticeLine` in libs, so every tool's last mile says it the same way.
+
+- **The poller's reap-mode summary says what it did** (#382). Its last line
+  is now `idle-teardown REAP region=<r> deleted=<n> handed_off=<h> kept=<m>
+  failed=<f> one_shots=<k> lease=<l>`. `deleted` counts what the poller
+  deleted itself, and `handed_off` what it handed to its one-shot jobs once
+  it committed. Before, both were summed as `would_delete`: a run that
+  deleted 7 and handed off 2 said `would_delete=9`. Report mode keeps
+  `would_delete`. A log filter that matches `would_delete=` on `REAP` lines
+  needs the new names.
+
+### Documentation
+
+- `lagotto teardown --help`, the `--iam-roles` flag, the README and
+  `docs/reference/cli-iam-actions.md` now say that `--iam-roles` also deletes
+  the empty `lagotto-teardown` groups, and under which rules (#382).
+  DEPLOYMENT.md no longer sends you to `--plan` for them. The poller's
+  `reapIdle` comment says which CLI path removes what.
 
 ## [0.81.0] - 2026-12-29
 
