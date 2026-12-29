@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The last mile says when it removed something** (spore-host/libs#110). With reap on (v0.81.0), a last mile that deleted lagotto's idle leftovers after an unrelated command did so silently unless `--verbose` was set. Now any run that removed something prints one line to stderr, at any verbosity, naming what it removed and how to keep it next time: `lagotto: removed 2 unused lagotto resources (idle 24h): …; set SPORE_LASTMILE=report to keep them`. The line covers what the account-wide teardown deleted and the lifecycle tables the last mile closed. A report, a blocked run and a run that deleted nothing stay silent, and stdout and the exit status are untouched. The line comes from `lastmile.NoticeLine` in libs, so every tool's last mile says it the same way.
+
 ## [0.81.0] - 2026-12-29
 
 ### Security

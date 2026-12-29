@@ -13,7 +13,7 @@ require (
 	github.com/spore-host/truffle v0.64.1
 )
 
-require github.com/spore-host/libs v0.61.0
+require github.com/spore-host/libs v0.63.0
 
 require (
 	github.com/BurntSushi/toml v1.4.1-0.20240526193622-a339e1f7089c // indirect

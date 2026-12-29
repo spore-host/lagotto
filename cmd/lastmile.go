@@ -194,6 +194,7 @@ func runLastMile(cmd *cobra.Command) {
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	done := make(chan struct{})
+	var removed []string // written by the run, read only after done
 	lastMileInFlight.Add(1)
 	go func() {
 		defer lastMileInFlight.Done()
@@ -206,12 +207,19 @@ func runLastMile(cmd *cobra.Command) {
 		if asked != mode {
 			log.printf("lastmile: %s=%s asked for %s mode, but reap is not switched on in this release; reporting", lastmile.EnvVar, asked, asked)
 		}
-		lastMile(ctx, mode, log.printf)
+		removed = lastMile(ctx, mode, log.printf)
 	}()
 	timer := time.NewTimer(budget + lastMileSlack)
 	defer timer.Stop()
 	select {
 	case <-done:
+		// libs#110: whatever the verbosity, one line when the last mile
+		// removed something, so the account's change is never silent.
+		// Only once the run is done: one the hook stopped waiting for
+		// says nothing, rather than write after the command moved on.
+		if n := lastmile.NoticeLine(tags.ToolLagotto, idle.DefaultGrace, removed); n != "" {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), n)
+		}
 	case <-timer.C:
 		log.printf("lastmile: not finished within its %s budget; not waiting for it", budget)
 	}
@@ -233,30 +241,33 @@ func lastMileMode() (mode, asked lastmile.Mode) {
 	return asked, asked
 }
 
-// lastMile is the work: build the options and run lastmile.Run.
-func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)) {
+// lastMile is the work: build the options and run lastmile.Run. It returns
+// the names of what it removed, for the notice (libs#110): what
+// lastmile.Run removed and what the account-wide teardown deleted. Report
+// mode removes nothing.
+func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)) []string {
 	account := lastMileAccount()
 	if account == "" {
 		logf("lastmile: skipped: this command resolved no AWS account, and the last mile makes no STS call of its own")
-		return
+		return nil
 	}
 	statePath, err := lastMileStatePath()
 	if err != nil {
 		logf("lastmile: skipped: %v", err)
-		return
+		return nil
 	}
 	if due, why := lastMileDue(account, mode, statePath); !due {
 		logf("lastmile: skipped: %s", why)
-		return
+		return nil
 	}
 	cfg, err := awscfg.Load(ctx, "")
 	if err != nil {
 		logf("lastmile: skipped: load AWS config: %v", err)
-		return
+		return nil
 	}
 	if err := refuseUnknownPartition(cfg.Region); err != nil {
 		logf("lastmile: skipped: %v", err)
-		return
+		return nil
 	}
 	control, err := lastMileControlRegion(cfg.Region)
 	if err != nil {
@@ -272,13 +283,13 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 	regions, err := lastMileRegions(ctx, cfg, account)
 	if err != nil {
 		logf("lastmile: skipped: list the account's regions: %v", err)
-		return
+		return nil
 	}
 	reap := mode == lastmile.ModeReap
 	lc, seen, err := newLastMileLifecycle(cfg, control, reap)
 	if err != nil {
 		logf("lastmile: skipped: %v", err)
-		return
+		return nil
 	}
 	live := &lastMileFootprint{load: func(ctx context.Context) (inventory.Facts, error) {
 		return gatherFootprint(ctx, cfg, account, inventory.Scope{AllRegions: true})
@@ -293,7 +304,7 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 		o.Budget = left - left/lastMileReserve
 		if o.Budget <= 0 {
 			logf("lastmile: skipped: no budget left")
-			return
+			return nil
 		}
 	}
 	if !reap {
@@ -303,7 +314,7 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 			lastMilePollerless(ctx, cfg, account, seen.list(), logf)
 			lastMileAccountWide(ctx, reap, cfg, account, regions, lc, live, logf)
 		}
-		return
+		return nil
 	}
 	// Reap: the account-wide teardown runs alongside lastmile.Run, not after
 	// it (lagotto#393). After it, it had what lastmile.Run's sweep of every
@@ -328,6 +339,7 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 	// Either way nothing in use is removed; only the grace's start can wait
 	// a run.
 	var sweep sync.WaitGroup
+	var run lastmile.Result // written by the sweep, read after sweep.Wait
 	sweep.Add(1)
 	defer sweep.Wait() // even if the account-wide teardown panics
 	go func() {
@@ -338,12 +350,34 @@ func lastMile(ctx context.Context, mode lastmile.Mode, logf func(string, ...any)
 			}
 		}()
 		res := lastMileRun(ctx, o)
+		run = res
 		logf("%s", res.Summary())
 		if res.Ran {
 			lastMilePollerless(ctx, cfg, account, seen.list(), logf)
 		}
 	}()
-	lastMileAccountWide(ctx, reap, cfg, account, regions, lc, live, logf)
+	aw := lastMileAccountWide(ctx, reap, cfg, account, regions, lc, live, logf)
+	sweep.Wait()
+	return append(run.Removed(), accountWideRemoved(aw)...)
+}
+
+// accountWideRemoved names what an account-wide run deleted, for the notice.
+func accountWideRemoved(r idle.AccountWideResult) []string {
+	if r.Result == nil {
+		return nil
+	}
+	var names []string
+	for _, a := range r.Result.Actions {
+		if a.Outcome != fp.OutcomeDeleted {
+			continue
+		}
+		if a.Name != "" {
+			names = append(names, a.Name)
+		} else {
+			names = append(names, a.ARN)
+		}
+	}
+	return names
 }
 
 // lastMileDue reports, from the state file alone, whether lastmile.Run has

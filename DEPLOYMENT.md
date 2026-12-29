@@ -931,9 +931,16 @@ reads every region, with the caller's own credentials, and nothing it removes
 is something a running poller or a pending job needs. The IAM roles and policy
 cost nothing while they wait.
 
-**The last mile removes it** (libs#79): with `--verbose`, as
-`debug: lastmile: account-wide REAP ...` lines on stderr, and silently
-otherwise. `SPORE_LASTMILE=report` makes it only report (`account-wide REPORT
+**The last mile removes it** (libs#79). With `--verbose` it writes
+`debug: lastmile: account-wide REAP ...` lines on stderr. At any verbosity, a
+run that removed something prints one line to stderr naming what it removed
+(libs#110):
+
+```
+lagotto: removed 2 unused lagotto resources (idle 24h): lagotto-capacity-poller-role, lagotto-capacity-poller-scheduler-invoke; set SPORE_LASTMILE=report to keep them
+```
+
+`SPORE_LASTMILE=report` makes it only report (`account-wide REPORT
 ...`), writing and deleting nothing, and `SPORE_LASTMILE=off` stops it.
 `lagotto teardown --iam-roles` and `--plan --mode reap` delete with no grace.
 
@@ -1150,7 +1157,8 @@ Then it runs the account-wide teardown above, which covers the account-wide
 IAM and the `lagotto-teardown` groups, and removes what nothing needs once the
 global grace has passed. A run that its budget cut off is retried an hour
 later, not on the next command. **It writes its lines only with `--verbose`**
-(prefixed `debug: lastmile:` on stderr); otherwise it is silent.
+(prefixed `debug: lastmile:` on stderr). Without it, only a run that removed
+something prints, one line on stderr naming what it removed (libs#110).
 `SPORE_LASTMILE=report` makes it only report. `lagotto teardown --iam-roles`
 removes the account-wide resources at once; to remove the groups too, once
 their jobs have run, use `lagotto teardown --plan`.

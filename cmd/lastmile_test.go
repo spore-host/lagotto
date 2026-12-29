@@ -1713,3 +1713,75 @@ func TestLastMileAccountWideLeaseEndFitsTheHook(t *testing.T) {
 		t.Errorf("%+v", r)
 	}
 }
+
+// TestLastMileNoticeWhenItRemoves (libs#110): at default verbosity, a last
+// mile that removed something prints exactly one line to stderr, naming
+// what went and how to keep it; one that removed nothing (report mode, a
+// refused delete) prints nothing.
+func TestLastMileNoticeWhenItRemoves(t *testing.T) {
+	denied := &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform: iam:DeleteRole"}
+	for _, tc := range []struct {
+		name   string
+		env    string
+		deny   map[string]error
+		notice bool
+	}{
+		{"removed", "", nil, true},
+		{"report asked", "report", nil, false},
+		{"a delete refused", "", map[string]error{"role": denied}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newLMWorld(t)
+			lastMileReap = true
+			lmAccountWide(w)
+			w.idleGlobal(25 * time.Hour)
+			t.Setenv(lastmile.EnvVar, tc.env)
+			_, rec, _ := stubPlanTeardown(t, func() inventory.Facts { return w.facts })
+			rec.deny = tc.deny
+			installFakeLeases(t, w.fake(lmEast))
+			probeCmd(t, "lm-probe", "payload\n", nil)
+			stdout, stderr, err := execRoot(t, "lm-probe")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stdout != "payload\n" {
+				t.Errorf("stdout = %q, want exactly the command's output", stdout)
+			}
+			if !tc.notice {
+				if stderr != "" {
+					t.Errorf("stderr = %q, want nothing", stderr)
+				}
+				return
+			}
+			lines := strings.Split(strings.TrimRight(stderr, "\n"), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("stderr has %d lines, want the one notice:\n%s", len(lines), stderr)
+			}
+			n := lines[0]
+			if !strings.HasPrefix(n, "lagotto: removed 2 unused lagotto resources (idle 24h): ") ||
+				!strings.Contains(n, runtimeiam.RoleName) || !strings.Contains(n, runtimeiam.SchedulerInvokeRoleName) ||
+				!strings.HasSuffix(n, "; set "+lastmile.EnvVar+"=report to keep them") {
+				t.Errorf("notice = %q", n)
+			}
+			if len(rec.calls) != 2 {
+				t.Errorf("deleted %v, want the two roles", rec.calls)
+			}
+		})
+	}
+}
+
+// TestAccountWideRemoved: only what was deleted is named, by name, else ARN.
+func TestAccountWideRemoved(t *testing.T) {
+	if got := accountWideRemoved(idle.AccountWideResult{}); got != nil {
+		t.Errorf("no result: %v", got)
+	}
+	r := idle.AccountWideResult{Result: &fp.Result{Actions: []fp.Action{
+		{ARN: "arn:a", Name: "a", Outcome: fp.OutcomeDeleted},
+		{ARN: "arn:b", Outcome: fp.OutcomeDeleted},
+		{ARN: "arn:c", Name: "c", Outcome: fp.OutcomeRefused},
+		{ARN: "arn:d", Name: "d", Outcome: fp.OutcomeGone},
+	}}}
+	if got := accountWideRemoved(r); !reflect.DeepEqual(got, []string{"a", "arn:b"}) {
+		t.Errorf("accountWideRemoved = %v", got)
+	}
+}
