@@ -135,12 +135,22 @@ func TestDeleteManagedInstanceProfile(t *testing.T) {
 	if gone, err := DeleteManagedInstanceProfile(ctx, f, "absent"); err != nil || gone {
 		t.Errorf("absent profile: %v, %v", gone, err)
 	}
-	// lagotto#341: lagotto's marker and another tool's ownership tags on one
-	// profile. Refused, named, and nothing is removed from it.
+	// lagotto#419: lagotto's marker and managed-by=lagotto beside spawn's
+	// legacy pair (lagotto#341's profile, made through spawn's library before
+	// spawn v0.186.0) is lagotto's: managed-by is the claim (libs#87).
+	f.profiles["aws-realign-gpu-instance"] = []string{"aws-realign-gpu-instance"}
+	f.tags["aws-realign-gpu-instance"] = with(ManagedProfileTags(), "spawn:managed", "true", "spawn:created-by", "spawn", tags.ManagedBy, "lagotto")
+	if gone, err := DeleteManagedInstanceProfile(ctx, f, "aws-realign-gpu-instance"); !gone || err != nil || f.profiles["aws-realign-gpu-instance"] != nil {
+		t.Errorf("lagotto's profile beside spawn's legacy pair: gone %v err %v", gone, err)
+	}
+	// lagotto#341: lagotto's marker on a profile another tool claims: a
+	// managed-by naming it, or with no managed-by its legacy tags. Refused,
+	// named, and nothing is removed from it.
 	for name, tg := range map[string]map[string]string{
-		"aws-realign-gpu-instance": with(ManagedProfileTags(), "spawn:managed", "true", "spawn:created-by", "spawn", tags.ManagedBy, "lagotto"),
-		"created-by-spawn":         with(ManagedProfileTags(), "spawn:created-by", "spawn"),
-		"calques":                  with(ManagedProfileTags(), tags.ManagedBy, "calque"),
+		"spawn-managed":    with(ManagedProfileTags(), "spawn:managed", "true", "spawn:created-by", "spawn"),
+		"created-by-spawn": with(ManagedProfileTags(), "spawn:created-by", "spawn"),
+		"calques":          with(ManagedProfileTags(), tags.ManagedBy, "calque"),
+		"calque-legacy":    with(ManagedProfileTags(), "calque:managed", "true"),
 	} {
 		f.profiles[name] = []string{name}
 		f.tags[name] = tg

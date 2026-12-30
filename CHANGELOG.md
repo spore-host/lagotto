@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`github.com/spore-host/libs` v0.64.0 → v0.65.0** (spore-host/libs#116). The last mile now judges the us-east-1 lifecycle table once, in the global scope, after the residue, and keeps it while any of the tool's residue is left. lagotto's last mile passes no residue, so only the scope name changes: the close of that table now reports `Scope: global`.
+- **lagotto now judges who owns a resource by the suite-wide claim rule** (#419, spore-host/libs#87).
+  - A non-empty `spore-host:managed-by` is the only claim. A profile tagged `managed-by=lagotto` with lagotto's setup marker, which `lagotto setup` created through spawn's library before spawn v0.186.0 and which still carries spawn's legacy `spawn:managed`/`spawn:created-by`, is now lagotto's. `setup --revoke-instance-role` and `teardown --plan --mode reap` delete it; before, they refused it as claimed by spawn (#341). Re-running `lagotto setup` had cleared these cases, and that is no longer needed.
+  - On a resource with no `managed-by`, the legacy tags still claim it, and calque's `calque:managed=true` now counts too. `setup --revoke-instance-role` refuses such a profile as claimed by calque (`ErrClaimedByAnotherTool`) rather than as not lagotto's.
+  - lagotto's own fixed-name instance role and profile are still judged by `managed-by` alone, so setup can back-fill one that carries spawn's pair and no `managed-by`.
 
 ## [0.85.0] - 2026-12-29
 
