@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On a resource with no `managed-by`, the legacy tags still claim it, and calque's `calque:managed=true` now counts too. `setup --revoke-instance-role` refuses such a profile as claimed by calque (`ErrClaimedByAnotherTool`) rather than as not lagotto's.
   - lagotto's own fixed-name instance role and profile are still judged by `managed-by` alone, so setup can back-fill one that carries spawn's pair and no `managed-by`.
 
+### Fixed
+
+- **A fleet watch's quota hint linked the commercial console in AWS GovCloud (US) and the China regions** (part of #347). For a family with no exact `aws service-quotas` command, the hint pointed at `https://<region>.console.aws.amazon.com/servicequotas/...`, where a GovCloud or China identity cannot sign in. It now links `console.amazonaws-us-gov.com` in GovCloud and `console.amazonaws.cn` in China, with the region as a query parameter. In a partition lagotto knows no console for, the hint names the console without a link. The commercial link is unchanged.
+
 ## [0.85.0] - 2026-12-29
 
 ### Changed

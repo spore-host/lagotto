@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/spore-host/lagotto/pkg/awsarn"
 	"github.com/spore-host/truffle/pkg/quotas"
 )
 
@@ -280,11 +281,39 @@ func Remediation(region string, family quotas.QuotaFamily, desiredVCPUs int32, s
 	if _, ok := remediableQuotaCodes[quotaKey{family, spot}]; ok {
 		return quotas.QuotaIncreaseCommand(region, family, desiredVCPUs, spot)
 	}
+	console := "in the Service Quotas console"
+	if u := quotasConsoleURL(region); u != "" {
+		console += ": " + u
+	}
 	return fmt.Sprintf(
-		"Raise the EC2 %q %s vCPU quota in %s to at least %d in the Service Quotas console: "+
-			"https://%s.console.aws.amazon.com/servicequotas/home/services/ec2/quotas "+
+		"Raise the EC2 %q %s vCPU quota in %s to at least %d %s "+
 			"(no exact CLI command is printed for this family/lifecycle — truffle#167)",
-		family, lifecycleLabel(spot), region, desiredVCPUs, region)
+		family, lifecycleLabel(spot), region, desiredVCPUs, console)
+}
+
+// quotasConsoleURL is the Service Quotas console's EC2 page for region, on
+// the console host of region's partition (lagotto#347). The commercial host,
+// <region>.console.aws.amazon.com, is not where a GovCloud or China identity
+// signs in: GovCloud's console is console.amazonaws-us-gov.com and China's is
+// console.amazonaws.cn, with the region as a query parameter. It is "" where
+// lagotto knows no console host (the ISO partitions, the European Sovereign
+// Cloud, a string that is not a region name), and the hint then names the
+// console without a link.
+func quotasConsoleURL(region string) string {
+	const page = "/servicequotas/home/services/ec2/quotas"
+	p, err := awsarn.Partition(region)
+	if err != nil {
+		return ""
+	}
+	switch p {
+	case awsarn.AWS:
+		return "https://" + region + ".console.aws.amazon.com" + page
+	case awsarn.GovCloud:
+		return "https://console.amazonaws-us-gov.com" + page + "?region=" + region
+	case awsarn.China:
+		return "https://console.amazonaws.cn" + page + "?region=" + region
+	}
+	return ""
 }
 
 // maxCapReasonBytes bounds the persisted cap explanation. It rides on a DynamoDB
