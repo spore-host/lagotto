@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     CloudFormation stack the function's tags name. `lagotto teardown`, which
     deletes only the tables, goes ahead as before when no table names a
     stack.
+  - **`lagotto deploy`** refuses to update a poller whose tags it cannot
+    read, and changes nothing, instead of reading it as untagged and
+    rewriting every tag, its first `spore-host:created` included.
   - **`watch`, `ack`, `extend` and `status`** no longer warn that the poller
     is too old or untagged when they could not read its tags. Every `lagotto
     watch` by such a caller printed the owner-scoped-keys warning, and asked

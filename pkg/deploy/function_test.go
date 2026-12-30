@@ -607,3 +607,31 @@ func TestRequirePollerDeployed_NonNotFoundIsWrapped(t *testing.T) {
 		t.Errorf("a permissions failure must not be reported as an undeployed poller: %v", err)
 	}
 }
+
+// TestEnsurePollerFunctionRefusesUnreadTags: a GetFunction that answers with
+// the function but not its tags (TagsError: the caller lacks lambda:ListTags)
+// leaves the function unchanged: no code, configuration or tag call, since
+// Converge would read it as untagged and rewrite every tag, its first
+// spore-host:created included (lagotto#417).
+func TestEnsurePollerFunctionRefusesUnreadTags(t *testing.T) {
+	arn := PollerFunctionARN("us-east-1", "123456789012")
+	l := &fakeLambda{getOut: &lambda.GetFunctionOutput{
+		Configuration: &lambdatypes.FunctionConfiguration{FunctionArn: &arn, State: lambdatypes.StateActive},
+		TagsError:     &lambdatypes.TagsError{ErrorCode: strptr("AccessDeniedException"), Message: strptr("not authorized to perform: lambda:ListTags")},
+	}}
+	d, _ := testDeployer(l, nil, nil)
+	gotARN, action, err := d.EnsurePollerFunction(context.Background(), PollerFunctionInput{
+		RoleARN: "arn:aws:iam::123456789012:role/r", Bucket: "b", Key: "k",
+		Tags: PollerTags("production", "0.85.0"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "left unchanged") || !strings.Contains(err.Error(), "lambda:ListTags") ||
+		!strings.Contains(err.Error(), "AccessDeniedException") {
+		t.Fatalf("err = %v, want the unread-tags refusal", err)
+	}
+	if gotARN != arn || action != "" {
+		t.Errorf("= %q, %q; want the function's ARN and no action", gotARN, action)
+	}
+	if n := len(l.codeCalls) + len(l.configCalls) + len(l.tagCalls) + len(l.createCalls); n != 0 {
+		t.Errorf("%d mutating Lambda call(s); want none", n)
+	}
+}
