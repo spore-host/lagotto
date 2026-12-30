@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`github.com/spore-host/libs` v0.64.0 → v0.65.0** (spore-host/libs#116). The last mile now judges the us-east-1 lifecycle table once, in the global scope, after the residue, and keeps it while any of the tool's residue is left. lagotto's last mile passes no residue, so only the scope name changes: the close of that table now reports `Scope: global`.
+
 ## [0.85.0] - 2026-12-29
 
 ### Changed
