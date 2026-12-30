@@ -286,6 +286,40 @@ func TestRemediation_Truffle167Guard(t *testing.T) {
 	}
 }
 
+// TestRemediationConsoleInEachPartition (lagotto#347): the console link of an
+// unmapped family is on the console host of the region's partition. In the
+// aws partition the hint is exactly what it was; in GovCloud and China it is
+// not the commercial host, which their identities cannot sign in to; where
+// lagotto knows no console host, the hint names the console with no link.
+func TestRemediationConsoleInEachPartition(t *testing.T) {
+	const tail = " (no exact CLI command is printed for this family/lifecycle — truffle#167)"
+	for region, want := range map[string]string{
+		"us-east-1": `Raise the EC2 "X" On-Demand vCPU quota in us-east-1 to at least 20 in the Service Quotas console: ` +
+			"https://us-east-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas" + tail,
+		"eu-west-1": `Raise the EC2 "X" On-Demand vCPU quota in eu-west-1 to at least 20 in the Service Quotas console: ` +
+			"https://eu-west-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas" + tail,
+		"us-gov-west-1": `Raise the EC2 "X" On-Demand vCPU quota in us-gov-west-1 to at least 20 in the Service Quotas console: ` +
+			"https://console.amazonaws-us-gov.com/servicequotas/home/services/ec2/quotas?region=us-gov-west-1" + tail,
+		"us-gov-east-1": `Raise the EC2 "X" On-Demand vCPU quota in us-gov-east-1 to at least 20 in the Service Quotas console: ` +
+			"https://console.amazonaws-us-gov.com/servicequotas/home/services/ec2/quotas?region=us-gov-east-1" + tail,
+		"cn-north-1": `Raise the EC2 "X" On-Demand vCPU quota in cn-north-1 to at least 20 in the Service Quotas console: ` +
+			"https://console.amazonaws.cn/servicequotas/home/services/ec2/quotas?region=cn-north-1" + tail,
+		"cn-northwest-1": `Raise the EC2 "X" On-Demand vCPU quota in cn-northwest-1 to at least 20 in the Service Quotas console: ` +
+			"https://console.amazonaws.cn/servicequotas/home/services/ec2/quotas?region=cn-northwest-1" + tail,
+		"us-iso-east-1":  `Raise the EC2 "X" On-Demand vCPU quota in us-iso-east-1 to at least 20 in the Service Quotas console` + tail,
+		"eusc-de-east-1": `Raise the EC2 "X" On-Demand vCPU quota in eusc-de-east-1 to at least 20 in the Service Quotas console` + tail,
+		"":               `Raise the EC2 "X" On-Demand vCPU quota in  to at least 20 in the Service Quotas console` + tail,
+	} {
+		got := Remediation(region, quotas.FamilyX, 20, false)
+		if got != want {
+			t.Errorf("Remediation(%q):\n got %s\nwant %s", region, got, want)
+		}
+		if p, _, _ := strings.Cut(region, "-"); (p == "cn" || strings.HasPrefix(region, "us-gov-")) && strings.Contains(got, "aws.amazon.com") {
+			t.Errorf("Remediation(%q) links the commercial console:\n%s", region, got)
+		}
+	}
+}
+
 func TestCapReason(t *testing.T) {
 	// nil Report (the no-lookup path — the default on an un-upgraded runtime
 	// policy): no panic, no invented numbers, still names the family + remediation.
