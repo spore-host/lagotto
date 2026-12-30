@@ -1,6 +1,7 @@
 package managedtags
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,38 @@ func TestForeignOwner(t *testing.T) {
 		}
 		if got := ForeignManagedBy(c.tags); got != c.mgdBy {
 			t.Errorf("ForeignManagedBy(%v) = %q, want %q", c.tags, got, c.mgdBy)
+		}
+	}
+}
+
+// TestLegacySpawnKeys (lagotto#409): only a resource tagged
+// spore-host:managed-by=lagotto yields spawn's legacy IAM keys, and then
+// exactly those it carries, in a fixed order. Another tool's, spore.host's
+// shared, and one with no managed-by yield none.
+func TestLegacySpawnKeys(t *testing.T) {
+	legacy := map[string]string{
+		"spawn:managed": "true", "spawn:created-by": "spawn",
+		"spawn:created-at": "2026-11-13T18:59:19Z", "spawn:created": "2026-11-13T18:59:19Z",
+	}
+	for _, c := range []struct {
+		name string
+		tags map[string]string
+		want string
+	}{
+		{"lagotto's, all four", With(legacy, map[string]string{tags.ManagedBy: "lagotto", "spawn:last-launch": "kept", "cost-center": "ml"}),
+			"spawn:managed,spawn:created-by,spawn:created-at,spawn:created"},
+		{"lagotto's, two", map[string]string{tags.ManagedBy: "lagotto", "spawn:created": "x", "spawn:managed": "false"},
+			"spawn:managed,spawn:created"},
+		{"lagotto's, clean", map[string]string{tags.ManagedBy: "lagotto", "lagotto:managed": "instance-profile"}, ""},
+		{"another tool's", With(legacy, map[string]string{tags.ManagedBy: "calque"}), ""},
+		{"spawn's", With(legacy, map[string]string{tags.ManagedBy: "spawn"}), ""},
+		{"shared", With(legacy, map[string]string{tags.ManagedBy: string(tags.ToolShared)}), ""},
+		{"no managed-by", With(legacy, map[string]string{"lagotto:managed": "instance-profile"}), ""},
+		{"nil", nil, ""},
+	} {
+		got := LegacySpawnKeys(c.tags)
+		if strings.Join(got, ",") != c.want || (c.want == "" && got != nil) {
+			t.Errorf("%s: LegacySpawnKeys = %v, want [%s]", c.name, got, c.want)
 		}
 	}
 }

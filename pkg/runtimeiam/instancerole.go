@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
@@ -23,7 +24,8 @@ const (
 )
 
 // ManagedProfileTags are the tags `setup` asks spawn to put on what it creates
-// for an instance role (spawn adds its own spawn:* tags).
+// for an instance role. Before spawn v0.186.0 spawn added its own spawn:* tags
+// to them ([RemoveSpawnLegacyTags]).
 func ManagedProfileTags() map[string]string {
 	return map[string]string{ManagedProfileTagKey: ManagedProfileTagValue}
 }
@@ -50,8 +52,8 @@ func backfillTags(stamp ...managedtags.Stamp) map[string]string {
 // no other tool's ownership tags. For lagotto's own fixed name (reserved
 // true) only a spore-host:managed-by naming another tool counts against it,
 // since lagotto created that role and profile through spawn's library, which
-// stamps its spawn:* tags on whatever it creates; for any other name spawn's
-// tags count too ([managedtags.ForeignOwner]).
+// stamped its spawn:* tags on whatever it created before spawn v0.186.0; for
+// any other name spawn's tags count too ([managedtags.ForeignOwner]).
 func createdByLagotto(t map[string]string, reserved bool) bool {
 	if t[ManagedProfileTagKey] != ManagedProfileTagValue {
 		return false
@@ -175,6 +177,86 @@ func profileTags(ctx context.Context, client interface {
 		in.Marker = page.Marker
 	}
 }
+
+// SpawnLegacyTagAPI is the slice of IAM [RemoveSpawnLegacyTags] needs.
+// *iam.Client satisfies it.
+type SpawnLegacyTagAPI interface {
+	GetRole(ctx context.Context, in *iam.GetRoleInput, optFns ...func(*iam.Options)) (*iam.GetRoleOutput, error)
+	UntagRole(ctx context.Context, in *iam.UntagRoleInput, optFns ...func(*iam.Options)) (*iam.UntagRoleOutput, error)
+	ListInstanceProfileTags(ctx context.Context, in *iam.ListInstanceProfileTagsInput, optFns ...func(*iam.Options)) (*iam.ListInstanceProfileTagsOutput, error)
+	UntagInstanceProfile(ctx context.Context, in *iam.UntagInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.UntagInstanceProfileOutput, error)
+}
+
+// RemoveSpawnLegacyTags removes spawn's legacy tags
+// ([managedtags.LegacySpawnKeys]: spawn:managed, spawn:created-by,
+// spawn:created-at, spawn:created) from what lagotto created for the
+// instance role name, each when it is tagged spore-host:managed-by=lagotto
+// (lagotto#409, step 3 of spore-host/libs#87). spawn's library added them to
+// every role and profile it created before spawn v0.186.0, lagotto's
+// included, so such a role or profile is claimed by spawn as well as
+// lagotto. spawn no longer adds them to another tool's IAM, and never
+// removes them from it: that is the owning tool's to do.
+//
+// For lagotto's own [InstanceRoleName] that is the role and its profile. For
+// an administrator's authorized role it is the profile alone: the role is
+// the administrator's, and it is never read or written here, whatever its
+// tags say. A role or profile whose spore-host:managed-by names another
+// tool, or that has none, is left as it is. Each removal is one UntagRole or
+// UntagInstanceProfile naming exactly the keys present, so what is already
+// clean costs no write. It runs after the role and profile were ensured and
+// tagged ([EnsureInstanceRoleTags]), and reads their tags again.
+//
+// It is best-effort, and the error is for the caller to warn about: the role
+// and profile work with spawn's tags on them. It names each role or profile
+// left as it was and the action that was refused (iam:UntagRole,
+// iam:UntagInstanceProfile).
+func RemoveSpawnLegacyTags(ctx context.Context, client SpawnLegacyTagAPI, name string) error {
+	var kept joinedErrors
+	if name == InstanceRoleName {
+		out, err := client.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
+		var have map[string]string
+		if err == nil && out != nil && out.Role != nil {
+			have = iamtags.ToMap(out.Role.Tags)
+		}
+		switch keys := managedtags.LegacySpawnKeys(have); {
+		case err != nil:
+			kept = append(kept, fmt.Errorf("read tags of role %s: %w", name, err))
+		case len(keys) > 0:
+			if _, err := client.UntagRole(ctx, &iam.UntagRoleInput{RoleName: aws.String(name), TagKeys: keys}); err != nil {
+				kept = append(kept, fmt.Errorf("role %s keeps %s (iam:UntagRole): %w", name, strings.Join(keys, ", "), err))
+			}
+		}
+	}
+	have, err := profileTags(ctx, client, name)
+	switch keys := managedtags.LegacySpawnKeys(have); {
+	case err != nil:
+		kept = append(kept, err)
+	case len(keys) > 0:
+		if _, err := client.UntagInstanceProfile(ctx, &iam.UntagInstanceProfileInput{
+			InstanceProfileName: aws.String(name), TagKeys: keys,
+		}); err != nil {
+			kept = append(kept, fmt.Errorf("instance profile %s keeps %s (iam:UntagInstanceProfile): %w", name, strings.Join(keys, ", "), err))
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return fmt.Errorf("could not remove spawn's legacy ownership tags, so spawn's tags still claim what lagotto created "+
+		"as well (spore-host/libs#87); it works as before, and setup tries again on its next run: %w", kept)
+}
+
+// joinedErrors is errors.Join on one line: its messages joined by "; ".
+type joinedErrors []error
+
+func (e joinedErrors) Error() string {
+	msgs := make([]string, len(e))
+	for i, err := range e {
+		msgs[i] = err.Error()
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func (e joinedErrors) Unwrap() []error { return e }
 
 // InstanceRoleDeleteAPI is the slice of IAM the instance-role deleters need.
 // *iam.Client satisfies it.

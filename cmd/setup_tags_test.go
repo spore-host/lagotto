@@ -50,6 +50,11 @@ type memIAM struct {
 	policyWrites []string
 	// createProfileErr, when set, is CreateInstanceProfile's answer.
 	createProfileErr error
+	// untags logs every UntagRole and UntagInstanceProfile, as "Operation
+	// target key,key", refused or not; untagErr, by operation, is the
+	// answer of one refused, which changes nothing.
+	untags   []string
+	untagErr map[string]error
 }
 
 // memPolicy is one managed policy other than the CLI-user policy.
@@ -122,6 +127,22 @@ func (m *memIAM) TagRole(_ context.Context, in *iam.TagRoleInput, _ ...func(*iam
 	}
 	merge(tg, in.Tags)
 	return &iam.TagRoleOutput{}, nil
+}
+
+func (m *memIAM) UntagRole(_ context.Context, in *iam.UntagRoleInput, _ ...func(*iam.Options)) (*iam.UntagRoleOutput, error) {
+	name := aws.ToString(in.RoleName)
+	m.untags = append(m.untags, "UntagRole "+name+" "+strings.Join(in.TagKeys, ","))
+	if err := m.untagErr["UntagRole"]; err != nil {
+		return nil, err
+	}
+	tg, ok := m.roles[name]
+	if !ok {
+		return nil, noEntity()
+	}
+	for _, k := range in.TagKeys {
+		delete(tg, k)
+	}
+	return &iam.UntagRoleOutput{}, nil
 }
 
 // DeleteRole refuses, as IAM does, a role that still has policies or is in an
@@ -321,6 +342,22 @@ func (m *memIAM) TagInstanceProfile(_ context.Context, in *iam.TagInstanceProfil
 	}
 	merge(tg, in.Tags)
 	return &iam.TagInstanceProfileOutput{}, nil
+}
+
+func (m *memIAM) UntagInstanceProfile(_ context.Context, in *iam.UntagInstanceProfileInput, _ ...func(*iam.Options)) (*iam.UntagInstanceProfileOutput, error) {
+	name := aws.ToString(in.InstanceProfileName)
+	m.untags = append(m.untags, "UntagInstanceProfile "+name+" "+strings.Join(in.TagKeys, ","))
+	if err := m.untagErr["UntagInstanceProfile"]; err != nil {
+		return nil, err
+	}
+	tg, ok := m.profiles[name]
+	if !ok {
+		return nil, noEntity()
+	}
+	for _, k := range in.TagKeys {
+		delete(tg, k)
+	}
+	return &iam.UntagInstanceProfileOutput{}, nil
 }
 
 func (m *memIAM) ListInstanceProfiles(context.Context, *iam.ListInstanceProfilesInput, ...func(*iam.Options)) (*iam.ListInstanceProfilesOutput, error) {

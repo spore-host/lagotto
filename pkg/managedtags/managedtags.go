@@ -180,6 +180,37 @@ const (
 	spawnCreatedByKey = "spawn:created-by"
 )
 
+// spawnLegacyIAMKeys are the tags spawn's library (pkg/aws buildIAMTags)
+// added to every IAM role and instance profile it created, for any caller,
+// until spawn v0.186.0 (spawn#1800): its ownership claim, spawn:managed and
+// spawn:created-by, and its creation stamps, spawn:created-at and
+// spawn:created, which nothing reads on a resource spawn does not own.
+var spawnLegacyIAMKeys = []string{spawnManagedKey, spawnCreatedByKey, "spawn:created-at", "spawn:created"}
+
+// LegacySpawnKeys returns the keys of spawn's legacy IAM tags
+// (spawn:managed, spawn:created-by, spawn:created-at, spawn:created) that t
+// carries, in that order, when t is tagged spore-host:managed-by=lagotto,
+// and nil otherwise (lagotto#409, step 3 of spore-host/libs#87).
+//
+// They are what lagotto removes from its own IAM role or instance profile:
+// one created through spawn's CreateOrGetInstanceProfile before spawn
+// v0.186.0 carries them beside lagotto's spore-host:managed-by, and so is
+// claimed by two tools. A resource whose spore-host:managed-by names another
+// tool, or that has none, keeps whatever spawn put on it: those keys are not
+// lagotto's to remove.
+func LegacySpawnKeys(t map[string]string) []string {
+	if !tags.IsManagedBy(t, tags.ToolLagotto) {
+		return nil
+	}
+	var keys []string
+	for _, k := range spawnLegacyIAMKeys {
+		if _, ok := t[k]; ok {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
 // ForeignManagedBy returns the tool a spore-host:managed-by on t names when
 // that is not lagotto, or "".
 func ForeignManagedBy(t map[string]string) string {
@@ -198,11 +229,13 @@ func ForeignManagedBy(t map[string]string) string {
 // when it also carries lagotto's: two tools claiming one resource is resolved
 // by neither of them deleting it.
 //
-// One caveat: spawn's library stamps its legacy tags on everything it creates
-// for any caller, so what lagotto created through spawn's
-// CreateOrGetInstanceProfile before lagotto#341 carries them too. lagotto's
-// own fixed-name instance role and profile (which spawn never creates for
-// itself) are judged by [ForeignManagedBy] alone for that reason.
+// One caveat: spawn's library stamped its legacy tags on everything it
+// created for any caller until spawn v0.186.0, so what lagotto created
+// through spawn's CreateOrGetInstanceProfile before lagotto#341 carries them
+// too. lagotto's own fixed-name instance role and profile (which spawn never
+// creates for itself) are judged by [ForeignManagedBy] alone for that
+// reason. `lagotto setup` removes those tags from what is tagged
+// spore-host:managed-by=lagotto ([LegacySpawnKeys], lagotto#409).
 func ForeignOwner(t map[string]string) string {
 	if v := ForeignManagedBy(t); v != "" {
 		return v

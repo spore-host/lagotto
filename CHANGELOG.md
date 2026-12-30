@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`github.com/spore-host/spawn` v0.182.0 → v0.186.0** (#409), in the root
+  module and in `lambda/capacity-poller`. `github.com/spore-host/libs` stays
+  at v0.63.0: spawn v0.186.0 requires v0.62.0. lagotto's code needed no
+  change for spawn's API. What changes comes from spawn's
+  `CreateOrGetInstanceProfile`, which `lagotto setup` uses to complete
+  `lagotto-instance-role`:
+  - A role it creates for lagotto no longer carries `spawn:managed`,
+    `spawn:created-by`, `spawn:created-at` or `spawn:created` (spawn#1800).
+    Its owner is `spore-host:managed-by=lagotto` alone.
+  - `spawn cleanup` and `spawn orphans` leave a role or profile tagged
+    `spore-host:managed-by=lagotto` alone, even one that still carries
+    spawn's tags.
+  - The permissions boundary `spore-host/spawn-instance-boundary` and the
+    managed spored baseline policy are as in v0.182.0. The poller's
+    launches are unchanged.
+
+### Fixed
+
+- **lagotto's instance role and the instance profiles `lagotto setup` made
+  are no longer claimed by spawn as well as lagotto** (#409, step 3 of
+  spore-host/libs#87). Before v0.186.0, spawn's library tagged every role and
+  profile it created `spawn:managed=true` and `spawn:created-by=spawn` (with
+  `spawn:created-at` and `spawn:created`), lagotto's included. `lagotto
+  setup`, with or without `--instance-role`, now removes exactly those spawn
+  keys, with one `iam:UntagRole` or `iam:UntagInstanceProfile` each, from
+  `lagotto-instance-role`, its instance profile and the instance profile of
+  each authorized role, each when it is tagged
+  `spore-host:managed-by=lagotto`. Every other tag is kept, and a role or
+  profile already clean costs no write.
+  - **Left alone:** an administrator's role authorized with
+    `--instance-role`, whatever its tags (setup does not read them for
+    this), and a role or profile whose `spore-host:managed-by` names another
+    tool, or that has none.
+  - **New IAM for whoever runs `setup`:** `iam:UntagRole` on
+    `lagotto-instance-role`, and `iam:UntagInstanceProfile` on
+    `lagotto-instance-role` and the authorized roles' instance profiles.
+    Without them setup prints a `warning:` naming the role or profile, the
+    keys it keeps and the action, and goes on. The role and profiles work as
+    before. `docs/reference/cli-iam-actions.md` lists both actions under
+    `lagotto setup`. The `lagotto-cli-user` policy is unchanged, since it
+    does not cover `setup`.
+  - Once its spawn keys are gone, a profile setup made for an authorized
+    role is lagotto's alone. `setup --revoke-instance-role` and `teardown
+    --iam-roles` then delete it instead of refusing it as claimed by spawn
+    (#341), and `lagotto footprint` lists it as tagged.
+
 ## [0.82.0] - 2026-12-29
 
 ### Fixed
