@@ -416,17 +416,26 @@ func TestClassifyRestOfRegion(t *testing.T) {
 }
 
 // TestClassifyAuthorizedProfileClaimedByAnotherTool: a profile for an
-// authorized role that carries another tool's ownership tags beside
-// lagotto's is foreign, so nothing lagotto plans deletes it (lagotto#341).
+// authorized role that another tool claims (lagotto#341, lagotto#419) is
+// foreign, so nothing lagotto plans deletes it.
 func TestClassifyAuthorizedProfileClaimedByAnotherTool(t *testing.T) {
 	a := account(0)
+	// lagotto#419: managed-by=lagotto beside spawn's legacy pair is
+	// lagotto's (libs#87); with no managed-by, spawn's pair claims it.
 	a.AuthorizedProfiles = append(a.AuthorizedProfiles, Profile{
 		Item: Item{ARN: IAMARN("aws", acct, "instance-profile", "aws-realign-gpu-instance"), Name: "aws-realign-gpu-instance",
 			Tags: with(with(with(lt(managedtagsGlobal), "lagotto:managed", "instance-profile"), "spawn:managed", "true"), "spawn:created-by", "spawn")},
 		Roles: []string{"aws-realign-gpu-instance"},
+	}, Profile{
+		Item: Item{ARN: IAMARN("aws", acct, "instance-profile", "spawns-gpu"), Name: "spawns-gpu",
+			Tags: map[string]string{"lagotto:managed": "instance-profile", "spawn:managed": "true", "spawn:created-by": "spawn"}},
+		Roles: []string{"spawns-gpu"},
 	})
 	rep := Classify(Facts{AccountID: acct, AllRegions: true, Account: a}, Options{}, now)
-	if r := find(t, rep, TypeInstanceProfile, Global, "aws-realign-gpu-instance"); r.Ownership != fp.OwnershipForeign || r.Deletable {
+	if r := find(t, rep, TypeInstanceProfile, Global, "aws-realign-gpu-instance"); r.Ownership != fp.OwnershipTagged {
+		t.Errorf("lagotto's profile beside spawn's legacy pair: ownership %s", r.Ownership)
+	}
+	if r := find(t, rep, TypeInstanceProfile, Global, "spawns-gpu"); r.Ownership != fp.OwnershipForeign || r.Deletable {
 		t.Errorf("claimed profile: ownership %s deletable %v", r.Ownership, r.Deletable)
 	}
 	if r := find(t, rep, TypeInstanceProfile, Global, "team-gpu"); r.Ownership != fp.OwnershipTagged {

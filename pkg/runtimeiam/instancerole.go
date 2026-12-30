@@ -50,11 +50,13 @@ func backfillTags(stamp ...managedtags.Stamp) map[string]string {
 
 // createdByLagotto reports whether t says lagotto created the role or
 // profile: it carries the [ManagedProfileTagKey] marker its create wrote, and
-// no other tool's ownership tags. For lagotto's own fixed name (reserved
-// true) only a spore-host:managed-by naming another tool counts against it,
-// since lagotto created that role and profile through spawn's library, which
-// stamped its spawn:* tags on whatever it created before spawn v0.186.0; for
-// any other name spawn's tags count too ([managedtags.ForeignOwner]).
+// no other tool claims it. For lagotto's own fixed name (reserved true) only
+// a spore-host:managed-by naming another tool counts against it, since
+// lagotto created that role and profile through spawn's library, which
+// stamped its spawn:* tags on whatever it created before spawn v0.186.0,
+// possibly before lagotto tagged managed-by; for any other name the suite's
+// claim rule applies ([managedtags.ForeignOwner]: spawn's pair counts only
+// where no managed-by is set, lagotto#419).
 func createdByLagotto(t map[string]string, reserved bool) bool {
 	if t[ManagedProfileTagKey] != ManagedProfileTagValue {
 		return false
@@ -291,8 +293,9 @@ func DeleteInstanceRole(ctx context.Context, client InstanceRoleDeleteAPI) (dele
 // [ManagedProfileTagKey], which only setup's own create writes). The role
 // itself is the administrator's and is never read, tagged or changed here:
 // the profile is emptied of it and deleted, nothing else. A profile that
-// also carries another tool's ownership tags ([managedtags.ForeignOwner],
-// such as spawn:managed=true) is refused with an error wrapping
+// another tool claims ([managedtags.ForeignOwner]: a managed-by naming it,
+// or with no managed-by its legacy tags, such as spawn:managed=true) is
+// refused with an error wrapping
 // [ErrClaimedByAnotherTool]: two tools claim it, and lagotto does not delete
 // what another tool may still use (lagotto#341). Any other profile that is
 // there but is not lagotto's is refused with a [ProfileNotLagottosError],

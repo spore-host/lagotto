@@ -140,8 +140,15 @@ func TestForeignOwner(t *testing.T) {
 		{map[string]string{"spawn:managed": "true"}, "spawn", ""},
 		{map[string]string{"spawn:managed": "false"}, "", ""},
 		{map[string]string{"spawn:created-by": "spawn"}, "spawn", ""},
-		// lagotto#341's profile: lagotto's tags and spawn's.
-		{map[string]string{tags.ManagedBy: "lagotto", "spawn:managed": "true"}, "spawn", ""},
+		// lagotto#341's profile, lagotto's tags and spawn's: managed-by is
+		// the claim (lagotto#419, libs#87).
+		{map[string]string{tags.ManagedBy: "lagotto", "spawn:managed": "true"}, "", ""},
+		{map[string]string{tags.ManagedBy: "lagotto", "spawn:created-by": "x", "calque:managed": "true"}, "", ""},
+		// With no managed-by, every legacy tag claims; lagotto's own is no bar.
+		{map[string]string{"calque:managed": "true"}, "calque", ""},
+		{map[string]string{"lagotto:managed": "instance-profile", "spawn:managed": "true"}, "spawn", ""},
+		{map[string]string{tags.ManagedBy: "", "spawn:managed": "true"}, "spawn", ""},
+		{map[string]string{tags.ManagedBy: string(tags.ToolShared)}, string(tags.ToolShared), string(tags.ToolShared)},
 	} {
 		if got := ForeignOwner(c.tags); got != c.owner {
 			t.Errorf("ForeignOwner(%v) = %q, want %q", c.tags, got, c.owner)
