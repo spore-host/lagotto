@@ -111,6 +111,13 @@ func (d *Deployer) EnsurePollerFunction(ctx context.Context, in PollerFunctionIn
 	if cur.Configuration == nil {
 		return "", "", fmt.Errorf("look up function %s: no configuration returned", PollerFunctionName)
 	}
+	// Without its tags (no lambda:ListTags), Converge would read the function
+	// as untagged and rewrite every tag, its first spore-host:created
+	// included. Refuse before changing anything (lagotto#417).
+	if te := cur.TagsError; te != nil {
+		return aws.ToString(cur.Configuration.FunctionArn), "", fmt.Errorf("function %s left unchanged: %s, so deploy cannot tell which tags it carries "+
+			"and would overwrite them: %s: %s", PollerFunctionName, FunctionTagsNeedListTags, aws.ToString(te.ErrorCode), aws.ToString(te.Message))
+	}
 	return d.updatePollerFunction(ctx, in, cur.Configuration, cur.Tags)
 }
 

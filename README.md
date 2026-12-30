@@ -172,8 +172,9 @@ lagotto ack <watch-id>        # moves the deadline a full window ahead from now
   they start only after you run `lagotto deploy` with lagotto v0.68.0 or later.
   Until then the watch still pauses safely at its deadline, without reminding
   you. `watch --until-landed`, `ack` and `status` warn when the poller in your
-  region is too old (they read its `Version` tag with `lambda:GetFunction`, and
-  skip the check silently without that permission).
+  region is too old (they read its `Version` tag with `lambda:GetFunction`,
+  which returns tags only with `lambda:ListTags` as well, and skip the check
+  silently without either permission).
 
 `lagotto list` shows an until-landed watch's `EXPIRES` as
 `until landed (ack in 4d)` or `paused (unacked)`; `lagotto status` shows the

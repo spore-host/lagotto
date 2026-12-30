@@ -375,6 +375,11 @@ func renderCLIIAMInventory(every map[string]bool, byCommand map[string]map[strin
 		"  group's schedules, because it deletes them with it: grant it on\n" +
 		"  `schedule/<group>*` (`schedule/lagotto-teardown*` for the teardown jobs' group)\n" +
 		"  as well as the group itself (`schedule-group/<group>*`).\n" +
+		"- **`lambda:ListTags` is listed wherever `lambda:GetFunction` is.** GetFunction\n" +
+		"  returns the function's tags only to a caller also allowed `lambda:ListTags`;\n" +
+		"  without it the call still succeeds, without them. lagotto reads the poller's\n" +
+		"  tags to tell its version and whether it is lagotto's, and treats tags it\n" +
+		"  could not read as unread, not as absent (lagotto#417).\n" +
 		"- **It names actions, not resources.** Grant `iam:PassRole` on the specific\n" +
 		"  roles, not on `*`.\n" +
 		"- `sts:GetCallerIdentity` needs no permission and is omitted.\n\n" +

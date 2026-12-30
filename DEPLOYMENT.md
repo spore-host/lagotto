@@ -207,8 +207,9 @@ the work, so a new CLI alone is not enough. From v0.68.0:
   `lagotto watch --until-landed`, `lagotto ack` and `lagotto status` warn when
   the poller in your region is older than that. They read the poller Lambda's
   `Version` tag, as `lagotto doctor` does, so `watch`, `ack`, `extend` and
-  `status` call `lambda:GetFunction`; without that permission the check is
-  skipped silently.
+  `status` call `lambda:GetFunction`, which returns the tags only with
+  `lambda:ListTags` as well (`lagotto-cli-user` grants both on the poller);
+  without either permission the check is skipped silently.
 - **The poller notices a new default subnet within 15 minutes** (#256); before,
   it kept skipping the AZ until a cold start.
 
@@ -1341,9 +1342,10 @@ teardown judges a region by this one rule:
   cannot read, and one where they cannot read the tags of a resource they
   would delete. A read they would not need does not stop them: `lagotto
   teardown`, which deletes only the tables, goes ahead when it cannot read
-  the poller function's tags (throttled, or `lambda:GetFunction` denied) and
-  no table names a stack. A resource that is gone stops nothing either, so a
-  re-run after a partial teardown goes ahead.
+  the poller function's tags (throttled, or `lambda:GetFunction` or
+  `lambda:ListTags` denied) and no table names a stack. `lagotto deploy
+  --teardown`, which deletes the function, refuses then. A resource that is
+  gone stops nothing either, so a re-run after a partial teardown goes ahead.
 - Both resolve the AWS account and its partition first, and refuse without
   them: the topic's, log group's and bucket's tags are read by ARNs these
   name, and they are what say a stack owns a region where no table does. An

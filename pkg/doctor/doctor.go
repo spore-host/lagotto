@@ -726,6 +726,18 @@ func evalPollerVersion(st State) (Check, bool) {
 		return Check{}, false
 	}
 	c := Check{Name: CheckPollerVersion}
+	if err := st.Poller.TagsErr; err != nil {
+		// Unread is not untagged (lagotto#417): a redeploy is not the fix,
+		// and the version is not known to be missing.
+		c.Status = StatusWarn
+		c.Summary = "the deployed poller's version could not be read: its tags (where the version is stamped) were not returned"
+		c.Detail = []string{
+			err.Error(),
+			"this is not a poller without a Version tag: doctor cannot tell whether it has one",
+		}
+		c.Fix = []string{"lagotto setup   # an administrator: lagotto-cli-user grants lambda:ListTags on the poller; otherwise grant it to this identity"}
+		return c, true
+	}
 	deployed := st.Poller.Version
 	if deployed == "" {
 		c.Status = StatusWarn

@@ -109,6 +109,11 @@ func TestRegionStack(t *testing.T) {
 		{"the function unreadable, no stack tags (finding 3)",
 			world{fnErr: denied, table: map[string]string{"lagotto:managed": "cli"}},
 			acct, StackOwner{}, false, []string{FunctionResource}, 0},
+		// GetFunction succeeds without lambda:ListTags, with no tags and a
+		// TagsError: the function's tags are unread, not absent (lagotto#417).
+		{"the function's tags not returned (no lambda:ListTags)",
+			world{fn: tagsDeniedFunction(), table: map[string]string{"lagotto:managed": "cli"}},
+			acct, StackOwner{}, false, []string{FunctionResource}, 0},
 		{"a table unreadable",
 			world{tableErr: denied},
 			acct, StackOwner{}, false, []string{TableResource("lagotto-watches")}, 0},
@@ -147,6 +152,12 @@ func TestRegionStack(t *testing.T) {
 				// any teardown (lagotto#368 review).
 				if tc.acct == "" && !errors.Is(got.Unread[what], ErrAccountUnknown) {
 					t.Errorf("%s unread with %v, want ErrAccountUnknown", what, got.Unread[what])
+				}
+			}
+			// The tags unread for want of lambda:ListTags say so.
+			if tc.w.fn != nil && tc.w.fn.TagsError != nil {
+				if err := got.Unread[FunctionResource]; err == nil || !strings.Contains(err.Error(), "lambda:ListTags") {
+					t.Errorf("function unread with %v, want it to name lambda:ListTags", err)
 				}
 			}
 		})

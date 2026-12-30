@@ -45,15 +45,24 @@ import (
 //
 // A poller deployed before this tag existed simply has no Version tag, and
 // PollerInfo.Version comes back empty. Doctor reports that as "unknown" rather
-// than guessing — a wrong version claim is worse than no claim.
+// than guessing — a wrong version claim is worse than no claim. A poller whose
+// tags could not be read (PollerInfo.TagsErr) has an empty Version too, and
+// that is not the same: nothing is known of its tags.
 const VersionTag = "Version"
+
+// FunctionTagsNeedListTags is why GetFunction can answer with a function but
+// not its tags: Lambda returns them only to a caller also allowed
+// lambda:ListTags, and reports the denial in TagsError, not as an error
+// (lagotto#417).
+const FunctionTagsNeedListTags = "lambda:GetFunction returns a function's tags only to a caller also allowed lambda:ListTags"
 
 // PollerInfo is a read-only snapshot of the deployed poller Lambda.
 type PollerInfo struct {
 	// Exists is false (with a nil error) when the function isn't deployed.
 	Exists bool   `json:"exists"`
 	ARN    string `json:"arn,omitempty"`
-	// Version is the VersionTag value, or "" when the tag is absent.
+	// Version is the VersionTag value, or "" when the tag is absent or the
+	// tags could not be read (TagsErr).
 	Version    string `json:"version,omitempty"`
 	RoleARN    string `json:"role_arn,omitempty"`
 	Runtime    string `json:"runtime,omitempty"`
@@ -61,6 +70,12 @@ type PollerInfo struct {
 	// Tags are the function's tags (`lagotto footprint`, #325). Not part of
 	// doctor's JSON.
 	Tags map[string]string `json:"-"`
+	// TagsErr is set when the function is there but its tags could not be
+	// read: GetFunction answered with a TagsError (FunctionTagsNeedListTags).
+	// Tags is then nil and Version "", which say nothing about what the
+	// function carries: a caller judging ownership or version by them treats
+	// them as unread, not as absent (lagotto#417). Not part of doctor's JSON.
+	TagsErr error `json:"-"`
 	// IdleGrace is the function's IdleGraceEnv variable, "" when unset: the
 	// grace its idle teardown waits (lagotto#340). Not part of doctor's JSON.
 	IdleGrace string `json:"-"`
@@ -98,7 +113,8 @@ func (s ScheduleInfo) Enabled() bool {
 
 // InspectPoller reads the deployed poller Lambda. An absent function is
 // (PollerInfo{Exists: false}, nil); any other error is returned, so an
-// AccessDenied is never reported as "not deployed".
+// AccessDenied is never reported as "not deployed". A function whose tags
+// GetFunction did not return is there, with TagsErr saying why.
 func (d *Deployer) InspectPoller(ctx context.Context) (PollerInfo, error) {
 	out, err := d.lambda.GetFunction(ctx, &lambda.GetFunctionInput{
 		FunctionName: aws.String(PollerFunctionName),
@@ -110,7 +126,13 @@ func (d *Deployer) InspectPoller(ctx context.Context) (PollerInfo, error) {
 		}
 		return PollerInfo{}, fmt.Errorf("look up function %s: %w", PollerFunctionName, err)
 	}
-	info := PollerInfo{Exists: true, Version: out.Tags[VersionTag], Tags: out.Tags}
+	info := PollerInfo{Exists: true}
+	if te := out.TagsError; te != nil {
+		info.TagsErr = fmt.Errorf("%s, and returned function %s without them: %s: %s",
+			FunctionTagsNeedListTags, PollerFunctionName, aws.ToString(te.ErrorCode), aws.ToString(te.Message))
+	} else {
+		info.Version, info.Tags = out.Tags[VersionTag], out.Tags
+	}
 	if cfg := out.Configuration; cfg != nil {
 		info.ARN = aws.ToString(cfg.FunctionArn)
 		info.RoleARN = aws.ToString(cfg.Role)

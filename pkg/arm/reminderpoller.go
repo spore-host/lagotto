@@ -25,14 +25,23 @@ import (
 // tag `lagotto deploy` stamps on the poller Lambda (deploy.VersionTag), compared
 // with doctor.CompareVersions. It is best-effort and silent when it cannot say:
 // no poller deployed in this region (the watch is for `poll --daemon`), a
-// poller from a dev build, or no lambda:GetFunction permission. A warning that
-// might be wrong is worse than none.
+// poller from a dev build, no lambda:GetFunction permission, or no
+// lambda:ListTags, without which GetFunction returns the poller but not its
+// tags (deploy.PollerInfo.TagsErr, lagotto#417): its Version is then unread,
+// not absent. A warning that might be wrong is worse than none.
 
 // PollerInspector reads the deployed poller Lambda. *deploy.Deployer satisfies
 // it (deploy.New(cfg)); InspectPoller's contract is deploy's: an absent function
 // is (PollerInfo{Exists: false}, nil), any other failure an error.
 type PollerInspector interface {
 	InspectPoller(ctx context.Context) (deploy.PollerInfo, error)
+}
+
+// pollerVersionKnown reports whether info and inspectErr, as InspectPoller
+// returned them, say which release the deployed poller runs: it was read, it
+// is there, and so were its tags. Each check here is quiet otherwise.
+func pollerVersionKnown(info deploy.PollerInfo, inspectErr error) bool {
+	return inspectErr == nil && info.Exists && info.TagsErr == nil
 }
 
 // CLIResumeHint is the CLI's resume hint for watchID: 'lagotto ack <id>'.
@@ -58,12 +67,13 @@ func CheckReminderPoller(ctx context.Context, p PollerInspector, region string, 
 // ReminderPollerWarning returns the warning for w given the inspected poller
 // (info and inspectErr as InspectPoller returned them), or "" when there is
 // nothing to warn about (or no way to know): w is not an active until-landed
-// watch, the poller could not be inspected, none is deployed, or its version
-// is at least watcher.MinReminderPollerVersion or not comparable (a dev build).
-// An untagged poller IS warned about. region and resumeHint are as for
-// CheckReminderPoller. The text is one line, starting "Warning: ".
+// watch, the poller could not be inspected, none is deployed, its tags could
+// not be read, or its version is at least watcher.MinReminderPollerVersion or
+// not comparable (a dev build). An untagged poller IS warned about. region and
+// resumeHint are as for CheckReminderPoller. The text is one line, starting
+// "Warning: ".
 func ReminderPollerWarning(info deploy.PollerInfo, inspectErr error, region string, w *watcher.Watch, resumeHint string) string {
-	if !needsReminderPoller(w) || inspectErr != nil || !info.Exists {
+	if !needsReminderPoller(w) || !pollerVersionKnown(info, inspectErr) {
 		return ""
 	}
 	if resumeHint == "" {

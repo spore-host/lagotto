@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -107,6 +108,53 @@ func TestInspectPoller_AbsenceVsFailure(t *testing.T) {
 	broken, _ := testDeployer(&fakeLambda{getErr: denied}, &fakeSNS{}, &fakeScheduler{})
 	if _, err := broken.InspectPoller(context.Background()); !errors.Is(err, denied) {
 		t.Errorf("err = %v, want the AccessDenied surfaced", err)
+	}
+}
+
+// tagsDeniedFunction is what GetFunction answers a caller allowed
+// lambda:GetFunction but not lambda:ListTags: the function, no tags, and a
+// TagsError (lagotto#417).
+func tagsDeniedFunction() *lambda.GetFunctionOutput {
+	return &lambda.GetFunctionOutput{
+		Configuration: liveConfig(testPollerInput()),
+		TagsError: &lambdatypes.TagsError{
+			ErrorCode: strptr("AccessDeniedException"),
+			Message:   strptr("User: arn:aws:iam::123456789012:user/u is not authorized to perform: lambda:ListTags"),
+		},
+	}
+}
+
+// TestInspectPoller_TagsUnreadAreNotAbsent (lagotto#417): GetFunction without
+// lambda:ListTags succeeds with no tags. That is the function there with its
+// tags unread, not an untagged one: TagsErr says so, and names the action.
+func TestInspectPoller_TagsUnreadAreNotAbsent(t *testing.T) {
+	out := tagsDeniedFunction()
+	// Lambda leaves Tags empty; were any there, they could not be trusted.
+	out.Tags = map[string]string{VersionTag: "0.60.0"}
+	d, _ := testDeployer(&fakeLambda{getOut: out}, &fakeSNS{}, &fakeScheduler{})
+	got, err := d.InspectPoller(context.Background())
+	if err != nil {
+		t.Fatalf("InspectPoller: %v, want the function with its tags unread", err)
+	}
+	if !got.Exists || got.ARN != PollerFunctionARN(testRegion, testAccount) {
+		t.Errorf("Exists %t, ARN %q: the function is there", got.Exists, got.ARN)
+	}
+	if got.TagsErr == nil {
+		t.Fatal("TagsErr is nil: unread tags read as no tags")
+	}
+	for _, want := range []string{"lambda:ListTags", "AccessDeniedException", PollerFunctionName} {
+		if !strings.Contains(got.TagsErr.Error(), want) {
+			t.Errorf("TagsErr %q does not name %s", got.TagsErr, want)
+		}
+	}
+	if got.Tags != nil || got.Version != "" {
+		t.Errorf("Tags %v, Version %q with the tags unread; want none", got.Tags, got.Version)
+	}
+
+	// With the tags returned, no TagsErr.
+	ok, _ := testDeployer(&fakeLambda{getOut: &lambda.GetFunctionOutput{Configuration: liveConfig(testPollerInput()), Tags: map[string]string{}}}, &fakeSNS{}, &fakeScheduler{})
+	if got, err := ok.InspectPoller(context.Background()); err != nil || got.TagsErr != nil {
+		t.Errorf("an untagged function: TagsErr %v, err %v; want neither", got.TagsErr, err)
 	}
 }
 
