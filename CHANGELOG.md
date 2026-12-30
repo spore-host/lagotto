@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`github.com/spore-host/libs` v0.63.0 → v0.64.0**, in both modules
+  (spore-host/libs#87, step 4). `footprint.Deletable` now refuses a resource
+  another tool also claims, and names that tool ("also claimed by <tool>
+  (<key>)"); `spore-host:managed-by` is the claim, and a legacy tag counts
+  only on a resource with no `managed-by`. Nothing lagotto deleted before is
+  kept now; only the reason a `teardown --plan` re-check gives for a row
+  whose tags changed after the plan is new. lagotto's own
+  `managedtags.ForeignOwner` is unchanged (#419).
+
 ## [0.84.0] - 2026-12-29
 
 ### Changed
