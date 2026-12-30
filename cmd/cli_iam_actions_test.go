@@ -37,8 +37,8 @@ type cliIAMCommand struct {
 
 // cliIAMCommands walks the live command tree. Hidden commands (gen-docs) are
 // plumbing and left out. rootPre are the root's persistent pre- and post-runs
-// (the --account guard and the last mile, libs#78), which every command
-// inherits.
+// (the --account guard), which every command inherits. The last mile (libs#78)
+// is reached from main: Execute runs it after every command (lagotto#414).
 func cliIAMCommands() (rootPre []any, runnable []cliIAMCommand) {
 	persistentOf := func(c *cobra.Command) []any {
 		var out []any
@@ -380,8 +380,9 @@ func renderCLIIAMInventory(every map[string]bool, byCommand map[string]map[strin
 		"- `sts:GetCallerIdentity` needs no permission and is omitted.\n\n" +
 		"## Outside any command\n\n" +
 		"What runs outside every command's own code: startup, the root command's\n" +
-		"persistent pre-run (the `--account` guard) and its post-run, the last mile\n" +
-		"(libs#78), which after a command succeeds checks what lagotto left behind.\n" +
+		"persistent pre-run (the `--account` guard) and the last mile (libs#78),\n" +
+		"which after a command, whether it succeeded or failed (lagotto#414), checks\n" +
+		"what lagotto left behind.\n" +
 		"A read your identity is not allowed is skipped silently (one debug line under\n" +
 		"`--verbose`), so none of these is needed for any command to work.\n" +
 		"`lagotto-cli-user` deliberately does not grant its reads of the\n" +

@@ -63,7 +63,7 @@ func runHistory(cmd *cobra.Command, args []string) error {
 		if gaveUpWithoutAcquiring(w) {
 			gaveUp = append(gaveUp, *w)
 		}
-		matches, err = store.ListMatchHistory(ctx, w.WatchID)
+		matches, err = listMatchHistory(ctx, store, w.WatchID)
 	} else {
 		// Get user's history
 		stsClient := sts.NewFromConfig(cfg)
@@ -74,7 +74,14 @@ func runHistory(cmd *cobra.Command, args []string) error {
 		// Fetch the caller's watches (all statuses) to learn each watch's
 		// created_at for the wait-to-acquire join (#139).
 		watches, werr := listCallerWatches(ctx, store, identity, "")
-		if werr != nil {
+		switch {
+		case isMissingTable(werr):
+			// No watches table (lagotto#414): no watches, as in a fresh
+			// account; callerHistory reads a missing history table as no
+			// history.
+			watches = nil
+			noteNoTables(cmd.ErrOrStderr(), cfg.Region)
+		case werr != nil:
 			return fmt.Errorf("list watches: %w", werr)
 		}
 		for i := range watches {
@@ -312,14 +319,15 @@ func lostDetail(m watcher.MatchResult) string {
 // callerHistory is the caller's match history, newest first: each of the
 // caller's owner-scoped watches' rows (a Query on the history table under the
 // caller's own key prefix), plus legacy rows recorded under the caller's ARN
-// while any remain readable.
+// while any remain readable. A history table that does not exist holds none
+// (lagotto#414).
 func callerHistory(ctx context.Context, store *watcher.Store, identity *sts.GetCallerIdentityOutput, watches []watcher.Watch) ([]watcher.MatchResult, error) {
 	var out []watcher.MatchResult
 	for _, w := range watches {
 		if watcher.IsLegacyKey(w.WatchID) {
 			continue
 		}
-		rows, err := store.ListMatchHistory(ctx, w.WatchID)
+		rows, err := listMatchHistory(ctx, store, w.WatchID)
 		if err != nil {
 			return nil, err
 		}
@@ -333,10 +341,21 @@ func callerHistory(ctx context.Context, store *watcher.Store, identity *sts.GetC
 				out = append(out, m)
 			}
 		}
-	case isAccessDenied(err) || isMissingIndex(err):
+	case isAccessDenied(err) || isMissingIndex(err) || isMissingTable(err):
 	default:
 		return nil, err
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].MatchedAt.After(out[j].MatchedAt) })
 	return out, nil
+}
+
+// listMatchHistory is store.ListMatchHistory, with a match-history table that
+// does not exist read as no history (lagotto#414): lagotto has torn itself
+// down in the region, or was never set up there. It creates no table.
+func listMatchHistory(ctx context.Context, store *watcher.Store, watchID string) ([]watcher.MatchResult, error) {
+	rows, err := store.ListMatchHistory(ctx, watchID)
+	if isMissingTable(err) {
+		return nil, nil
+	}
+	return rows, err
 }

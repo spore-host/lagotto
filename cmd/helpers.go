@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	dynamotypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 	"github.com/spore-host/lagotto/pkg/watcher"
@@ -47,16 +49,54 @@ func getWatchOwned(ctx context.Context, store *watcher.Store, stsClient stsIdent
 		}
 		return w, "", nil
 	})
-	return w, err
+	if err != nil {
+		return nil, watchNotFoundWithoutTables(err, watchID, store.Region())
+	}
+	return w, nil
 }
 
 // getWatchOwnedVersioned is getWatchOwned with a strongly consistent read that
 // also returns the record's raw updated_at, the version `update`'s conditional
 // write compares against (#257).
 func getWatchOwnedVersioned(ctx context.Context, store *watcher.Store, stsClient stsIdentityAPI, watchID string) (*watcher.Watch, string, error) {
-	return resolveOwnedWatch(ctx, stsClient, watchID, func(key string) (*watcher.Watch, string, error) {
+	w, version, err := resolveOwnedWatch(ctx, stsClient, watchID, func(key string) (*watcher.Watch, string, error) {
 		return store.GetWatchVersioned(ctx, key)
 	})
+	if err != nil {
+		return nil, "", watchNotFoundWithoutTables(err, watchID, store.Region())
+	}
+	return w, version, nil
+}
+
+// isMissingTable reports DynamoDB's ResourceNotFoundException: the table a
+// call named does not exist in its region. Once lagotto has torn itself down
+// in a region, or before it was ever set up there, its tables do not exist
+// (lagotto#414).
+func isMissingTable(err error) bool {
+	var nf *dynamotypes.ResourceNotFoundException
+	return errors.As(err, &nf)
+}
+
+// noTablesIn says why a read of lagotto's tables in region found nothing.
+func noTablesIn(region string) string {
+	return fmt.Sprintf("lagotto's tables do not exist in %s (torn down, or never set up)", region)
+}
+
+// noteNoTables tells errOut, never stdout, that list or history found no
+// watches because lagotto's tables do not exist in region, so a wrong --region
+// does not read as watches gone.
+func noteNoTables(errOut io.Writer, region string) {
+	_, _ = fmt.Fprintf(errOut, "Note: %s.\n", noTablesIn(region))
+}
+
+// watchNotFoundWithoutTables is err, unless err is a read of a watches table
+// that does not exist: then the watch is not found, as an unknown id is, and
+// the error says why (lagotto#414). It creates no table.
+func watchNotFoundWithoutTables(err error, watchID, region string) error {
+	if !isMissingTable(err) {
+		return err
+	}
+	return fmt.Errorf("watch %s not found: %s", watcher.ShortID(watchID), noTablesIn(region))
 }
 
 // watchKeys are the keys a user-typed watch id may name, in the order to try:

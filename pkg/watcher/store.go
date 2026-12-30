@@ -103,6 +103,11 @@ func NewStore(cfg aws.Config, watchesTable, historyTable string) *Store {
 	}
 }
 
+// Region is the region of the store's tables.
+func (s *Store) Region() string {
+	return s.region
+}
+
 // SetTagStamp sets the owner (the caller's aws:userid) and clock of the
 // spore.host tags on the tables this store creates (#324).
 func (s *Store) SetTagStamp(stamp managedtags.Stamp) {

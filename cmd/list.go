@@ -89,7 +89,14 @@ func runList(cmd *cobra.Command, args []string) error {
 	store := watcher.NewStore(cfg, watchesTable, historyTable)
 
 	watches, err := listCallerWatches(ctx, store, identity, listStatusFilter(listAll))
-	if err != nil {
+	switch {
+	case isMissingTable(err):
+		// No watches table (lagotto#414): lagotto has torn itself down here,
+		// or was never set up. That is no watches, as in a fresh account, and
+		// the command succeeds. It creates no table.
+		watches = nil
+		noteNoTables(cmd.ErrOrStderr(), cfg.Region)
+	case err != nil:
 		return fmt.Errorf("list watches: %w", err)
 	}
 

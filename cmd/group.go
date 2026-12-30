@@ -104,6 +104,10 @@ func getGroupOwned(ctx context.Context, store *watcher.Store, stsClient stsIdent
 	// a legacy group of that name (an IAM denial there is "not found").
 	g, err := store.GetGroup(ctx, watcher.OwnerKey(callerID, name))
 	if err != nil {
+		if isMissingTable(err) {
+			// No watches table (lagotto#414): no group either.
+			return nil, fmt.Errorf("%w: %s", notFound, noTablesIn(store.Region()))
+		}
 		return nil, err
 	}
 	if g != nil {

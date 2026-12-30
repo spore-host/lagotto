@@ -228,9 +228,11 @@ func probeCmd(t *testing.T, name, payload string, err error) {
 	t.Cleanup(func() { rootCmd.RemoveCommand(c) })
 }
 
-// execRoot runs the real root command with args and returns what reached
-// stdout and stderr, through the command's writers or the process's own file
-// descriptors, and the error Execute would turn into the exit status.
+// execRoot runs the real root command with args as Execute does
+// (executeRoot: the command, its error printed to stderr, then the last mile)
+// and returns what reached stdout and stderr, through the command's writers or
+// the process's own file descriptors, and the error Execute would turn into
+// the exit status.
 func execRoot(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	capture := func(f **os.File) func() string {
@@ -261,15 +263,15 @@ func execRoot(t *testing.T, args ...string) (stdout, stderr string, err error) {
 		rootCmd.SetErr(nil)
 		rootCmd.SetArgs([]string{})
 	}()
-	_, err = rootCmd.ExecuteC()
+	err = executeRoot(&cmdErr) // as Execute's os.Stderr is the command's, so the order holds
 	return cmdOut.String() + stopOut(), cmdErr.String() + stopErr(), err
 }
 
 // ---- when it runs ----------------------------------------------------------
 
-// TestLastMileRunsAfterACommand: after a command succeeds, the root's
-// post-run hook runs the last mile exactly once, for lagotto in the account
-// the command resolved, and prints nothing at default verbosity.
+// TestLastMileRunsAfterACommand: after a command succeeds, executeRoot runs
+// the last mile exactly once, for lagotto in the account the command
+// resolved, and prints nothing at default verbosity.
 func TestLastMileRunsAfterACommand(t *testing.T) {
 	w := newLMWorld(t)
 	probeCmd(t, "lm-probe", "the command's output\n", nil)
@@ -340,18 +342,25 @@ func TestLastMileSkippedCommands(t *testing.T) {
 	}
 }
 
-// TestNoSubcommandShadowsTheLastMile: cobra runs only the nearest persistent
-// post-run, so a subcommand that set its own would silently turn the last
-// mile off for itself.
+// TestNoSubcommandShadowsTheLastMile: the root's PersistentPreRunE is what
+// names the command the last mile runs after (lastMileCommand), and cobra
+// runs only the nearest persistent pre-run, so a subcommand that set its own
+// would silently turn the last mile off for itself (and the --account guard).
+// The root has no persistent post-run: executeRoot runs the last mile, and a
+// post-run that ran it too would run it twice after a command that succeeded
+// (lagotto#414).
 func TestNoSubcommandShadowsTheLastMile(t *testing.T) {
-	if rootCmd.PersistentPostRunE == nil {
-		t.Fatal("the root command has no PersistentPostRunE: the last mile is not wired")
+	if rootCmd.PersistentPreRunE == nil {
+		t.Fatal("the root command has no PersistentPreRunE: the last mile is not wired")
+	}
+	if rootCmd.PersistentPostRun != nil || rootCmd.PersistentPostRunE != nil {
+		t.Error("the root command has a persistent post-run; executeRoot runs the last mile")
 	}
 	var walk func(c *cobra.Command)
 	walk = func(c *cobra.Command) {
 		for _, sub := range c.Commands() {
-			if sub.PersistentPostRun != nil || sub.PersistentPostRunE != nil {
-				t.Errorf("%s sets its own persistent post-run, which hides the root's last mile", sub.CommandPath())
+			if sub.PersistentPreRun != nil || sub.PersistentPreRunE != nil {
+				t.Errorf("%s sets its own persistent pre-run, which hides the root's (the --account guard and the last mile)", sub.CommandPath())
 			}
 			walk(sub)
 		}
@@ -551,18 +560,22 @@ func TestLastMileNeverTouchesStdoutOrExitStatus(t *testing.T) {
 		}
 	}
 
-	// A failed command keeps its own exit status, and runs no last mile.
+	// A failed command keeps its own exit status and error, and its last
+	// mile runs (lagotto#414).
 	w := newLMWorld(t)
 	probeCmd(t, "lm-fail", "partial\n", errExit3{})
-	stdout, _, err := execRoot(t, "lm-fail")
+	stdout, stderr, err := execRoot(t, "lm-fail")
 	if code := exitStatus(err); err == nil || code != 3 {
 		t.Errorf("exit status %d (%v), want the command's own 3", code, err)
 	}
 	if stdout != "partial\n" {
 		t.Errorf("stdout = %q", stdout)
 	}
-	if w.runCount() != 0 {
-		t.Errorf("the last mile ran after a failed command")
+	if stderr != "probe failed\n" {
+		t.Errorf("stderr = %q, want only the command's own error", stderr)
+	}
+	if w.runCount() != 1 {
+		t.Errorf("the last mile ran %d time(s) after a failed command, want 1", w.runCount())
 	}
 }
 
@@ -624,13 +637,11 @@ func TestLastMileBudget(t *testing.T) {
 	}
 }
 
-// TestLastMileHookRecovers: the hook returns nil even when it is handed
-// nothing to work with.
+// TestLastMileHookRecovers: the last mile returns, and does not panic, even
+// when it is handed nothing to work with.
 func TestLastMileHookRecovers(t *testing.T) {
 	w := newLMWorld(t)
-	if err := lastMileHook(nil, nil); err != nil {
-		t.Errorf("lastMileHook(nil) = %v, want nil", err)
-	}
+	runLastMile(nil)
 	if w.runCount() != 0 {
 		t.Error("ran with no command")
 	}

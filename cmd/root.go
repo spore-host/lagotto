@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,10 +54,64 @@ func Execute() {
 	_ = rootCmd.ParseFlags(os.Args[1:])
 	ensureI18nInitialized()
 
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	if err := executeRoot(os.Stderr); err != nil {
 		os.Exit(exitStatus(err))
 	}
+}
+
+// executeRoot runs the root command and prints its error, if any, to errOut.
+// Then it runs the lazy last mile (lastmile.go) after the command, whether the
+// command succeeded or failed (lagotto#414): once lagotto has torn itself
+// down, the command a user is most likely to run is one that fails, and the
+// last mile is what removes what the teardown left. It runs at most once per
+// call. It returns the command's error unchanged, so the exit status is the
+// command's own.
+//
+// Not a PersistentPostRunE, which cobra runs only after a RunE that returned
+// nil, nor cobra's OnFinalize, which runs before this prints the error and
+// also after a command the --account guard refused.
+func executeRoot(errOut io.Writer) error {
+	lastMileCommand.Store(nil)
+	signalMu.Lock()
+	signalContexts = nil
+	signalMu.Unlock()
+	_, err := rootCmd.ExecuteC()
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, err)
+	}
+	if cmd := lastMileCommand.Swap(nil); cmd != nil && !commandInterrupted() {
+		runLastMile(cmd)
+	}
+	return err
+}
+
+// lastMileCommand is the command the last mile runs after: the one the root's
+// PersistentPreRunE let run, its --account guard passed. It stays nil for a
+// command cobra stopped first (a bad flag or argument, --help, no
+// subcommand) and for one the guard refused, whose credentials are not the
+// account the user named: the last mile runs after neither.
+var lastMileCommand atomic.Pointer[cobra.Command]
+
+// signalContexts are the contexts commandContext made in this run of the root
+// command (executeRoot starts each run with none).
+var (
+	signalMu       sync.Mutex
+	signalContexts []context.Context
+)
+
+// commandInterrupted reports whether a SIGINT or SIGTERM cancelled one of
+// signalContexts. The last mile does not run after an interrupted command: the
+// user asked it to stop. A signal cancels signal.NotifyContext's context with
+// a cause of its own; stop cancels it with none, so its cause is its Err.
+func commandInterrupted() bool {
+	signalMu.Lock()
+	defer signalMu.Unlock()
+	for _, ctx := range signalContexts {
+		if err := ctx.Err(); err != nil && context.Cause(ctx) != err {
+			return true
+		}
+	}
+	return false
 }
 
 // exitStatus is the process exit status for a command error: the error's own
@@ -93,12 +150,13 @@ func init() {
 		if err := runAccountGuard(); err != nil {
 			return err
 		}
+		// The lazy CLI last mile (libs#78) runs after this command, whether it
+		// succeeds or fails (executeRoot, lagotto#414). It never changes the
+		// command's error, writes nothing to stdout and is bounded
+		// (lastmile.go).
+		lastMileCommand.Store(cmd)
 		return nil
 	}
-	// The lazy CLI last mile (libs#78): after a command succeeds, report what
-	// lagotto left behind, to --verbose stderr only. It never fails the
-	// command, writes nothing to stdout and is bounded (lastmile.go).
-	rootCmd.PersistentPostRunE = lastMileHook
 
 	rootCmd.PersistentFlags().StringVar(&flagLang, "lang", "", "Language for output (en, es, fr, de, ja, pt)")
 	rootCmd.PersistentFlags().BoolVar(&flagNoEmoji, "no-emoji", false, "Disable emoji in output")
@@ -183,7 +241,8 @@ func getOutputFormat() string {
 // it, and ends its marks, each with a fresh context of its own (freshCtx),
 // before it exits; a second signal exits at once. Call stop when the command
 // returns. Every other command keeps Go's default: a signal exits at once.
-// Only signalCommands may call it (TestSignalHandlers).
+// Only signalCommands may call it (TestSignalHandlers). The last mile does
+// not run after a command a signal cancelled (commandInterrupted).
 func commandContext(cmd *cobra.Command) (context.Context, context.CancelFunc) {
 	base := context.Background()
 	if cmd != nil && cmd.Context() != nil {
@@ -191,6 +250,9 @@ func commandContext(cmd *cobra.Command) (context.Context, context.CancelFunc) {
 	}
 	ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
 	go func() { <-ctx.Done(); stop() }() // after the first signal, the default again
+	signalMu.Lock()
+	signalContexts = append(signalContexts, ctx)
+	signalMu.Unlock()
 	return ctx, stop
 }
 

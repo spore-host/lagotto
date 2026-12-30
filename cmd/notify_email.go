@@ -215,7 +215,21 @@ func runNotifyGC(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 	store := watcher.NewStore(cfg, watchesTable, historyTable)
-	return notifyGC(ctx, cmd.OutOrStdout(), newEmailSubscriber(cfg, topic.ARN), store.ListActiveWatches, notifyGCResubscribe, getOutputFormat())
+	return notifyGC(ctx, cmd.OutOrStdout(), newEmailSubscriber(cfg, topic.ARN), activeWatchesOrNoTables(store), notifyGCResubscribe, getOutputFormat())
+}
+
+// activeWatchesOrNoTables is store.ListActiveWatches, with a watches table
+// that does not exist an error that says so (lagotto#414). It is not read as
+// no watches: notify-gc would then remove every subscription, on a read that
+// found no table (a mistyped --watches-table, say).
+func activeWatchesOrNoTables(store *watcher.Store) func(context.Context) ([]watcher.Watch, error) {
+	return func(ctx context.Context) ([]watcher.Watch, error) {
+		active, err := store.ListActiveWatches(ctx)
+		if isMissingTable(err) {
+			return nil, fmt.Errorf("%s, so notify-gc cannot tell which subscriptions a watch still needs, and removes none", noTablesIn(store.Region()))
+		}
+		return active, err
+	}
 }
 
 // notifyGCResult is notify-gc's JSON output.

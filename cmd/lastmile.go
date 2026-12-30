@@ -24,11 +24,11 @@ import (
 )
 
 // The lazy CLI last mile (libs#78, part of leave-no-trace
-// spore-host/spore-host#752). After a command succeeds, the root command's
-// post-run hook spends at most lastMileBudget checking, with the caller's own
-// credentials, whether lagotto left something behind that no backstop will
-// remove: a teardown whose holder died (a stale spore-host-lifecycle lease),
-// lagotto's account-wide resources and the lagotto-teardown schedule groups
+// spore-host/spore-host#752). After a command, whether it succeeded or failed
+// (lagotto#414), executeRoot (root.go) spends at most lastMileBudget
+// checking, with the caller's own credentials, whether lagotto left something
+// behind that no backstop will remove: a teardown whose holder died (a stale
+// spore-host-lifecycle lease), lagotto's account-wide resources and the lagotto-teardown schedule groups
 // once nothing needs them (the account-wide teardown, lagotto#340, #382), an
 // empty spore-host-lifecycle table, and a lagotto item in a region with no
 // poller (`watch --local`), which nothing will ever observe idle.
@@ -53,8 +53,14 @@ import (
 //     its lines go to stderr prefixed "debug: ". A read the caller is not
 //     allowed (lagotto-cli-user grants none of its reads) is one such line,
 //     never a warning.
-//   - It cannot change the exit status: the hook always returns nil, recovers
-//     any panic, and runs only after the command itself succeeded.
+//   - It cannot change the exit status: it returns nothing, recovers any
+//     panic, and runs only after the command has returned and its error, if
+//     any, has been printed. It runs after a failed command too (lagotto#414):
+//     once lagotto has torn itself down in an account, the commands a user is
+//     most likely to run fail, and their last mile is what removes the
+//     account-wide resources the teardown left. It does not run after a
+//     command the --account guard refused, one cobra stopped before it ran (a
+//     bad flag or argument), or one a signal interrupted (executeRoot).
 //   - It cannot hold the command past lastMileBudget (+ lastMileSlack): the
 //     work runs in a goroutine the hook stops waiting for.
 //   - It makes no STS call: the account is the one the command's own
@@ -156,13 +162,6 @@ const lastMileLeaseReserve = 2 * time.Second
 // errLastMileReportOnly is what the last mile's lifecycle client and Deleter
 // return for any write in report mode: they write and delete nothing.
 var errLastMileReportOnly = errors.New("lagotto's last mile is report-only: it writes and deletes nothing")
-
-// lastMileHook is the root command's PersistentPostRunE. It always returns
-// nil.
-func lastMileHook(cmd *cobra.Command, _ []string) error {
-	runLastMile(cmd)
-	return nil
-}
 
 // lastMileCommandName is the top-level command cmd belongs to ("completion"
 // for `completion bash`).

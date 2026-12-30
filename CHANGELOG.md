@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The last mile runs after a command that failed** (#414, part of
+  spore-host/spore-host#752). It ran only after a command that succeeded, so
+  once lagotto had torn itself down in an account, the commands a user was
+  most likely to run failed on the missing tables and nothing removed
+  lagotto's account-wide resources (its IAM roles and profiles, the
+  `lagotto-cli-user` policy, the empty `lagotto-teardown` schedule groups)
+  short of `lagotto teardown --plan ... --mode reap`. It now runs after the
+  command whether it succeeded or failed, after the command's error is
+  printed. The error and the exit status are the command's own. It still
+  skips `footprint`, `teardown`, `doctor`, `help`, `version` and completion,
+  a command that did not look up the account, a bad flag or argument, and a
+  command `--account` refused. It also skips a command you interrupted
+  (Ctrl-C).
+- **`list`, `history` and `status` with no lagotto tables** (#414). In a
+  region where lagotto's tables do not exist (torn down, or never set up),
+  `lagotto list` printed `ResourceNotFoundException` and exited 1. It now
+  prints `No watches found.` and exits 0, with a note on stderr that the
+  tables do not exist in the region; `lagotto history` prints `No match
+  history found.` the same way. A command given a watch or group id
+  (`status`, `history --watch-id`, `extend`, `ack`, `cancel`, `update`) says
+  the watch is not found, as for an unknown id, and why, and exits 1.
+  `notify-gc` fails with that reason too, and removes no subscription: with
+  no watches table it cannot tell which ones a watch needs. None of them
+  creates a table.
+
 ## [0.83.0] - 2026-12-29
 
 ### Changed

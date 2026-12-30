@@ -51,8 +51,9 @@ type fakeAWS struct {
 	// 4); "" means no poller is deployed (GetFunction answers 404), and
 	// pollerUntagged means one is deployed with no Version tag.
 	pollerVersion string
-	// tablesAbsent makes lagotto's tables not exist (DescribeTable answers
-	// ResourceNotFoundException) until a CreateTable creates one (#325).
+	// tablesAbsent makes lagotto's tables not exist until a CreateTable
+	// creates one (#325): DescribeTable, and the reads Query, GetItem and Scan
+	// (lagotto#414), answer ResourceNotFoundException, as DynamoDB does.
 	tablesAbsent bool
 
 	mu        sync.Mutex
@@ -141,16 +142,19 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		var named struct{ TableName string }
 		_ = json.Unmarshal(body, &named)
+		f.mu.Lock()
+		absent := f.tablesAbsent && !f.created[named.TableName]
+		f.mu.Unlock()
 		switch op {
-		case "DescribeTable":
-			f.mu.Lock()
-			absent := f.tablesAbsent && !f.created[named.TableName]
-			f.mu.Unlock()
+		case "DescribeTable", "Query", "GetItem", "Scan":
 			if absent {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, `{"__type":"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException","message":"Requested resource not found"}`)
 				return
 			}
+		}
+		switch op {
+		case "DescribeTable":
 			_, _ = io.WriteString(w, `{"Table":{"TableName":"t","TableStatus":"ACTIVE"}}`)
 		case "CreateTable":
 			f.mu.Lock()
