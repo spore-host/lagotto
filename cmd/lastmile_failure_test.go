@@ -345,3 +345,32 @@ func TestMissingTableIsOnlyResourceNotFound(t *testing.T) {
 		t.Errorf("watchNotFoundWithoutTables changed %v to %v", other, got)
 	}
 }
+
+// TestMissingTableReadHelpers: listMatchHistory reads a missing match-history
+// table as no history, and activeWatchesOrNoTables passes a present watches
+// table's answer through unchanged; neither writes anything.
+func TestMissingTableReadHelpers(t *testing.T) {
+	for _, absent := range []bool{true, false} {
+		f := &fakeAWS{tablesAbsent: absent}
+		installFakeAWS(t, f)
+		cfg, err := awscfg.Load(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := watcher.NewStore(cfg, "lagotto-watches", "lagotto-match-history")
+		rows, err := listMatchHistory(context.Background(), store, "w-1a2b3c4d")
+		if err != nil || len(rows) != 0 {
+			t.Errorf("tablesAbsent=%v: listMatchHistory = %v, %v; want no history and no error", absent, rows, err)
+		}
+		if !absent {
+			active, err := activeWatchesOrNoTables(store)(context.Background())
+			if err != nil || len(active) != 0 {
+				t.Errorf("activeWatchesOrNoTables with tables = %v, %v; want the store's empty answer", active, err)
+			}
+		}
+		if f.called("dynamodb:Query") == 0 {
+			t.Errorf("tablesAbsent=%v: no Query reached the fake", absent)
+		}
+		assertNoTableWrites(t, f)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/spore-host/lagotto/pkg/testutil"
 	"github.com/spore-host/lagotto/pkg/watcher"
 )
@@ -614,5 +615,13 @@ func TestListWatchesByUser_IncludesExpired(t *testing.T) {
 	}
 	if len(activeOnly) != 1 || activeOnly[0].WatchID != "w-live" {
 		t.Errorf("default filter returned %+v, want only w-live", activeOnly)
+	}
+}
+
+// TestStoreRegion: a store reports the region of the config it was built
+// from, which the CLI names when lagotto's tables are missing (lagotto#414).
+func TestStoreRegion(t *testing.T) {
+	if got := watcher.NewStore(aws.Config{Region: "eu-west-2"}, "w", "h").Region(); got != "eu-west-2" {
+		t.Errorf("Region() = %q, want eu-west-2", got)
 	}
 }
