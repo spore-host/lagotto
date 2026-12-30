@@ -324,6 +324,24 @@ func TestTableHolds(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "it holds spawn#us-west-2"},
+		{"a residue marker", func(t *testing.T, c *lifecycle.Client, _ *lifecycletest.Fake) {
+			// spawn's record of what its self-removal left (libs#118), the
+			// table's only item: a zero Item but for ResidueOf. The
+			// marker needs the table; an item finished leaves it.
+			if _, _, err := c.Observe(ctx, inventory.Tool, "us-west-2", false); err != nil {
+				t.Fatal(err)
+			}
+			l, err := c.Claim(ctx, inventory.Tool, "us-west-2", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := l.Finish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.MarkResidue(ctx, tags.ToolSpawn, []string{"arn:aws:iam::" + fpAcct + ":role/spawn-reaper-teardown-invoke"}); err != nil {
+				t.Fatal(err)
+			}
+		}, "it holds residue#spawn"},
 		{"none", func(t *testing.T, c *lifecycle.Client, _ *lifecycletest.Fake) {
 			// A table whose only item was finished.
 			if _, _, err := c.Observe(ctx, inventory.Tool, "us-west-2", false); err != nil {
@@ -351,7 +369,7 @@ func TestTableHolds(t *testing.T) {
 		}, "it could not be listed: "},
 	} {
 		tb := lifecycletest.New()
-		c, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return tb, nil }, Owner: "alice"})
+		c, err := lifecycle.New(lifecycle.Options{DynamoDB: func(string) (lifecycle.API, error) { return tb, nil }, Owner: "alice", ControlRegion: "us-west-2"})
 		if err != nil {
 			t.Fatal(err)
 		}

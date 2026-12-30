@@ -498,7 +498,7 @@ func claimRegion(ctx context.Context, c *lifecycle.Client, region string, active
 }
 
 // tableHolds says what keeps region's lifecycle table from being closed:
-// the items left in it, or, with none, that another caller is closing it
+// the items left in it (a residue marker by its key), or, with none, that another caller is closing it
 // or it is not ACTIVE (lifecycle CloseTableIfEmpty reports false for both).
 func tableHolds(ctx context.Context, c *lifecycle.Client, region string) string {
 	items, exists, err := c.ListItems(ctx, region)
@@ -512,6 +512,12 @@ func tableHolds(ctx context.Context, c *lifecycle.Client, region string) string 
 	}
 	held := make([]string, len(items))
 	for i, it := range items {
+		if it.ResidueOf != "" {
+			// Another tool's record of what it left (lifecycle MarkResidue),
+			// which keeps the table until that tool removes it.
+			held[i] = lifecycle.ResidueKey(it.ResidueOf)
+			continue
+		}
 		held[i] = string(it.Tool) + "#" + it.Scope
 	}
 	return "it holds " + strings.Join(held, ", ")
