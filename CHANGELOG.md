@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`github.com/spore-host/libs` v0.65.0 → v0.67.0** (spore-host/libs#118), in the CLI and the capacity poller. A lifecycle table that holds another tool's residue marker (spawn's self-hosted reaper writes `residue#spawn` when it removes itself) is now kept: neither lagotto's last mile nor the poller's account-wide close deletes the table while the marker names something left. v0.66.0's account-wide lease is opt-in, and lagotto doesn't opt in.
+
+### Fixed
+
+- **`lagotto teardown --plan` names a residue marker by its key.** When a residue marker keeps the table, the "is left" warning now says `it holds residue#spawn`. Before, it said `it holds #`.
+
 ## [0.86.0] - 2026-12-30
 
 ### Changed
