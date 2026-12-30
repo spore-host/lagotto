@@ -183,3 +183,37 @@ func TestLegacySpawnKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestIsLagottosAndNotLagottos(t *testing.T) {
+	cases := []struct {
+		name string
+		tags map[string]string
+		ours bool
+		why  string // a substring of NotLagottos; "" when ours
+	}{
+		{"managed-by lagotto", map[string]string{tags.ManagedBy: "lagotto"}, true, ""},
+		{"with the legacy marker too", map[string]string{tags.ManagedBy: "lagotto", "lagotto:managed": "cli"}, true, ""},
+		{"no tags", nil, false, "not tagged " + tags.ManagedBy + "=lagotto"},
+		{"legacy marker only", map[string]string{"lagotto:managed": "cli"}, false, "not tagged " + tags.ManagedBy + "=lagotto"},
+		{"another tool's", map[string]string{tags.ManagedBy: "spawn"}, false, "names spawn, not lagotto"},
+		{"the service", map[string]string{tags.ManagedBy: "lagotto", tags.Role: tags.RoleService}, false, tags.Role + "=" + tags.RoleService},
+		{"the service, untagged otherwise", map[string]string{tags.Role: tags.RoleService}, false, tags.Role + "=" + tags.RoleService},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := IsLagottos(c.tags); got != c.ours {
+				t.Errorf("IsLagottos(%v) = %v, want %v", c.tags, got, c.ours)
+			}
+			why := NotLagottos(c.tags)
+			if c.ours {
+				if why != "" {
+					t.Errorf("NotLagottos(%v) = %q, want \"\" for a resource that is lagotto's", c.tags, why)
+				}
+				return
+			}
+			if !strings.Contains(why, c.why) {
+				t.Errorf("NotLagottos(%v) = %q, want it to contain %q", c.tags, why, c.why)
+			}
+		})
+	}
+}

@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`deploy --teardown`, `cancel` and `setup --revoke-instance-role` act only
+  on what is lagotto's** (#412, spore-host/spore-host#752). Each now requires
+  `spore-host:managed-by=lagotto`, and refuses `spore-host:role=service`,
+  before it deletes or releases anything. A resource with only lagotto's name
+  or only a legacy `lagotto:managed` tag is left in place and reported, with
+  why and the AWS CLI command that removes it by hand. Until now these paths
+  went by fixed name or by `lagotto:managed` alone.
+  - **`lagotto deploy --teardown`:** the poller function, topic and log group
+    are judged by their own tags, the poller schedule by its schedule group's
+    (schedules take no tags), and the schedule group by its own. A poller
+    schedule still in the `default` group (from before #324) is left; `lagotto
+    deploy` moves it into `lagotto`. A log group with no tags at all still goes
+    when the teardown deletes lagotto's function, as Lambda recreates a deleted
+    one untagged. What a kept resource depends on is kept: a schedule left
+    keeps the function, and a function left keeps its log group and topic. A
+    resource whose tags cannot be read is left in place; the rest go ahead
+    (the artifact bucket still waits until the poller is gone), and the
+    command exits non-zero naming it. Before, the first failure stopped the
+    teardown. The output now lists each resource deleted and each
+    one left, with why.
+  - **The artifact bucket** (`deploy --teardown`, and every teardown that
+    deletes it) also needs `spore-host:managed-by=lagotto` now, beside
+    `lagotto:managed=cli`, and says which tag a retained bucket lacks.
+  - **`lagotto cancel`** releases a fired hold's capacity reservation only
+    when it is tagged `spore-host:managed-by=lagotto` and
+    `lagotto:managed=true`, as every hold has been since #324 (a hold lasts
+    30 minutes, so none from before is left). It reads the reservation first
+    (`ec2:DescribeCapacityReservations`, already in `lagotto-cli-user`); one
+    that is not lagotto's, or whose tags cannot be read, is never released.
+    For a fired hold that is an error; an active watch is cancelled all the
+    same, with a note. The poller's own releases of the holds it made are
+    unchanged.
+  - **`lagotto setup --revoke-instance-role`** deletes the instance profile
+    setup made for the role only when it is tagged
+    `spore-host:managed-by=lagotto` as well as
+    `lagotto:managed=instance-profile`; any other is left, with a warning, and
+    setup succeeds (the role's authorization is revoked either way). The
+    administrator's role is never read or changed.
+  - **New permission:** `lagotto deploy` (an administrator command) needs
+    `lambda:ListTags`, to read the poller function's tags for `--teardown`.
+
 ### Fixed
 
 - **The last mile runs after a command that failed** (#414, part of

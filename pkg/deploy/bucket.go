@@ -16,9 +16,11 @@ package deploy
 //  2. The OWNER is this account. Every call on the bucket carries
 //     ExpectedBucketOwner, so S3 itself refuses (403) if the name belongs to
 //     another account.
-//  3. The bucket carries ManagedTagKey=ManagedTagValue, which lagotto writes
-//     only when it created the bucket or when a deploy back-fills it on a
-//     default-named bucket this account owns. An untagged bucket is retained.
+//  3. The bucket is lagotto's by its tags: spore-host:managed-by=lagotto and
+//     not spore-host:role=service (managedtags.IsLagottos, lagotto#412), and
+//     ManagedTagKey=ManagedTagValue as well. lagotto writes both only when it
+//     created the bucket or when a deploy back-fills them on a default-named
+//     bucket this account owns. A bucket without them is retained.
 //
 // The bucket is tagged by a PutBucketTagging right after CreateBucket rather
 // than at create: that call also merges into the tags of a bucket that
@@ -175,8 +177,8 @@ const (
 	BucketDeleted BucketOutcome = "deleted"
 	// BucketAbsent: there is no such bucket.
 	BucketAbsent BucketOutcome = "absent"
-	// BucketRetainedUntagged: the bucket lacks the managed tag, so lagotto
-	// cannot tell it made it.
+	// BucketRetainedUntagged: the bucket's tags do not say it is lagotto's
+	// (BucketTeardown.Why), so lagotto cannot tell it made it.
 	BucketRetainedUntagged BucketOutcome = "retained-untagged"
 )
 
@@ -186,11 +188,15 @@ type BucketTeardown struct {
 	Outcome BucketOutcome
 	// Versions is how many object versions and delete markers were removed.
 	Versions int
+	// Why says, for BucketRetainedUntagged, which tag the bucket lacks.
+	Why string
 }
 
 // DeleteArtifactBucket deletes the default artifact bucket
 // (DefaultBucketName(accountID, region)) when lagotto manages it: owned by
-// accountID and tagged ManagedTagKey=ManagedTagValue. It removes every object
+// accountID, lagotto's by its tags (managedtags.IsLagottos:
+// spore-host:managed-by=lagotto, not spore-host:role=service; lagotto#412),
+// and tagged ManagedTagKey=ManagedTagValue. It removes every object
 // version and delete marker first, page by page, since S3 refuses to delete a
 // non-empty bucket and the artifact bucket may be versioned.
 //
@@ -217,8 +223,12 @@ func (d *Deployer) DeleteArtifactBucket(ctx context.Context, region, accountID s
 	if err != nil {
 		return res, fmt.Errorf("artifact bucket %s retained: %w", bucket, err)
 	}
+	if why := managedtags.NotLagottos(tags); why != "" {
+		res.Outcome, res.Why = BucketRetainedUntagged, why
+		return res, nil
+	}
 	if tags[ManagedTagKey] != ManagedTagValue {
-		res.Outcome = BucketRetainedUntagged
+		res.Outcome, res.Why = BucketRetainedUntagged, fmt.Sprintf("it has no %s=%s tag", ManagedTagKey, ManagedTagValue)
 		return res, nil
 	}
 

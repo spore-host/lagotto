@@ -356,12 +356,31 @@ func TestDeleteArtifactBucket_AbsentIsNotAnError(t *testing.T) {
 	}
 }
 
+// lagottoBucketTags are the tags deploy puts on the artifact bucket it makes.
+var lagottoBucketTags = map[string]string{ManagedTagKey: ManagedTagValue, "spore-host:managed-by": "lagotto", "spore-host:component": "artifacts"}
+
+// A bucket is deleted only when it is lagotto's by its tags:
+// spore-host:managed-by=lagotto, not spore-host:role=service (lagotto#412),
+// and lagotto:managed=cli. Any other is retained, saying why.
 func TestDeleteArtifactBucket_UntaggedOrMistaggedIsRetained(t *testing.T) {
-	for _, tags := range []map[string]string{nil, {"Other": "x"}, {ManagedTagKey: "someone-else"}} {
+	for _, c := range []struct {
+		tags map[string]string
+		why  string
+	}{
+		{nil, "not tagged spore-host:managed-by=lagotto"},
+		{map[string]string{"Other": "x"}, "not tagged spore-host:managed-by=lagotto"},
+		{map[string]string{ManagedTagKey: "someone-else"}, "not tagged spore-host:managed-by=lagotto"},
+		// The legacy tag alone (an older lagotto's, not re-deployed since #324).
+		{map[string]string{ManagedTagKey: ManagedTagValue}, "not tagged spore-host:managed-by=lagotto"},
+		{map[string]string{ManagedTagKey: ManagedTagValue, "spore-host:managed-by": "spawn"}, "names spawn"},
+		{with(lagottoBucketTags, "spore-host:role", "service"), "spore-host:role=service"},
+		{map[string]string{"spore-host:managed-by": "lagotto"}, "no lagotto:managed=cli tag"},
+	} {
+		tags := c.tags
 		f := &fakeS3{tags: tags}
 		res, err := s3Deployer(f).DeleteArtifactBucket(context.Background(), bRegion, bAcct)
-		if err != nil || res.Outcome != BucketRetainedUntagged {
-			t.Errorf("tags %v: res %+v err %v", tags, res, err)
+		if err != nil || res.Outcome != BucketRetainedUntagged || !strings.Contains(res.Why, c.why) {
+			t.Errorf("tags %v: res %+v err %v, want retained saying %q", tags, res, err, c.why)
 		}
 		if f.called("ListObjectVersions")+f.called("DeleteObjects")+f.called("DeleteBucket") != 0 {
 			t.Errorf("tags %v: untagged bucket was touched: %v", tags, f.calls)
@@ -395,7 +414,7 @@ func marker(key, id string) s3types.DeleteMarkerEntry {
 // goes only after the last page.
 func TestDeleteArtifactBucket_EmptiesEveryVersionAcrossPages(t *testing.T) {
 	f := &fakeS3{
-		tags: map[string]string{ManagedTagKey: ManagedTagValue},
+		tags: lagottoBucketTags,
 		pages: []*s3.ListObjectVersionsOutput{
 			{IsTruncated: aws.Bool(true), NextKeyMarker: aws.String("k2"), NextVersionIdMarker: aws.String("v2"),
 				Versions: []s3types.ObjectVersion{ver("k1", "v1"), ver("k2", "v2")}},
@@ -435,7 +454,7 @@ func TestDeleteArtifactBucket_EmptiesEveryVersionAcrossPages(t *testing.T) {
 
 func TestDeleteArtifactBucket_PerObjectFailureKeepsTheBucket(t *testing.T) {
 	f := &fakeS3{
-		tags:   map[string]string{ManagedTagKey: ManagedTagValue},
+		tags:   lagottoBucketTags,
 		pages:  []*s3.ListObjectVersionsOutput{{Versions: []s3types.ObjectVersion{ver("k", "v")}}},
 		delOut: &s3.DeleteObjectsOutput{Errors: []s3types.Error{{Key: aws.String("k"), VersionId: aws.String("v"), Code: aws.String("AccessDenied")}}},
 	}
@@ -449,7 +468,7 @@ func TestDeleteArtifactBucket_PerObjectFailureKeepsTheBucket(t *testing.T) {
 
 func TestDeleteArtifactBucket_TruncatedPageWithoutMarkerStops(t *testing.T) {
 	f := &fakeS3{
-		tags:  map[string]string{ManagedTagKey: ManagedTagValue},
+		tags:  lagottoBucketTags,
 		pages: []*s3.ListObjectVersionsOutput{{IsTruncated: aws.Bool(true)}},
 	}
 	if _, err := s3Deployer(f).DeleteArtifactBucket(context.Background(), bRegion, bAcct); err == nil {

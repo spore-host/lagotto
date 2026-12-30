@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
+	"github.com/spore-host/libs/tags"
 	"github.com/spore-host/libs/tags/ec2tags"
 
 	"github.com/spore-host/lagotto/pkg/managedtags"
@@ -177,11 +178,12 @@ func (h *Holder) Hold(ctx context.Context, w *Watch, m *MatchResult) error {
 		EndDateType:           ec2types.EndDateTypeLimited,
 		EndDate:               aws.Time(endDate),
 		InstanceMatchCriteria: ec2types.InstanceMatchCriteriaTargeted,
-		// lagotto:managed=true is what `lagotto cancel` releases on; the
-		// spore.host tags (#324) are the uniform ones.
+		// `lagotto cancel` releases only a reservation that carries both
+		// lagotto:managed=true and the spore.host tags' (#324)
+		// spore-host:managed-by=lagotto (HoldNotLagottos, lagotto#412).
 		TagSpecifications: ec2tags.Specifications(managedtags.With(map[string]string{
 			"lagotto:watch-id": w.WatchID,
-			"lagotto:managed":  "true",
+			holdManagedKey:     holdManagedValue,
 		}, RuntimeTags(w, m.Region)), ec2types.ResourceTypeCapacityReservation),
 	})
 	if err != nil {
@@ -267,6 +269,92 @@ func (h *Holder) Release(ctx context.Context, region, reservationID string) (Rel
 		return ReleaseOutcome{AlreadyEnded: true, State: string(st)}, nil
 	}
 	return ReleaseOutcome{}, fmt.Errorf("cancel capacity reservation %s: %w", reservationID, err)
+}
+
+// ErrNotLagottos is what ReleaseOwned's refusal wraps: the reservation's
+// tags do not say lagotto made it (lagotto#412).
+var ErrNotLagottos = errors.New("not lagotto's")
+
+// NotLagottosError is ReleaseOwned's refusal to release capacity reservation
+// ID in Region, whose tags do not say lagotto made it (Why).
+type NotLagottosError struct{ ID, Region, Why string }
+
+func (e *NotLagottosError) Error() string {
+	return fmt.Sprintf("capacity reservation %s left in place: %s, so lagotto cannot tell it made it, and it never releases "+
+		"a reservation another tool or you made (lagotto#412). Release it yourself if it is yours: "+
+		"aws ec2 cancel-capacity-reservation --capacity-reservation-id %s --region %s", e.ID, e.Why, e.ID, e.Region)
+}
+
+func (e *NotLagottosError) Unwrap() error { return ErrNotLagottos }
+
+// holdManagedKey / holdManagedValue are the legacy marker Hold writes on
+// every reservation, beside the spore.host tags.
+const (
+	holdManagedKey   = "lagotto:managed"
+	holdManagedValue = "true"
+)
+
+// HoldNotLagottos says why a capacity reservation's tags (t) do not say a
+// hold of lagotto's made it, or "" when they do: Hold tags every reservation
+// spore-host:managed-by=lagotto (since lagotto#324) and lagotto:managed=true,
+// and never spore-host:role=service. Both tags are required (lagotto#412):
+// spore-host:managed-by=lagotto is ownership, and lagotto:managed=true, which
+// the lagotto-cli-user policy's ec2:CancelCapacityReservation grant is
+// conditioned on, a second condition. A reservation lasts HoldDuration, so
+// one made before lagotto#324, with only lagotto:managed=true, has long
+// ended; one that has not is not lagotto's.
+func HoldNotLagottos(t map[string]string) string {
+	legacy := t[holdManagedKey] == holdManagedValue
+	switch {
+	case tags.IsService(t), managedtags.ForeignManagedBy(t) != "":
+		return managedtags.NotLagottos(t)
+	case !tags.IsManagedBy(t, tags.ToolLagotto) && legacy:
+		return fmt.Sprintf("it carries the legacy %s=%s tag but not %s=%s, which every hold lagotto has made since lagotto#324 carries",
+			holdManagedKey, holdManagedValue, tags.ManagedBy, tags.ToolLagotto)
+	case !tags.IsManagedBy(t, tags.ToolLagotto):
+		return fmt.Sprintf("it is not tagged %s=%s", tags.ManagedBy, tags.ToolLagotto)
+	case !legacy:
+		return fmt.Sprintf("it is tagged %s=%s but not %s=%s, which every hold lagotto makes carries",
+			tags.ManagedBy, tags.ToolLagotto, holdManagedKey, holdManagedValue)
+	}
+	return ""
+}
+
+// ReleaseOwned is Release for `lagotto cancel` (lagotto#412): it releases the
+// reservation only when its tags say a hold of lagotto's made it
+// ([HoldNotLagottos]). It reads the reservation first
+// (ec2:DescribeCapacityReservations): one that is gone or has already ended
+// is AlreadyEnded, as with Release, and nothing is called on it; one whose
+// tags are not lagotto's is refused with a [NotLagottosError], which says how
+// to release it by hand; one that cannot be read is an error, and nothing is
+// released (fail closed). The reservation id comes from the watch record,
+// which only Hold writes, but lagotto never releases a reservation another
+// tool or the user made on the strength of a record alone.
+func (h *Holder) ReleaseOwned(ctx context.Context, region, reservationID string) (ReleaseOutcome, error) {
+	if reservationID == "" {
+		return ReleaseOutcome{}, nil
+	}
+	out, err := h.releaseClient(region).DescribeCapacityReservations(ctx, &ec2.DescribeCapacityReservationsInput{
+		CapacityReservationIds: []string{reservationID},
+	})
+	switch {
+	case err != nil && isReservationNotFound(err):
+		return ReleaseOutcome{AlreadyEnded: true, State: "not found"}, nil
+	case err != nil:
+		return ReleaseOutcome{}, fmt.Errorf("capacity reservation %s left in place: could not read it (ec2:DescribeCapacityReservations) "+
+			"to tell whether lagotto made it: %w", reservationID, err)
+	case out == nil || len(out.CapacityReservations) == 0:
+		return ReleaseOutcome{AlreadyEnded: true, State: "not found"}, nil
+	}
+	cr := out.CapacityReservations[0]
+	switch cr.State {
+	case ec2types.CapacityReservationStateCancelled, ec2types.CapacityReservationStateExpired, ec2types.CapacityReservationStateFailed:
+		return ReleaseOutcome{AlreadyEnded: true, State: string(cr.State)}, nil
+	}
+	if why := HoldNotLagottos(ec2tags.ToMap(cr.Tags)); why != "" {
+		return ReleaseOutcome{}, &NotLagottosError{ID: reservationID, Region: region, Why: why}
+	}
+	return h.Release(ctx, region, reservationID)
 }
 
 func apiErrorCode(err error) string {

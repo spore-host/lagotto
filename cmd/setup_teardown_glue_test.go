@@ -673,6 +673,31 @@ func TestApplySetupRoles_RevokeLeavesAClaimedProfile(t *testing.T) {
 	}
 }
 
+// TestApplySetupRoles_RevokeLeavesAProfileNotLagottos (lagotto#412): revoking
+// a role whose profile is not lagotto's by its tags (only setup's legacy
+// marker, or spore-host:role=service) warns, saying why and how to delete it
+// by hand, and leaves the profile; the revocation itself still happens, and
+// setup succeeds.
+func TestApplySetupRoles_RevokeLeavesAProfileNotLagottos(t *testing.T) {
+	f := newSetupIAM()
+	f.roles["gpu-role"] = true
+	f.inline[runtimeiam.RoleName+"/"+runtimeiam.PolicyName] = irAuthorizedPolicy(t, "gpu-role")
+	resetSetupRoleFlags(t, nil, []string{"gpu-role"})
+	refusal := &runtimeiam.ProfileNotLagottosError{Name: "gpu-role", Why: "it is not tagged spore-host:managed-by=lagotto"}
+	p := &fakeProfiles{delErr: map[string]error{"gpu-role": refusal}}
+	var out bytes.Buffer
+	if err := applySetupRoles(context.Background(), f, p, "us-west-2", "123456789012", &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.deleted) != 0 || !strings.Contains(out.String(), "warning: instance profile gpu-role left in place: it is not tagged spore-host:managed-by=lagotto") ||
+		!strings.Contains(out.String(), "aws iam delete-instance-profile --instance-profile-name gpu-role") {
+		t.Errorf("deleted %v, output:\n%s", p.deleted, out.String())
+	}
+	if strings.Contains(f.inline[runtimeiam.RoleName+"/"+runtimeiam.PolicyName], ":role/gpu-role") {
+		t.Error("the revoked role is still passable")
+	}
+}
+
 // stubRegionStack makes teardown's stack check (teardownRegionStack,
 // lagotto#348) answer rs for t.
 func stubRegionStack(t *testing.T, rs deploy.RegionStackRead) {

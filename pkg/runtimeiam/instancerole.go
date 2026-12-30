@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/spore-host/libs/tags"
 	"github.com/spore-host/libs/tags/iamtags"
 
 	"github.com/spore-host/lagotto/pkg/managedtags"
@@ -284,20 +285,26 @@ func DeleteInstanceRole(ctx context.Context, client InstanceRoleDeleteAPI) (dele
 }
 
 // DeleteManagedInstanceProfile deletes the instance profile named after an
-// administrator's authorized role, but only when `setup` created it (it
-// carries [ManagedProfileTagKey]). The role itself is the administrator's and
-// is never touched. A profile that also carries another tool's ownership tags
-// ([managedtags.ForeignOwner], such as spawn:managed=true) is refused with an
-// error wrapping [ErrClaimedByAnotherTool]: two tools claim it, and lagotto
-// does not delete what another tool may still use (lagotto#341). Called when
-// `setup --revoke-instance-role` revokes the role, and by `teardown
-// --iam-roles` for every role still authorized.
+// administrator's authorized role, but only when it is lagotto's
+// ([managedtags.IsLagottos]: tagged spore-host:managed-by=lagotto, and not
+// spore-host:role=service; lagotto#412) and `setup` created it (it carries
+// [ManagedProfileTagKey], which only setup's own create writes). The role
+// itself is the administrator's and is never read, tagged or changed here:
+// the profile is emptied of it and deleted, nothing else. A profile that
+// also carries another tool's ownership tags ([managedtags.ForeignOwner],
+// such as spawn:managed=true) is refused with an error wrapping
+// [ErrClaimedByAnotherTool]: two tools claim it, and lagotto does not delete
+// what another tool may still use (lagotto#341). Any other profile that is
+// there but is not lagotto's is refused with a [ProfileNotLagottosError],
+// wrapping [ErrNotLagottos], which says why and how to delete it by hand.
+// Called when `setup --revoke-instance-role` revokes the role.
 func DeleteManagedInstanceProfile(ctx context.Context, client InstanceRoleDeleteAPI, name string) (deleted bool, err error) {
 	return deleteProfile(ctx, client, name, true)
 }
 
 // deleteProfile removes every role from the named instance profile and
-// deletes it. With requireTag, a profile without lagotto's tag is left alone.
+// deletes it. With requireTag, a profile that is not lagotto's by its tags
+// ([profileNotLagottos]) is left alone, with an error that says why.
 func deleteProfile(ctx context.Context, client InstanceRoleDeleteAPI, name string, requireTag bool) (bool, error) {
 	out, err := client.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(name)})
 	if err != nil {
@@ -314,11 +321,11 @@ func deleteProfile(ctx context.Context, client InstanceRoleDeleteAPI, name strin
 			}
 			return false, err
 		}
-		if have[ManagedProfileTagKey] != ManagedProfileTagValue {
-			return false, nil
-		}
-		if tool := managedtags.ForeignOwner(have); tool != "" {
+		if tool := managedtags.ForeignOwner(have); tool != "" && have[ManagedProfileTagKey] == ManagedProfileTagValue {
 			return false, &ClaimedError{Name: name, Tool: tool}
+		}
+		if why := profileNotLagottos(have); why != "" {
+			return false, &ProfileNotLagottosError{Name: name, Why: why}
 		}
 	}
 	if out.InstanceProfile != nil {
@@ -339,6 +346,45 @@ func deleteProfile(ctx context.Context, client InstanceRoleDeleteAPI, name strin
 	return true, nil
 }
 
+// profileNotLagottos says why an instance profile's tags (t) do not say
+// `setup` made it for lagotto, or "" when they do: it must be lagotto's
+// ([managedtags.IsLagottos], lagotto#412) and carry setup's create marker
+// [ManagedProfileTagKey] (lagotto#341). Every profile setup has created
+// since lagotto#324 carries both, and each setup run adds the first to the
+// profile of a role still authorized that carries the marker.
+func profileNotLagottos(t map[string]string) string {
+	marker := t[ManagedProfileTagKey] == ManagedProfileTagValue
+	switch {
+	case tags.IsService(t), managedtags.ForeignManagedBy(t) != "":
+		return managedtags.NotLagottos(t)
+	case !marker:
+		return fmt.Sprintf("it has no %s=%s tag, which setup writes only on a profile its own create made (lagotto#341), "+
+			"so setup did not make it", ManagedProfileTagKey, ManagedProfileTagValue)
+	case !tags.IsManagedBy(t, tags.ToolLagotto):
+		return fmt.Sprintf("it carries setup's %s=%s marker but is not tagged %s=%s, which setup has added to the profiles it makes "+
+			"since lagotto#324, so only that legacy marker says it is lagotto's (lagotto#329). 'lagotto setup --instance-role <role>' "+
+			"adds the tag to a profile setup made (and authorizes the role again); then revoke it again",
+			ManagedProfileTagKey, ManagedProfileTagValue, tags.ManagedBy, tags.ToolLagotto)
+	}
+	return ""
+}
+
+// ErrNotLagottos is what the instance-profile deleters wrap when a profile's
+// tags do not say `setup` made it for lagotto (lagotto#412).
+var ErrNotLagottos = errors.New("not lagotto's")
+
+// ProfileNotLagottosError is the refusal to delete instance profile Name,
+// whose tags do not say `setup` made it for lagotto (Why).
+type ProfileNotLagottosError struct{ Name, Why string }
+
+func (e *ProfileNotLagottosError) Error() string {
+	return fmt.Sprintf("instance profile %s left in place: %s. Delete it yourself if it is yours (the role keeps everything else): "+
+		"aws iam remove-role-from-instance-profile --instance-profile-name %s --role-name %s; "+
+		"aws iam delete-instance-profile --instance-profile-name %s", e.Name, e.Why, e.Name, e.Name, e.Name)
+}
+
+func (e *ProfileNotLagottosError) Unwrap() error { return ErrNotLagottos }
+
 // ErrClaimedByAnotherTool is what the instance-profile deleters wrap when a
 // profile carries another tool's ownership tags as well as lagotto's.
 var ErrClaimedByAnotherTool = errors.New("claimed by another tool")
@@ -358,8 +404,8 @@ func (e *ClaimedError) Unwrap() error { return ErrClaimedByAnotherTool }
 // DeleteInstanceProfile is the per-profile deleter of `lagotto teardown
 // --plan` (#325): lagotto's own instance profile ([InstanceRoleName]) as
 // [DeleteInstanceRole] removes it, and any other profile only as
-// [DeleteManagedInstanceProfile] does, when `setup` created it. deleted is
-// false when the profile was absent or, for another name, lacks lagotto's tag.
+// [DeleteManagedInstanceProfile] does, when it is lagotto's and `setup`
+// created it (else an error). deleted is false when the profile was absent.
 func DeleteInstanceProfile(ctx context.Context, client InstanceRoleDeleteAPI, name string) (deleted bool, err error) {
 	return deleteProfile(ctx, client, name, name != InstanceRoleName)
 }

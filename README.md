@@ -535,9 +535,13 @@ The three actions differ in what they *do* when a match appears:
   email and `lagotto status` print this command filled in).
   If you won't use it, `lagotto cancel <watch-id>` releases it early so it stops
   billing. Releasing one that already expired or was already released is not an
-  error. Your AWS credentials need `ec2:CancelCapacityReservation` for that;
-  without it, cancel says so and the reservation still expires at the end of its
-  window.
+  error. It releases only a reservation tagged `spore-host:managed-by=lagotto`
+  and `lagotto:managed=true`, as every hold lagotto makes is; one without both
+  (made by another tool or by you) it leaves in place, with the command that
+  releases it by hand (lagotto#412). Your AWS credentials need
+  `ec2:DescribeCapacityReservations` (to read its tags) and
+  `ec2:CancelCapacityReservation` for that; without them, cancel says so and
+  the reservation still expires at the end of its window.
 
 ### Default subnets: where a spawn or hold watch can land
 
@@ -686,7 +690,9 @@ including the exact missing or extra IAM grants.
 ### Removing it
 
 `lagotto deploy --teardown` removes one region's poller (schedule, Lambda,
-its log group, topic) and its lagotto-managed artifact bucket. `lagotto teardown` removes the
+its log group, topic) and its lagotto-managed artifact bucket, each only when
+it is tagged `spore-host:managed-by=lagotto` (lagotto#412); one with only
+lagotto's name it leaves, and says why. `lagotto teardown` removes the
 region's three DynamoDB tables and the per-launch `lagotto-launch-sl-*` schedules, and
 `lagotto teardown --iam-roles` the account-wide IAM and each region's empty
 `lagotto-teardown` schedule group once no region runs a poller or has a

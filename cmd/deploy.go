@@ -90,13 +90,26 @@ from "default". It stays in "default" (deploy says why) while a legacy
 CloudFormation stack owns it or the IAM policies predate the group: run 'lagotto
 setup' and then deploy again.
 
-Use --teardown to delete the poller's schedule (in either group), Lambda, log
-group and SNS topic in this region, then the schedule group once nothing is left
-in it, and then the default artifact bucket lagotto-lambda-<account>-<region> with every object version in
-it. The bucket is deleted only when this account owns it and it carries the
-lagotto:managed=cli tag, which deploy writes when it creates the bucket and
-back-fills on an existing default-named bucket. A --lambda-bucket you supplied
-is never tagged or deleted. --teardown deletes nothing in a region a
+Use --teardown to delete the poller's schedule, Lambda, log group and SNS topic
+in this region, then the schedule group once nothing is left in it, and then the
+default artifact bucket lagotto-lambda-<account>-<region> with every object
+version in it. Each is deleted only when its tags say it is lagotto's: tagged
+spore-host:managed-by=lagotto, and not spore-host:role=service, spore.host's own
+service (lagotto#412). A name alone is not lagotto's, and one that only has
+lagotto's name is left in place and reported, with the command to delete it
+yourself. A schedule takes no tags and carries its schedule group's, so the
+poller schedule in the "lagotto" group goes when the group is lagotto's, and one
+still in the "default" group (made before lagotto#324) is left: 'lagotto deploy'
+moves it. The function's tags are read with lambda:ListTags. A log group with no
+tags at all also goes with lagotto's function, since Lambda recreates a deleted
+one untagged. What something left in place depends on is left too: a schedule
+left keeps the function it invokes, and a function left keeps its log group and
+topic. One whose tags cannot be read is left, the rest of the poller is
+deleted, the bucket waits for a re-run, and the command fails naming it. The
+bucket is deleted only when this account owns it
+and it also carries the lagotto:managed=cli tag; deploy writes both when it
+creates the bucket and back-fills them on an existing default-named bucket. A
+--lambda-bucket you supplied is never tagged or deleted. --teardown deletes nothing in a region a
 CloudFormation stack owns: one where any of lagotto's resources (the poller
 function, its topic or log group, the artifact bucket or a table) is tagged
 aws:cloudformation:stack-name by a stack that is not gone, or by one that cannot
@@ -205,19 +218,19 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 			return nil
 		}
 		fmt.Fprintf(os.Stderr, "Deleting the poller in %s / %s...\n", acctID, region)
-		deleted, terr := d.Teardown(ctx, region, acctID)
-		for _, what := range deleted {
-			_, _ = fmt.Fprintf(out, "Deleted %s\n", what)
-		}
+		tres, terr := d.Teardown(ctx, region, acctID)
+		reportDeployTeardown(out, tres, terr)
 		if terr != nil {
+			// Something was left that this teardown could not judge or
+			// delete, so the poller may not be gone: the bucket waits too.
+			_, _ = fmt.Fprintf(out, "Artifact bucket %s is retained: it goes only after the poller is gone (#264); "+
+				"re-run the teardown once the error below is resolved.\n", deploy.DefaultBucketName(acctID, region))
 			return terr
-		}
-		if len(deleted) == 0 {
-			_, _ = fmt.Fprintln(out, "Nothing to delete — the poller, log group, topic and schedule are already gone.")
 		}
 		// The artifact bucket goes last (#264), and only after the poller is gone:
 		// DeleteArtifactBucket deletes the DEFAULT bucket alone, and only when this
-		// account owns it and it carries lagotto's managed tag.
+		// account owns it and it is tagged spore-host:managed-by=lagotto (not
+		// spore-host:role=service) and lagotto:managed=cli (lagotto#412).
 		bt, berr := teardownArtifactBucket(ctx, d, region, acctID, deployBucket, bucketUnread)
 		reportArtifactBucketTeardown(out, bt, deployBucket, region)
 		_, _ = fmt.Fprintf(out, "DynamoDB tables %s are retained; 'lagotto teardown' deletes them.\n", strings.Join(cliTables(), ", "))
@@ -472,6 +485,21 @@ func teardownArtifactBucket(ctx context.Context, d artifactBucketDeleter, region
 	return d.DeleteArtifactBucket(ctx, region, acctID)
 }
 
+// reportDeployTeardown says what deploy.Teardown deleted and what it left in
+// place, and why (lagotto#412). err is its error, which names whatever it
+// could not judge or delete; the caller returns it.
+func reportDeployTeardown(out io.Writer, res deploy.TeardownResult, err error) {
+	for _, what := range res.Deleted {
+		_, _ = fmt.Fprintf(out, "Deleted %s\n", what)
+	}
+	for _, l := range res.Left {
+		_, _ = fmt.Fprintf(out, "Left %s in place: %s.\n", l.What, l.Why)
+	}
+	if err == nil && len(res.Deleted)+len(res.Left) == 0 {
+		_, _ = fmt.Fprintln(out, "Nothing to delete — the poller, log group, topic and schedule are already gone.")
+	}
+}
+
 // reportArtifactBucketTeardown says what happened to the artifact bucket (#264),
 // and names a user-supplied --lambda-bucket as retained.
 func reportArtifactBucketTeardown(out io.Writer, bt deploy.BucketTeardown, userBucket, region string) {
@@ -479,9 +507,14 @@ func reportArtifactBucketTeardown(out io.Writer, bt deploy.BucketTeardown, userB
 	case deploy.BucketDeleted:
 		_, _ = fmt.Fprintf(out, "Deleted artifact bucket %s (%d object version(s) removed first)\n", bt.Bucket, bt.Versions)
 	case deploy.BucketRetainedUntagged:
-		_, _ = fmt.Fprintf(out, "Artifact bucket %s is retained: it has no %s=%s tag, so lagotto cannot tell it created it. "+
-			"'lagotto deploy --region %s' tags a default-named bucket this account owns; then re-run the teardown, or delete it by hand "+
-			"(every object version, then the bucket).\n", bt.Bucket, deploy.ManagedTagKey, deploy.ManagedTagValue, region)
+		why := bt.Why
+		if why == "" {
+			why = fmt.Sprintf("it is not tagged %s=%s with %s=%s", tags.ManagedBy, tags.ToolLagotto, deploy.ManagedTagKey, deploy.ManagedTagValue)
+		}
+		_, _ = fmt.Fprintf(out, "Artifact bucket %s is retained: %s, so lagotto cannot tell it created it (lagotto#412). "+
+			"'lagotto deploy --region %s' tags a default-named bucket this account owns (never one tagged %s=%s); then re-run the teardown, "+
+			"or delete it by hand if it is yours (every object version, then the bucket).\n",
+			bt.Bucket, why, region, tags.Role, tags.RoleService)
 	}
 	if userBucket != "" {
 		_, _ = fmt.Fprintf(out, "Artifact bucket %s is retained: you supplied it with --lambda-bucket, and lagotto never deletes those.\n", userBucket)
@@ -503,7 +536,7 @@ func reportArtifactBucketTeardown(out io.Writer, bt deploy.BucketTeardown, userB
 // it; a user-supplied --lambda-bucket (userBucket) is named as retained.
 func deployTeardownPrompt(region, acctID, userBucket string, bucketUnread error) string {
 	def := deploy.DefaultBucketName(acctID, region)
-	bucketLine := fmt.Sprintf(",\nthen the artifact bucket %s and every object version in it, IF this account owns it and it is tagged %s=%s (an untagged one is retained).\n",
+	bucketLine := fmt.Sprintf(",\nthen the artifact bucket %s and every object version in it, IF this account owns it and it is also tagged %s=%s (an untagged one is retained).\n",
 		def, deploy.ManagedTagKey, deploy.ManagedTagValue)
 	if bucketUnread != nil {
 		bucketLine = fmt.Sprintf(".\nRETAINED: the artifact bucket %s: its tags could not be read, so lagotto cannot tell whether a CloudFormation stack owns it (%v),\n",
@@ -517,12 +550,14 @@ func deployTeardownPrompt(region, acctID, userBucket string, bucketUnread error)
 		}
 	}
 	return fmt.Sprintf(`Delete the lagotto poller in %s (account %s)?
-This deletes the schedule %s, the Lambda %s, its log group %s, the SNS topic %s and the schedule group %s if nothing is left in it%s`+`RETAINED: the DynamoDB tables %s ('lagotto teardown' deletes those),
+This deletes the schedule %s, the Lambda %s, its log group %s, the SNS topic %s and the schedule group %s if nothing is left in it,
+each only when it is tagged %s=%s (a schedule carries its schedule group's tags; one of these names alone is left in place)%s`+`RETAINED: the DynamoDB tables %s ('lagotto teardown' deletes those),
 RETAINED: the IAM roles %s and %s (CLI-owned, IAM-global: shared by every region's poller and by per-launch scheduled launches),
 %sRETAINED: any per-launch 'lagotto-launch-sl-*' schedules: they belong to the scheduled launches in those tables ('lagotto teardown' deletes both).
 Continue?`,
 		region, acctID,
-		deploy.PollerScheduleName, deploy.PollerFunctionName, deploy.PollerLogGroupName, deploy.AlertsTopicName, deploy.ScheduleGroupName, bucketLine,
+		deploy.PollerScheduleName, deploy.PollerFunctionName, deploy.PollerLogGroupName, deploy.AlertsTopicName, deploy.ScheduleGroupName,
+		tags.ManagedBy, tags.ToolLagotto, bucketLine,
 		strings.Join(cliTables(), ", "),
 		runtimeiam.RoleName, runtimeiam.SchedulerInvokeRoleName,
 		retainedUser)

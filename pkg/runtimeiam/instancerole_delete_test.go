@@ -88,8 +88,8 @@ func newFakeProfiles() *fakeProfiles {
 		},
 		profiles: map[string][]string{InstanceRoleName: {InstanceRoleName}, "gpu-role": {"gpu-role"}, "theirs": {"theirs"}},
 		tags: map[string]map[string]string{
-			InstanceRoleName: ManagedProfileTags(),
-			"gpu-role":       ManagedProfileTags(),
+			InstanceRoleName: InstanceProfileTags(),
+			"gpu-role":       InstanceProfileTags(),
 			"theirs":         {"spawn:managed": "true"},
 		},
 	}
@@ -126,8 +126,11 @@ func TestDeleteManagedInstanceProfile(t *testing.T) {
 	if !f.exists["gpu-role"] {
 		t.Error("the administrator's role was deleted")
 	}
-	if gone, err := DeleteManagedInstanceProfile(ctx, f, "theirs"); err != nil || gone {
-		t.Errorf("untagged profile deleted: %v, %v", gone, err)
+	// lagotto#412: one setup did not make, or that is not lagotto's by its
+	// tags, is left in place, saying why and how to delete it by hand.
+	if gone, err := DeleteManagedInstanceProfile(ctx, f, "theirs"); gone || !errors.Is(err, ErrNotLagottos) ||
+		!strings.Contains(err.Error(), "aws iam delete-instance-profile --instance-profile-name theirs") || f.profiles["theirs"] == nil {
+		t.Errorf("untagged profile: %v, %v", gone, err)
 	}
 	if gone, err := DeleteManagedInstanceProfile(ctx, f, "absent"); err != nil || gone {
 		t.Errorf("absent profile: %v, %v", gone, err)
@@ -187,7 +190,7 @@ func TestDeleteInstanceProfilePerProfile(t *testing.T) {
 	if gone, err := DeleteInstanceProfile(ctx, f, InstanceRoleName); !gone || err != nil {
 		t.Errorf("lagotto's profile: %v, %v", gone, err)
 	}
-	if gone, err := DeleteInstanceProfile(ctx, f, "theirs"); gone || err != nil || f.profiles["theirs"] == nil {
+	if gone, err := DeleteInstanceProfile(ctx, f, "theirs"); gone || !errors.Is(err, ErrNotLagottos) || f.profiles["theirs"] == nil {
 		t.Errorf("someone else's profile: %v, %v (profiles %v)", gone, err, f.profiles)
 	}
 	if gone, err := DeleteInstanceProfile(ctx, f, "gpu-role"); !gone || err != nil {
@@ -195,5 +198,44 @@ func TestDeleteInstanceProfilePerProfile(t *testing.T) {
 	}
 	if gone, err := DeleteRole(ctx, f, InstanceRoleName); !gone || err != nil {
 		t.Errorf("DeleteRole(%s) = %v, %v", InstanceRoleName, gone, err)
+	}
+}
+
+// TestDeleteManagedInstanceProfileNeedsLagottosTag (lagotto#412): `setup
+// --revoke-instance-role` deletes the profile setup made for an
+// administrator's role only when it is lagotto's by its tags,
+// spore-host:managed-by=lagotto and not spore-host:role=service, as well as
+// setup's create marker. The legacy marker alone, the tag without the marker,
+// and spore.host's own service's are refused, saying why and how to delete it
+// by hand, and nothing is called on the profile or the role but the reads.
+// Before, the marker alone was enough.
+func TestDeleteManagedInstanceProfileNeedsLagottosTag(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		tags map[string]string
+		why  string
+	}{
+		{"legacy marker only", ManagedProfileTags(), "carries setup's lagotto:managed=instance-profile marker but is not tagged spore-host:managed-by=lagotto"},
+		{"tag without the marker", map[string]string{tags.ManagedBy: "lagotto"}, "no lagotto:managed=instance-profile tag"},
+		{"the service's", with(InstanceProfileTags(), tags.Role, tags.RoleService), "spore-host:role=service"},
+		{"untagged", nil, "no lagotto:managed=instance-profile tag"},
+	} {
+		f := newFakeProfiles()
+		f.tags["gpu-role"] = c.tags
+		gone, err := DeleteManagedInstanceProfile(ctx, f, "gpu-role")
+		var nl *ProfileNotLagottosError
+		if gone || !errors.As(err, &nl) || !errors.Is(err, ErrNotLagottos) || nl.Name != "gpu-role" || !strings.Contains(err.Error(), c.why) ||
+			!strings.Contains(err.Error(), "aws iam remove-role-from-instance-profile --instance-profile-name gpu-role --role-name gpu-role") {
+			t.Errorf("%s: gone %v err %v, want a refusal saying %q", c.name, gone, err, c.why)
+		}
+		if len(f.order) != 0 || f.profiles["gpu-role"] == nil || !f.exists["gpu-role"] {
+			t.Errorf("%s: changed %v (profile %v, role there %v)", c.name, f.order, f.profiles["gpu-role"], f.exists["gpu-role"])
+		}
+	}
+	// The tags setup writes pass: the profile goes, and the role stays.
+	f := newFakeProfiles()
+	if gone, err := DeleteManagedInstanceProfile(ctx, f, "gpu-role"); !gone || err != nil || !f.exists["gpu-role"] {
+		t.Errorf("setup's profile: %v, %v (role there %v)", gone, err, f.exists["gpu-role"])
 	}
 }
