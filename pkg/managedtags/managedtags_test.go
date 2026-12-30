@@ -106,6 +106,28 @@ func TestConvergeNeverClaimsAnotherToolsResource(t *testing.T) {
 	}
 }
 
+// TestConvergeNeverClaimsTheService (lagotto#329): a resource tagged
+// spore-host:role=service is spore.host's own live service's (the infra
+// account's service tables have lagotto's table names), so setup and deploy,
+// finding it by name, tag nothing on it: not with lagotto's managed-by, nor
+// with anything else, whatever managed-by it has.
+func TestConvergeNeverClaimsTheService(t *testing.T) {
+	desired := Infrastructure("us-east-1", "AIDAX", ComponentStore, time.Unix(0, 0))
+	for _, existing := range []map[string]string{
+		{tags.Role: tags.RoleService},
+		{tags.Role: tags.RoleService, tags.Component: "lagotto-tables", "lagotto:managed": "cli"},
+		{tags.Role: tags.RoleService, tags.ManagedBy: "lagotto"},
+	} {
+		if got := Converge(existing, desired); got != nil {
+			t.Errorf("Converge(%v) = %v, want nil", existing, got)
+		}
+	}
+	// Any other role is no bar.
+	if got := Converge(map[string]string{tags.Role: "worker"}, desired); got[tags.ManagedBy] != "lagotto" {
+		t.Errorf("Converge over another role = %v", got)
+	}
+}
+
 func TestForeignOwner(t *testing.T) {
 	for _, c := range []struct {
 		tags         map[string]string

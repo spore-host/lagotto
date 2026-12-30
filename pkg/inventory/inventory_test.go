@@ -123,7 +123,10 @@ func TestClassifyActiveRegion(t *testing.T) {
 
 // TestClassifyPendingLaunchSchedules: a per-launch schedule a record names is
 // active (a pending launch), and so is its group; one no record names is
-// litter (doctor's orphan, #260), and so is a retry of an unrecorded one.
+// litter (doctor's orphan, #260), and so is a retry of an unrecorded one. One
+// in the default group has only lagotto's name: foreign, never deleted
+// (lagotto#329), and a recorded one there is still active and keeps the table
+// that records it.
 func TestClassifyPendingLaunchSchedules(t *testing.T) {
 	r := deployed("us-east-1")
 	r.Function, r.LogGroup, r.Schedules = nil, nil, []Schedule{
@@ -131,8 +134,9 @@ func TestClassifyPendingLaunchSchedules(t *testing.T) {
 		{Group: schedgroup.Name, Name: "lagotto-launch-sl-aaaa-r2"},
 		{Group: schedgroup.Name, Name: "lagotto-launch-sl-bbbb"},
 		{Group: schedgroup.Default, Name: "lagotto-launch-sl-cccc"},
+		{Group: schedgroup.Default, Name: "lagotto-launch-sl-dddd"},
 	}
-	r.RecordedSchedules = []string{"lagotto-launch-sl-aaaa"}
+	r.RecordedSchedules = []string{"lagotto-launch-sl-aaaa", "lagotto-launch-sl-dddd"}
 	rep := Classify(Facts{AccountID: acct, AllRegions: true, Regions: []Region{r}}, Options{}, now)
 
 	wantClass(t, rep, TypeSchedule, "us-east-1", "lagotto-launch-sl-aaaa", fp.ClassActive)
@@ -142,10 +146,28 @@ func TestClassifyPendingLaunchSchedules(t *testing.T) {
 		t.Errorf("orphan schedule in lagotto's group: deletable %v (%s), ownership %s; want a deletable tagged one", orphan.Deletable, orphan.Reason, orphan.Ownership)
 	}
 	legacy := wantClass(t, rep, TypeSchedule, "us-east-1", "lagotto-launch-sl-cccc", fp.ClassLitter)
-	if legacy.Ownership != fp.OwnershipLegacyName || legacy.Deletable {
-		t.Errorf("schedule in the default group: ownership %s, deletable %v; want legacy-name, never deleted", legacy.Ownership, legacy.Deletable)
+	if legacy.Ownership != fp.OwnershipForeign || legacy.Deletable || len(legacy.Tags) != 0 {
+		t.Errorf("schedule in the default group: ownership %s, deletable %v, tags %v; want foreign, never deleted, no tags", legacy.Ownership, legacy.Deletable, legacy.Tags)
+	}
+	pending := wantClass(t, rep, TypeSchedule, "us-east-1", "lagotto-launch-sl-dddd", fp.ClassActive)
+	if pending.Ownership != fp.OwnershipForeign || pending.Deletable ||
+		!strings.Contains(strings.Join(pending.DependsOn, " "), TableARN("us-east-1", acct, "lagotto-scheduled-launches")) {
+		t.Errorf("recorded schedule in the default group: ownership %s, deletable %v, depends on %v; want foreign, kept, on the scheduled table",
+			pending.Ownership, pending.Deletable, pending.DependsOn)
 	}
 	wantClass(t, rep, TypeScheduleGroup, "us-east-1", schedgroup.Name, fp.ClassActive)
+	// The plan keeps the table the default group's pending schedule depends on.
+	_, kept, err := PlanTeardown(rep, rep, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keeps := false
+	for _, k := range kept {
+		keeps = keeps || k.Resource.Name == "lagotto-scheduled-launches"
+	}
+	if !keeps {
+		t.Errorf("the scheduled table a pending default-group schedule depends on is not kept: %v", kept)
+	}
 }
 
 // TestClassifyIdleAccount: with every region read and nothing active,
@@ -226,9 +248,10 @@ func TestClassifyUnknownActivity(t *testing.T) {
 	wantClass(t, rep, TypeTable, "us-east-1", "lagotto-watches", fp.ClassActive)
 }
 
-// TestClassifyOwnershipAndGuard: an untagged table is legacy-name, an
-// authorized role foreign, and neither is deletable; nor is anything tagged
-// role=service (spore.host's own live service) or permanent.
+// TestClassifyOwnershipAndGuard: a table with only lagotto's name (and the
+// legacy lagotto:managed tag) is foreign, as is an authorized role, and
+// neither is deletable (lagotto#329); nor is anything tagged role=service
+// (spore.host's own live service) or permanent.
 func TestClassifyOwnershipAndGuard(t *testing.T) {
 	r := tablesOnly("us-east-1")
 	r.Tables[0].Tags = map[string]string{"lagotto:managed": "cli"}
@@ -237,12 +260,14 @@ func TestClassifyOwnershipAndGuard(t *testing.T) {
 	rep := Classify(Facts{AccountID: acct, AllRegions: true, Regions: []Region{r}, Account: account(0)}, Options{}, now)
 
 	legacy := find(t, rep, TypeTable, "us-east-1", "lagotto-watches")
-	if legacy.Ownership != fp.OwnershipLegacyName || legacy.Deletable {
+	if legacy.Ownership != fp.OwnershipForeign || legacy.Deletable {
 		t.Errorf("untagged table: ownership %s, deletable %v", legacy.Ownership, legacy.Deletable)
 	}
+	// Both lagotto's tag and the service's: a claim of two owners, listed,
+	// and never lagotto's.
 	svc := find(t, rep, TypeTable, "us-east-1", "lagotto-match-history")
-	if svc.Deletable || !strings.Contains(svc.Reason, "role") {
-		t.Errorf("role=service table: deletable %v (%s)", svc.Deletable, svc.Reason)
+	if svc.Ownership != fp.OwnershipForeign || svc.Deletable {
+		t.Errorf("role=service table: ownership %s, deletable %v (%s)", svc.Ownership, svc.Deletable, svc.Reason)
 	}
 	perm := wantClass(t, rep, TypeTable, "us-east-1", "lagotto-scheduled-launches", fp.ClassPermanent)
 	if perm.Deletable {
@@ -381,8 +406,12 @@ func TestClassifyRestOfRegion(t *testing.T) {
 	if j := wantClass(t, rep, TypeTrainingJob, reg, "lagotto-job", fp.ClassActive); j.Deletable {
 		t.Error("a training job is deletable")
 	}
-	if st := find(t, rep, TypeStack, reg, "lagotto"); st.Ownership != fp.OwnershipLegacyName || st.Deletable {
+	if st := find(t, rep, TypeStack, reg, "lagotto"); st.Ownership != fp.OwnershipForeign || st.Deletable {
 		t.Errorf("legacy stack: %s, deletable %v", st.Ownership, st.Deletable)
+	}
+	// Found by the legacy lagotto:managed=true alone: activity, not ownership.
+	if j := find(t, rep, TypeTrainingJob, reg, "lagotto-job"); j.Ownership != fp.OwnershipForeign {
+		t.Errorf("a training job with only lagotto:managed=true: ownership %s, want foreign", j.Ownership)
 	}
 }
 

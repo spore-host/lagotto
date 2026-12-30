@@ -56,7 +56,9 @@ func TestListLaunchSchedules_FollowsPages(t *testing.T) {
 
 // #324: per-launch schedules are listed in both groups, and each is deleted
 // in the group it is in, so neither a new one (lagotto's group) nor one made
-// before #324 (default) is left firing.
+// before #324 (default) that a record names is left firing. One in the
+// default group no record names has only lagotto's name, so it is left and
+// reported (lagotto#329), even beside its twin in lagotto's group.
 func TestDeleteLaunchSchedules_BothGroups(t *testing.T) {
 	sc := &fakeScheduler{groupExists: true, listByGroup: map[string][][]string{
 		"lagotto": {{"lagotto-launch-sl-new", "lagotto-launch-sl-both"}},
@@ -71,11 +73,11 @@ func TestDeleteLaunchSchedules_BothGroups(t *testing.T) {
 		t.Errorf("ListLaunchSchedules = %v, want %v (deduplicated)", names, want)
 	}
 
-	res, err := d.DeleteLaunchSchedules(context.Background(), nil)
+	res, err := d.DeleteLaunchSchedules(context.Background(), []string{"lagotto-launch-sl-old"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"default/lagotto-launch-sl-both", "lagotto/lagotto-launch-sl-both", "lagotto/lagotto-launch-sl-new", "default/lagotto-launch-sl-old"}
+	want := []string{"lagotto/lagotto-launch-sl-both", "lagotto/lagotto-launch-sl-new", "default/lagotto-launch-sl-old"}
 	got := append([]string(nil), sc.deletedRefs...)
 	if len(got) != len(want) {
 		t.Fatalf("deleted %v, want %v", got, want)
@@ -91,6 +93,9 @@ func TestDeleteLaunchSchedules_BothGroups(t *testing.T) {
 	}
 	if len(res.Deleted) != 3 {
 		t.Errorf("Deleted = %v, want each name once", res.Deleted)
+	}
+	if want := []string{"lagotto-launch-sl-both"}; !reflect.DeepEqual(res.Left, want) {
+		t.Errorf("Left = %v, want %v (the default group's unrecorded one)", res.Left, want)
 	}
 	// The fake keeps listing what it was seeded with, so the group is not empty.
 	if res.GroupDeleted || sc.groupDeletes != 0 {
@@ -120,7 +125,9 @@ func TestDeleteLaunchSchedules_DeletesTheEmptyGroup(t *testing.T) {
 
 // DeleteLaunchSchedules deletes the union of recorded and listed schedules
 // once each, reports a recorded one that is gone as Absent, and never deletes
-// a recorded name lagotto did not create.
+// a recorded name lagotto did not create. In the default group a listed one
+// goes only when a record names it or it is the poller's retry of one; an
+// orphan there is left (lagotto#329).
 func TestDeleteLaunchSchedules_RecordedAndListed(t *testing.T) {
 	gone := &schedulertypes.ResourceNotFoundException{Message: aws.String("not found")}
 	sc := &fakeScheduler{
@@ -133,9 +140,12 @@ func TestDeleteLaunchSchedules_RecordedAndListed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantDeleted := []string{"lagotto-launch-sl-aaaa", "lagotto-launch-sl-aaaa-r1", "lagotto-launch-sl-orph"}
+	wantDeleted := []string{"lagotto-launch-sl-aaaa", "lagotto-launch-sl-aaaa-r1"}
 	if !reflect.DeepEqual(res.Deleted, wantDeleted) || !reflect.DeepEqual(sc.deleted, wantDeleted) {
 		t.Errorf("Deleted %v (calls %v), want %v", res.Deleted, sc.deleted, wantDeleted)
+	}
+	if !reflect.DeepEqual(res.Left, []string{"lagotto-launch-sl-orph"}) {
+		t.Errorf("Left = %v, want the default group's orphan", res.Left)
 	}
 	if !reflect.DeepEqual(res.Absent, []string{"lagotto-launch-sl-fired"}) {
 		t.Errorf("Absent = %v, want the self-deleted one-shot", res.Absent)
@@ -160,7 +170,7 @@ func TestDeleteLaunchSchedules_Errors(t *testing.T) {
 		deleteErrs: map[string]error{"lagotto-launch-sl-bbbb": errors.New("ThrottlingException")},
 	}
 	d, _ = testDeployer(nil, nil, sc)
-	res, err := d.DeleteLaunchSchedules(context.Background(), nil)
+	res, err := d.DeleteLaunchSchedules(context.Background(), []string{"lagotto-launch-sl-aaaa", "lagotto-launch-sl-bbbb"})
 	if err == nil || !strings.Contains(err.Error(), "lagotto-launch-sl-bbbb") {
 		t.Errorf("err = %v, want one naming the failed schedule", err)
 	}

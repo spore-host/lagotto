@@ -65,12 +65,21 @@ tags already there; a `spore-host:created` or `spore-host:owner` once set is
 never changed. EventBridge Scheduler schedules cannot be tagged, so they live in
 the tagged schedule group `lagotto`.
 
-**`lagotto:managed`** is the older per-resource marker. Its values are matched on
-exactly and are kept as they are; it is not added to anything new:
+**Only `spore-host:managed-by=lagotto` makes a resource lagotto's** (lagotto#329).
+`lagotto footprint` and every teardown planned from it (`teardown --plan`, the
+poller's idle teardown, the account-wide teardown and the last mile) attribute
+by that tag alone: a resource with only one of lagotto's names is `foreign`,
+reported and never deleted, and `lagotto teardown` deletes a table only when
+it carries the tag. A resource tagged `spore-host:role=service` (spore.host's
+own live service) is never lagotto's, and `setup` and `deploy` never tag one.
+
+**`lagotto:managed`** is the older per-resource marker. It is not ownership: its
+values are matched on exactly, as a second condition, and are kept as they are;
+it is not added to anything new:
 
 | Value | On | Read by |
 |---|---|---|
-| `cli` | the three tables, the artifact bucket, the poller log group, the `lagotto-cli-user` policy | `lagotto teardown`, `deploy --teardown`, the poller's opt-in `AUTO_DELETE_TABLES` |
+| `cli` | the three tables, the artifact bucket, the poller log group, the `lagotto-cli-user` policy | the artifact bucket's and the policy's deleters (`deploy --teardown`, `teardown --iam-roles`), the poller's opt-in `AUTO_DELETE_TABLES` (with `spore-host:managed-by=lagotto` too) |
 | `true` | capacity reservations and SageMaker jobs the poller creates | `lagotto cancel` releases only reservations carrying it |
 | `instance-profile` | `lagotto-instance-role` and the instance profiles `setup` creates | the instance-profile deleters |
 
@@ -542,8 +551,10 @@ region with no poller.
 - **The DynamoDB tables** — `lagotto-watches`, `lagotto-match-history` and
   `lagotto-scheduled-launches` hold your watches, match history and pending
   scheduled launches. Use `lagotto teardown` to delete all three (when empty, or
-  with `--force`). It deletes the scheduled-launches table only if it carries
-  the `lagotto:managed=cli` tag lagotto sets when it creates it.
+  with `--force`). It deletes a table only if it is tagged
+  `spore-host:managed-by=lagotto` (and not `spore-host:role=service`), as
+  lagotto creates it; `lagotto setup` tags the tables an older lagotto made
+  (lagotto#329).
 - **Both IAM roles** — `lagotto-capacity-poller-role` and
   `lagotto-capacity-poller-scheduler-invoke`. They are CLI-owned and IAM-global:
   shared by the poller in every region of the account, and the invoke role also by
@@ -558,10 +569,13 @@ region with no poller.
   launch recorded in the retained `lagotto-scheduled-launches` table, so it is
   kept with that table, and a redeployed poller fires it again. `lagotto
   teardown` deletes them together with the tables (#260): every schedule a
-  record names and every `lagotto-launch-sl-*` schedule in the `lagotto` and
-  `default` schedule groups, before it deletes the table that records them, and
-  then the `lagotto` group once nothing is left in it. `lagotto doctor` warns about a
-  per-launch schedule with no record.
+  record names (and the poller's retries of it) in the `lagotto` or `default`
+  schedule group, and every `lagotto-launch-sl-*` schedule in the `lagotto`
+  group, before it deletes the table that records them, and then the `lagotto`
+  group once nothing is left in it. One in the `default` group that no record
+  names is left in place and reported: a schedule takes no tags, so it has only
+  lagotto's name (lagotto#329). `lagotto doctor` warns about a per-launch
+  schedule with no record.
 
 ### Removing everything
 
@@ -613,8 +627,12 @@ poller log group whose function is gone), `permanent` (only what is tagged
 `spore-host:permanent=true`), `user-data` and `litter` (removable now). Nothing
 lagotto makes is user data: **the match history is deleted with the teardown**,
 by owner decision; keep it with [`lagotto history export`](#keep-the-match-history-lagotto-history-export) first. `lagotto-cli-user` is
-litter only once nothing is attached to it. A resource matched by name alone
-(made before #324 tagged everything) is reported and never deleted. `-o json` is
+litter only once nothing is attached to it. Each resource's ownership is
+`tagged` (`spore-host:managed-by=lagotto`) or `foreign`: a resource with only
+one of lagotto's names (made before #324 tagged everything, or by anyone else)
+is not lagotto's (lagotto#329), and is reported and never deleted, as is an
+authorized instance role. A resource tagged `spore-host:role=service`,
+spore.host's own service, is not listed. `-o json` is
 the shared spore.host footprint schema, and doctor's orphan-bucket and
 orphan-schedule checks use the same reader and rule.
 
@@ -711,8 +729,9 @@ and reads no other region.
 3. **The plan.** It plans with the same rules as `lagotto footprint` and
    `lagotto teardown --plan`: only a resource tagged
    `spore-host:managed-by=lagotto` with lagotto's name, never one tagged
-   `spore-host:role=service` or `spore-host:permanent=true`, never a
-   legacy-name or foreign one; dependents before what they depend on. Only its
+   `spore-host:role=service` or `spore-host:permanent=true`, never a foreign
+   one (one with only lagotto's name is foreign, lagotto#329); dependents
+   before what they depend on. Only its
    region's resources are in the plan; everything account-wide is listed as
    kept, for the CLI.
 4. **The self-removal check.** Its own function and log group are re-checked
@@ -1148,8 +1167,10 @@ The poller's teardown leaves, and logs as `phase=kept`:
   ran: it holds the jobs until they have run. The account-wide teardown
   (above) removes it after that (lagotto#382).
 - Capacity reservations, training jobs, the legacy CloudFormation stack
-  `lagotto`, and anything matched by name only (made before lagotto#324 tagged
-  everything).
+  `lagotto`, and anything not tagged `spore-host:managed-by=lagotto`: a
+  resource with only lagotto's name (made before lagotto#324 tagged
+  everything) is not lagotto's (lagotto#329). `lagotto setup` and
+  `lagotto deploy` tag what an older lagotto made.
 - **Everything in a region a CloudFormation stack owns** (lagotto#348),
   and the poller and invoke roles while one is left. Such a region reports,
   but is never removed. Delete the stack, then run `lagotto teardown`

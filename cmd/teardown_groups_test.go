@@ -242,8 +242,9 @@ func TestTeardownIAMRolesGroupWithAJob(t *testing.T) {
 
 // TestTeardownIAMRolesKeepsGroupsNotLagottos: a lagotto-teardown group
 // without lagotto's managed-by tag, untagged or another tool's, is kept and
-// reported (the footprint's ownership and delete guard: legacy-name, never
-// deleted); the IAM goes, and the command succeeds.
+// reported (the footprint's ownership and delete guard: foreign, since only
+// the tag is ownership, lagotto#329; never deleted); the IAM goes, and the
+// command succeeds.
 func TestTeardownIAMRolesKeepsGroupsNotLagottos(t *testing.T) {
 	for name, tg := range map[string]map[string]string{
 		"untagged":       nil,
@@ -262,7 +263,7 @@ func TestTeardownIAMRolesKeepsGroupsNotLagottos(t *testing.T) {
 				position(calls, "global role "+runtimeiam.SchedulerInvokeRoleName) < 0 {
 				t.Errorf("deleted %v", calls)
 			}
-			if !strings.Contains(out, `Kept schedule group lagotto-teardown in us-west-2 (not lagotto's to delete: ownership is "legacy-name"`) {
+			if !strings.Contains(out, `Kept schedule group lagotto-teardown in us-west-2 (not lagotto's to delete: ownership is "foreign"`) {
 				t.Errorf("output does not say why it kept the group:\n%s", out)
 			}
 			if w.wait.read("us-west-2") != 0 {

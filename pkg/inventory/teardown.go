@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	fp "github.com/spore-host/libs/footprint"
+	"github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/lagotto/pkg/cliiam"
 	"github.com/spore-host/lagotto/pkg/deploy"
@@ -111,7 +112,7 @@ func NewDeleter(live *fp.Report, d Deleters) fp.ByType {
 			case out == watcher.TableAbsent:
 				return fp.ErrNotFound
 			case out == watcher.TableUnmanaged:
-				return fmt.Errorf("table %s left in place: it lacks the lagotto:managed=cli tag", r.Name)
+				return fmt.Errorf("table %s left in place: it is not tagged %s=%s, or is tagged %s=%s", r.Name, tags.ManagedBy, Tool, tags.Role, tags.RoleService)
 			}
 			return nil
 		}},

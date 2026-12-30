@@ -26,15 +26,26 @@
 // account that lagotto's own idle teardown (lagotto#326) must be able to
 // delete, so it must not carry it.
 //
+// # Ownership
+//
+// spore-host:managed-by=lagotto is the only thing that makes a resource
+// lagotto's (lagotto#329): lagotto's footprint, and every teardown planned
+// from it, attribute by it alone, never by a name and never by
+// lagotto:managed. A resource tagged spore-host:role=service is never
+// lagotto's, and is never tagged by [Converge].
+//
 // # lagotto:managed
 //
-// lagotto:managed is the older, per-resource ownership marker, and code still
-// matches on its exact values, so they are kept where they are and never
-// added anywhere new:
+// lagotto:managed is the older, per-resource marker. It is not ownership,
+// but code still matches on its exact values as a second condition, so they
+// are kept where they are and never added anywhere new:
 //
 //   - "cli": created by the lagotto CLI (the three DynamoDB tables, the
 //     artifact bucket, the poller log group, the lagotto-cli-user policy).
-//     `teardown` and `deploy --teardown` delete only what carries it.
+//     The artifact bucket's and the policy's deleters, and the poller's
+//     AUTO_DELETE_TABLES, delete only what carries it (the last also only
+//     what is tagged spore-host:managed-by=lagotto); `teardown` deletes a
+//     table only when it is tagged spore-host:managed-by=lagotto.
 //   - "true": created by the poller at runtime (capacity reservations,
 //     SageMaker jobs). `lagotto cancel` releases only a reservation that
 //     carries it.
@@ -117,7 +128,15 @@ var sticky = map[string]bool{tags.Created: true, tags.Owner: true}
 // returns nil, so spore-host:managed-by (and the rest) is never rewritten to
 // lagotto over another tool's claim (lagotto#341). Callers that must also
 // respect another tool's legacy ownership tags check [ForeignOwner] first.
+//
+// Nor does it claim spore.host's own live service's: a resource tagged
+// spore-host:role=service yields nil, whatever its name (lagotto#329). The
+// infra account's service tables have lagotto's table names, and setup or
+// deploy finding them by name would otherwise tag them lagotto's.
 func Converge(existing, desired map[string]string) map[string]string {
+	if tags.IsService(existing) {
+		return nil
+	}
 	if want := desired[tags.ManagedBy]; want != "" {
 		if cur := existing[tags.ManagedBy]; cur != "" && cur != want {
 			return nil
@@ -227,7 +246,8 @@ func ForeignManagedBy(t map[string]string) string {
 // A resource carrying another tool's claim is never claimed by lagotto (no
 // lagotto ownership tag is added to it) and never deleted by lagotto, even
 // when it also carries lagotto's: two tools claiming one resource is resolved
-// by neither of them deleting it.
+// by neither of them deleting it. It only ever counts against lagotto: no
+// legacy tag makes anything lagotto's (lagotto#329).
 //
 // One caveat: spawn's library stamped its legacy tags on everything it
 // created for any caller until spawn v0.186.0, so what lagotto created

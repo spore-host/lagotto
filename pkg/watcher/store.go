@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/spore-host/libs/tags"
 	"github.com/spore-host/libs/tags/dynamodbtags"
 
 	"github.com/spore-host/lagotto/pkg/managedtags"
@@ -125,7 +126,9 @@ func (s *Store) tableTags() map[string]string {
 // lagotto:managed=cli is never added here: the poller's AUTO_DELETE_TABLES
 // teardown deletes what carries it, and a watches or history table without it
 // is one a CloudFormation stack created. A scheduled-launches table without it
-// is not lagotto's (see DeleteTables) and is left untagged.
+// was not made by lagotto (no stack ever made one) and is left untagged, and
+// so is a table of spore.host's own service (spore-host:role=service:
+// managedtags.Converge never claims one, lagotto#329).
 func (s *Store) EnsureTableTags(ctx context.Context) ([]string, error) {
 	want := s.stamp.Infrastructure(s.region, managedtags.ComponentStore)
 	var tagged []string
@@ -1074,7 +1077,8 @@ type TableTeardown struct {
 	// Absent holds the tables that did not exist (nothing to do).
 	Absent []string
 	// Unmanaged holds tables that exist but were left in place because they
-	// lack the lagotto:managed=cli tag, so lagotto cannot show it owns them.
+	// are not lagotto's ([IsLagottoTable]): not tagged
+	// spore-host:managed-by=lagotto, or tagged spore-host:role=service.
 	Unmanaged []string
 }
 
@@ -1082,16 +1086,16 @@ type TableTeardown struct {
 // teardown` command (user opted in). Idempotent: already-absent tables are
 // reported in Absent, not as errors.
 //
-// The watches and history tables are deleted unconditionally, as they always
-// have been: before #59 a CloudFormation stack created them without the managed
-// tag, and `lagotto teardown` is how those are removed.
-//
-// The scheduled-launches table is deleted only when it carries the
-// lagotto:managed=cli tag. Every lagotto that has created it tagged it (it was
-// introduced in #49 with the tag, and no stack ever created it), so the gate
-// costs nothing for lagotto's own table and leaves an identically named table
-// someone else made alone. A tag that cannot be read is an error naming the
-// table, not a silent skip (#250).
+// A table is deleted only when it is lagotto's by its tags ([IsLagottoTable]:
+// tagged spore-host:managed-by=lagotto, and not spore-host:role=service);
+// one that only has lagotto's name is left in place and reported in
+// Unmanaged (lagotto#329). Every lagotto since #324 creates its tables with
+// the tag, and `lagotto setup` and `lagotto deploy` add it to the tables an
+// older lagotto made, a CloudFormation stack's included (EnsureTableTags).
+// Before, the watches and history tables were deleted by name alone, so a
+// table of that name someone else made, the infra account's live service
+// tables among them, was deleted too. A tag that cannot be read is an error
+// naming the table, not a silent skip (#250).
 func (s *Store) DeleteTables(ctx context.Context) (TableTeardown, error) {
 	var res TableTeardown
 	for _, name := range s.tableNames() {
@@ -1122,8 +1126,8 @@ const (
 )
 
 // DeleteTable deletes one of lagotto's tables (`lagotto teardown --plan`,
-// #325), with the rules DeleteTables applies to it: the scheduled-launches
-// table only when it carries the lagotto:managed=cli tag, and an absent table
+// #325), with the rules DeleteTables applies to it: only when it is lagotto's
+// by its tags ([IsLagottoTable], else TableUnmanaged), and an absent table
 // (or one already being deleted) is TableAbsent. A name that is not one of
 // this store's three tables is an error: it is not lagotto's to delete.
 func (s *Store) DeleteTable(ctx context.Context, name string) (TableOutcome, error) {
@@ -1136,19 +1140,17 @@ func (s *Store) DeleteTable(ctx context.Context, name string) (TableOutcome, err
 }
 
 func (s *Store) deleteTable(ctx context.Context, name string) (TableOutcome, error) {
-	if name == s.scheduledTable {
-		present, managed, err := s.tableOwnership(ctx, name)
-		if err != nil {
-			return "", err
-		}
-		if !present {
-			return TableAbsent, nil
-		}
-		if !managed {
-			return TableUnmanaged, nil
-		}
+	present, have, err := s.tableOwnership(ctx, name)
+	if err != nil {
+		return "", err
 	}
-	_, err := s.client.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: aws.String(name)})
+	if !present {
+		return TableAbsent, nil
+	}
+	if !IsLagottoTable(have) {
+		return TableUnmanaged, nil
+	}
+	_, err = s.client.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: aws.String(name)})
 	if err != nil {
 		var notFound *types.ResourceNotFoundException
 		if errors.As(err, &notFound) || tableBeingDeleted(err) {
@@ -1159,10 +1161,12 @@ func (s *Store) deleteTable(ctx context.Context, name string) (TableOutcome, err
 	return TableDeleted, nil
 }
 
-// DeleteManagedTables deletes only tables tagged as CLI-managed
-// (lagotto:managed=cli). CloudFormation-managed tables lack the tag and are left
-// untouched, so the lambda's automatic teardown never causes stack drift or
-// trips on missing control-plane IAM. Returns the names actually deleted.
+// DeleteManagedTables deletes only tables that are lagotto's ([IsLagottoTable])
+// and tagged as CLI-managed (lagotto:managed=cli). CloudFormation-managed
+// tables lack the second tag and are left untouched, so the lambda's
+// automatic teardown never causes stack drift or trips on missing
+// control-plane IAM; the first is what makes a table lagotto's at all
+// (lagotto#329). Returns the names actually deleted.
 func (s *Store) DeleteManagedTables(ctx context.Context) ([]string, error) {
 	var deleted []string
 	for _, name := range s.tableNames() {
@@ -1186,46 +1190,51 @@ func (s *Store) DeleteManagedTables(ctx context.Context) ([]string, error) {
 	return deleted, nil
 }
 
-// isManaged reports whether the named table carries the lagotto:managed=cli tag.
-// A missing table returns false (nothing to delete). Tags that cannot be read
-// also return false: the poller's automatic teardown must never delete
-// something it cannot confirm it owns.
+// isManaged reports whether the named table is lagotto's ([IsLagottoTable])
+// and carries the lagotto:managed=cli tag. A missing table returns false
+// (nothing to delete). Tags that cannot be read also return false: the
+// poller's automatic teardown must never delete something it cannot confirm
+// it owns.
 func (s *Store) isManaged(ctx context.Context, name string) (bool, error) {
-	_, managed, err := s.tableOwnership(ctx, name)
+	_, have, err := s.tableOwnership(ctx, name)
 	if errors.Is(err, errTagsUnreadable) {
 		return false, nil
 	}
-	return managed, err
+	return IsLagottoTable(have) && have[aws.ToString(managedTag.Key)] == aws.ToString(managedTag.Value), err
+}
+
+// IsLagottoTable reports whether a table's tags say it is lagotto's: tagged
+// spore-host:managed-by=lagotto, and not spore-host:role=service, which marks
+// spore.host's own live service (lagotto#329). Its name, one of lagotto's,
+// says nothing: the infra account's service tables have those names.
+func IsLagottoTable(t map[string]string) bool {
+	return tags.IsManagedBy(t, tags.ToolLagotto) && !tags.IsService(t)
 }
 
 // errTagsUnreadable marks a tableOwnership failure to list a table's tags.
 var errTagsUnreadable = errors.New("could not read the table's tags")
 
-// tableOwnership reports whether the named table exists and whether it carries
-// the lagotto:managed=cli tag. A missing table is (false, false, nil). A
-// ListTagsOfResource failure wraps errTagsUnreadable.
-func (s *Store) tableOwnership(ctx context.Context, name string) (present, managed bool, err error) {
+// tableOwnership reports whether the named table exists, and its tags. A
+// missing table is (false, nil, nil); one whose ARN DescribeTable did not
+// give has no tags to read. A ListTagsOfResource failure wraps
+// errTagsUnreadable.
+func (s *Store) tableOwnership(ctx context.Context, name string) (present bool, have map[string]string, err error) {
 	desc, err := s.client.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(name)})
 	if err != nil {
 		var notFound *types.ResourceNotFoundException
 		if errors.As(err, &notFound) {
-			return false, false, nil
+			return false, nil, nil
 		}
-		return false, false, fmt.Errorf("describe table %q: %w", name, err)
+		return false, nil, fmt.Errorf("describe table %q: %w", name, err)
 	}
 	if desc.Table == nil || desc.Table.TableArn == nil {
-		return true, false, nil
+		return true, nil, nil
 	}
-	tags, err := s.client.ListTagsOfResource(ctx, &dynamodb.ListTagsOfResourceInput{ResourceArn: desc.Table.TableArn})
+	have, err = s.allTableTags(ctx, desc.Table.TableArn)
 	if err != nil {
-		return true, false, fmt.Errorf("table %q: %w: %w", name, errTagsUnreadable, err)
+		return true, nil, fmt.Errorf("table %q: %w: %w", name, errTagsUnreadable, err)
 	}
-	for _, t := range tags.Tags {
-		if aws.ToString(t.Key) == aws.ToString(managedTag.Key) && aws.ToString(t.Value) == aws.ToString(managedTag.Value) {
-			return true, true, nil
-		}
-	}
-	return true, false, nil
+	return true, have, nil
 }
 
 // ensureTable creates one table if it does not already exist. Returns true if it
@@ -1255,10 +1264,11 @@ func (s *Store) ensureTable(ctx context.Context, name string, input *dynamodb.Cr
 	return true, nil
 }
 
-// managedTag marks a table as created/owned by the lagotto CLI (as opposed to
-// the CloudFormation stack). Auto-teardown only deletes tables carrying this
-// tag, so it never destroys CFN-managed tables (which would cause stack drift
-// and lacks the IAM the deployed lambda holds).
+// managedTag marks a table as created by the lagotto CLI (as opposed to the
+// CloudFormation stack). It is not ownership (spore-host:managed-by=lagotto
+// is, IsLagottoTable): auto-teardown deletes only tables carrying both, so it
+// never destroys CFN-managed tables (which would cause stack drift and lacks
+// the IAM the deployed lambda holds).
 var managedTag = types.Tag{Key: aws.String("lagotto:managed"), Value: aws.String("cli")}
 
 // watchesTableSchema returns the CreateTable input for the watches table:
