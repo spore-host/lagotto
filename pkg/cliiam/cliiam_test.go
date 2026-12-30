@@ -199,7 +199,7 @@ func TestNoPrivilegeEscalation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	forbidden := []string{"iam:Create", "iam:Put", "iam:Attach", "iam:Delete", "iam:Detach", "iam:Update", "iam:Tag",
+	forbidden := []string{"iam:Create", "iam:Put", "iam:Attach", "iam:Delete", "iam:Detach", "iam:Update", "iam:Tag", "iam:Untag",
 		"iam:Add", "ec2:Run", "ec2:Terminate", "ec2:CreateCapacityReservation", "lambda:Update", "lambda:Create",
 		"lambda:Invoke", "dynamodb:Delete", "sns:Publish", "sns:Create", "sns:Delete", "sns:Set"}
 	for _, g := range grants {

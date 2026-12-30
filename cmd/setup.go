@@ -80,8 +80,13 @@ deletes the policy.
 Everything setup creates is tagged spore-host:managed-by=lagotto (with
 spore-host:scope, :created, :schema, :component and :owner, your aws:userid),
 and the tables, roles, instance profiles and policy an older lagotto created
-without those tags gain them. An administrator's own role authorized with
---instance-role is never tagged.`,
+without those tags gain them. lagotto-instance-role, its profile and the
+profiles setup created for authorized roles, where tagged
+spore-host:managed-by=lagotto, also lose the spawn:managed, spawn:created-by,
+spawn:created-at and spawn:created tags spawn's library added before spawn
+v0.186.0 (this needs iam:UntagRole and iam:UntagInstanceProfile; without them
+setup warns and goes on). An administrator's own role authorized with
+--instance-role is never tagged or untagged.`,
 	RunE: runSetup,
 }
 
@@ -229,6 +234,11 @@ type instanceProfileSetup interface {
 	// instance profile with spawn's spored/SSM baseline on the role, creating
 	// the role too when it is absent.
 	EnsureInstanceProfile(ctx context.Context, roleName string) error
+	// RemoveSpawnTags removes spawn's legacy tags from the role and profile
+	// EnsureInstanceProfile ensured, where they are lagotto's
+	// (runtimeiam.RemoveSpawnLegacyTags, lagotto#409). Best-effort: its error
+	// is a warning.
+	RemoveSpawnTags(ctx context.Context, roleName string) error
 	// DeleteManagedProfile deletes the role's instance profile if setup
 	// created it (runtimeiam.DeleteManagedInstanceProfile).
 	DeleteManagedProfile(ctx context.Context, roleName string) (bool, error)
@@ -289,6 +299,15 @@ func (p spawnProfileSetup) EnsureInstanceProfile(ctx context.Context, roleName s
 		return err
 	}
 	return runtimeiam.EnsureInstanceRoleTags(ctx, client, roleName, setupStamp)
+}
+
+// RemoveSpawnTags removes spawn:managed, spawn:created-by, spawn:created-at
+// and spawn:created, which spawn's library added before spawn v0.186.0, from
+// lagotto's own role and profile, and from the profile setup created for an
+// administrator's role, each when it is tagged spore-host:managed-by=lagotto
+// (lagotto#409). An administrator's role is never touched.
+func (p spawnProfileSetup) RemoveSpawnTags(ctx context.Context, roleName string) error {
+	return runtimeiam.RemoveSpawnLegacyTags(ctx, iam.NewFromConfig(p.cfg), roleName)
 }
 
 func (p spawnProfileSetup) DeleteManagedProfile(ctx context.Context, roleName string) (bool, error) {
@@ -449,11 +468,13 @@ func applySetupRoles(ctx context.Context, iamClient runtimeiam.IAMAPI, profiles 
 	if err := profiles.EnsureInstanceProfile(ctx, runtimeiam.InstanceRoleName); err != nil {
 		return fmt.Errorf("ensure instance role %s: %w", runtimeiam.InstanceRoleName, err)
 	}
+	warnSpawnTags(ctx, profiles, runtimeiam.InstanceRoleName, out)
 	_, _ = fmt.Fprintf(out, "Ensured instance role and profile %s (spawn's spored/SSM baseline only).\n", runtimeiam.InstanceRoleName)
 	for _, name := range roles {
 		if err := profiles.EnsureInstanceProfile(ctx, name); err != nil {
 			return fmt.Errorf("ensure instance profile for %s: %w", name, err)
 		}
+		warnSpawnTags(ctx, profiles, name, out)
 	}
 	for _, name := range setupRevokeRoles {
 		name = strings.TrimSpace(name)
@@ -482,6 +503,15 @@ func applySetupRoles(ctx context.Context, iamClient runtimeiam.IAMAPI, profiles 
 		_, _ = fmt.Fprintf(out, "Authorized SageMaker execution role(s): %s\n", strings.Join(smRoles, ", "))
 	}
 	return nil
+}
+
+// warnSpawnTags runs profiles.RemoveSpawnTags for roleName and prints its
+// error as a warning (lagotto#409): the role and profile work with spawn's
+// legacy tags on them, so setup goes on.
+func warnSpawnTags(ctx context.Context, profiles instanceProfileSetup, roleName string, out io.Writer) {
+	if err := profiles.RemoveSpawnTags(ctx, roleName); err != nil {
+		_, _ = fmt.Fprintf(out, "warning: %v\n", err)
+	}
 }
 
 // resolveAuthorizedSageMakerRoles is resolveAuthorizedInstanceRoles for the

@@ -148,13 +148,20 @@ func (f *setupIAM) PutRolePolicy(_ context.Context, in *iam.PutRolePolicyInput, 
 // fakeProfiles records the instance profiles setup provisions and deletes.
 type fakeProfiles struct {
 	ensured, deleted []string
+	stripped         []string // RemoveSpawnTags, by role
 	err              error
+	stripErr         error            // RemoveSpawnTags's answer
 	delErr           map[string]error // DeleteManagedProfile's answer, by role
 }
 
 func (f *fakeProfiles) EnsureInstanceProfile(_ context.Context, role string) error {
 	f.ensured = append(f.ensured, role)
 	return f.err
+}
+
+func (f *fakeProfiles) RemoveSpawnTags(_ context.Context, role string) error {
+	f.stripped = append(f.stripped, role)
+	return f.stripErr
 }
 
 func (f *fakeProfiles) DeleteManagedProfile(_ context.Context, role string) (bool, error) {
