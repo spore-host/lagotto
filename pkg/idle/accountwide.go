@@ -946,13 +946,15 @@ func pollerIdle(lc *lifecycle.Client, fn *inventory.Item, c regionCheck, now tim
 // unremovable reports whether the function arn, per live, is one lagotto
 // never deletes (not its own, permanent, or a stack's), and why. One the
 // delete guard refuses only because it is in use (an active region's
-// poller, libs#99) is not: it goes once its region is idle.
+// poller, libs#99) is not: it goes once its region is idle. Nor is one whose
+// tags could not be read (lagotto#417): it is not known to be another's, and
+// its region's incomplete read blocks already.
 func unremovable(live *fp.Report, arn string) (string, bool) {
 	for _, r := range live.Resources {
 		if r.ARN != arn {
 			continue
 		}
-		if !r.Deletable && !inventory.InUse(r) {
+		if !r.Deletable && !inventory.InUse(r) && !inventory.TagsUnread(r) {
 			return r.Reason, true
 		}
 		return "", false

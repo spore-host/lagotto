@@ -18,6 +18,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose tags changed after the plan is new. lagotto's own
   `managedtags.ForeignOwner` is unchanged (#419).
 
+### Fixed
+
+- **A caller without `lambda:ListTags` read lagotto's poller as untagged**
+  (#417, part of spore-host/spore-host#752). `lambda:GetFunction` returns a
+  function's tags only to a caller also allowed `lambda:ListTags`; without
+  it the call still succeeds, with no tags, and lagotto took that for a
+  poller with none. The poller's tags are now unread, not absent:
+  - **`lagotto footprint`, `teardown --plan` and the last mile** list the
+    poller as not deletable, with a reason saying its tags could not be read
+    and that `lambda:ListTags` reads them, and its region as not read in
+    full, so nothing there is removed on that read. Before, lagotto's own
+    poller read as foreign: it was reported and never deleted, and the
+    account-wide teardown said to remove or tag it by hand.
+  - **`lagotto deploy --teardown`** refuses, as it does for any resource it
+    deletes whose tags it cannot read, instead of not seeing a
+    CloudFormation stack the function's tags name. `lagotto teardown`, which
+    deletes only the tables, goes ahead as before when no table names a
+    stack.
+  - **`watch`, `ack`, `extend` and `status`** no longer warn that the poller
+    is too old or untagged when they could not read its tags. Every `lagotto
+    watch` by such a caller printed the owner-scoped-keys warning, and asked
+    for a redeploy. They stay quiet, as when they cannot read the poller.
+  - **`lagotto doctor`** reports the poller's version as unread, with why,
+    instead of "UNKNOWN (no Version tag)" and a redeploy.
+  - **New permission:** `lambda:ListTags`, on the poller function, for every
+    command that calls `lambda:GetFunction` (`ack`, `doctor`, `extend`,
+    `footprint`, `launch`, `status`, `teardown`, `watch` and the last mile;
+    `deploy` already had it). `lagotto-cli-user` grants it, on the poller
+    function only. **Re-run `lagotto setup`** to update the policy; until
+    then the poller-version checks stay quiet for its users.
+
 ## [0.84.0] - 2026-12-29
 
 ### Changed

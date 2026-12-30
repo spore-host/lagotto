@@ -35,6 +35,12 @@
 // lagotto uses, and because what it depends on is kept while it stays: the
 // delete guard refuses it, and a teardown then deletes nothing it depends on.
 //
+// A resource whose tags could not be read is not judged by them (lagotto#417):
+// the poller function, which GetFunction returns without its tags to a caller
+// not allowed lambda:ListTags. It is listed, never deletable, with a reason
+// saying its tags could not be read (TagsUnreadReason), and its region's read
+// is incomplete, so the region is active.
+//
 // A resource tagged spore-host:role=service belongs to spore.host's own live
 // service (the infra account's service tables have lagotto's table names)
 // and is never lagotto's, whatever else it carries. It is not listed, unless
@@ -203,6 +209,12 @@ type Item struct {
 	// IdleGrace is set on the poller function only: its LAGOTTO_IDLE_GRACE,
 	// "" when unset (lagotto#340 judges another region's idleness by it).
 	IdleGrace string
+	// TagsErr is set when the resource is there but its tags could not be
+	// read, so Tags says nothing (the poller function, which GetFunction
+	// returns without its tags to a caller not allowed lambda:ListTags,
+	// lagotto#417). Gather counts it a failed read, so its region is active,
+	// and Classify lists it, never deletable (TagsUnreadReason).
+	TagsErr error
 }
 
 // Table is one of lagotto's tables that exists.
@@ -508,7 +520,11 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 	}
 
 	var regional, logGroups []fp.Resource
+	tagsUnread := map[string]error{} // ARN -> why its tags are unread (Item.TagsErr)
 	add := func(dst *[]fp.Resource, region, typ string, it Item, own fp.Ownership, c fp.Class, deps ...string) {
+		if it.TagsErr != nil {
+			tagsUnread[it.ARN] = it.TagsErr
+		}
 		*dst = append(*dst, fp.Resource{
 			ARN: it.ARN, Type: typ, Region: region, Scope: it.Tags[tags.Scope], Name: it.Name,
 			Ownership: own, Class: class(it.Tags, c), DependsOn: compact(deps), Tags: it.Tags,
@@ -687,6 +703,11 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 		// good. A read that found the stack gone releases them.
 		r.StackReleased = stackReleased(r.Tags, stacks[r.Region])
 		r.Deletable, r.Reason = fp.Deletable(*r, Tool, patterns)
+		if err, ok := tagsUnread[r.ARN]; ok {
+			// Its tags are unread, not absent (lagotto#417): what the guard
+			// said of them (not tagged, so foreign) is not known.
+			r.Deletable, r.Reason = false, TagsUnreadReason(err)
+		}
 		if r.Region == Global {
 			if owner := deploy.OwningStack([]map[string]string{r.Tags}, f.Account.Stacks); owner.Owned() {
 				r.Deletable, r.Reason = false, StackOwnedReason(owner.Name)
@@ -808,6 +829,23 @@ func IsStackKept(r fp.Resource) bool {
 	why := r.Reason
 	return strings.HasPrefix(why, stackOwnedPrefix) && (strings.HasSuffix(why, stackOwnedSuffix) || strings.HasSuffix(why, guardStackSuffix)) ||
 		(strings.HasPrefix(why, stackRegionPrefix) || strings.HasPrefix(why, stackRolesPrefix)) && strings.HasSuffix(why, stackThenTeardown)
+}
+
+// tagsUnreadPrefix begins TagsUnreadReason.
+const tagsUnreadPrefix = "its tags could not be read, so it is not known to be lagotto's: "
+
+// TagsUnreadReason is why a resource whose tags could not be read
+// (Item.TagsErr) is not deletable (lagotto#417): whether it is lagotto's,
+// and whether a stack owns it, is not known. err says why, and what is
+// needed to read them: the poller function's, lambda:ListTags
+// (deploy.FunctionTagsNeedListTags).
+func TagsUnreadReason(err error) string { return tagsUnreadPrefix + err.Error() }
+
+// TagsUnread reports whether r is kept because its tags could not be read
+// (TagsUnreadReason). Its region's read is incomplete too, which blocks what
+// would act on it; it is not known to be another's, or lagotto's.
+func TagsUnread(r fp.Resource) bool {
+	return !r.Deletable && strings.HasPrefix(r.Reason, tagsUnreadPrefix)
 }
 
 func roleARNs(partition, acct string, names []string) []string {

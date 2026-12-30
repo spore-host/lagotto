@@ -391,6 +391,29 @@ func TestEvaluate_PollerVersion(t *testing.T) {
 	}
 }
 
+// TestEvaluate_PollerVersionTagsUnread (lagotto#417): a poller whose tags
+// GetFunction did not return (no lambda:ListTags) is not an untagged one. The
+// version is reported unread, with why, and a redeploy is not the fix.
+func TestEvaluate_PollerVersionTagsUnread(t *testing.T) {
+	st := healthyState(t)
+	st.Poller.Version = ""
+	st.Poller.TagsErr = errors.New(deploy.FunctionTagsNeedListTags + ": AccessDeniedException")
+	r := Evaluate(st)
+	c := find(t, r, CheckPollerVersion)
+	if c.Status != StatusWarn || !strings.Contains(c.Summary, "could not be read") || strings.Contains(c.Summary, "UNKNOWN") {
+		t.Errorf("%s: %q, want WARN, the version unread", c.Status, c.Summary)
+	}
+	if detail := strings.Join(c.Detail, "\n"); !strings.Contains(detail, "lambda:ListTags") {
+		t.Errorf("detail %q does not name lambda:ListTags", detail)
+	}
+	if fix := strings.Join(c.Fix, "\n"); strings.Contains(fix, "lagotto deploy") || !strings.Contains(fix, "lambda:ListTags") {
+		t.Errorf("fix %q: want lambda:ListTags granted, not a redeploy", fix)
+	}
+	if r.Failed() {
+		t.Error("an unread version failed the report")
+	}
+}
+
 // TestEvaluate_PollerVersionOlderNamesTheDeployCommand: the remediation must carry
 // THIS CLI's version, so it's copy-pasteable.
 func TestEvaluate_PollerVersionOlderNamesTheDeployCommand(t *testing.T) {

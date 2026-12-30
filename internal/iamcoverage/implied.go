@@ -7,7 +7,9 @@ import (
 
 // An operation that can carry a role or tags is also authorized as a second
 // action: RunInstances with an instance profile needs iam:PassRole, and with
-// TagSpecifications needs ec2:CreateTags.
+// TagSpecifications needs ec2:CreateTags. One operation answers in full only
+// with a second action: lambda:GetFunction returns the function's tags only
+// with lambda:ListTags.
 //
 // This is spawn's rule table (spawn internal/iamcoverage/implied.go, #1377 and
 // #1397), where each rule cites the Service Authorization Reference entry and
@@ -91,6 +93,14 @@ var impliedRules = concatRules(
 		// on schedule/lagotto-teardown* as well it answers not found (seen
 		// live in the dev account, libs#79). Name is the group's.
 		{Op: "scheduler:DeleteScheduleGroup", Field: "Name", Actions: []string{"scheduler:DeleteSchedule"}},
+		// GetFunction returns the function's tags only to a caller also
+		// allowed lambda:ListTags (Lambda API reference, GetFunction
+		// response, Tags: "Lambda returns tag data only if you have explicit
+		// allow permissions for lambda:ListTags"). Without it the call
+		// succeeds, with no tags and a TagsError (lagotto#417). The response
+		// side, not the request's, so the rule applies to every GetFunction;
+		// FunctionName is always set.
+		{Op: "lambda:GetFunction", Field: "FunctionName", Actions: []string{"lambda:ListTags"}},
 	},
 )
 

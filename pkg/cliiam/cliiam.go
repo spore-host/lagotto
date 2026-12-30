@@ -361,9 +361,14 @@ func statements(partition, accountID string, configBuckets []string) []statement
 		{Sid: "SimulateCaller", Action: []string{"iam:SimulatePrincipalPolicy"},
 			Resource: []string{iamARN("user/*"), iamARN("role/*")}, noSimulate: true},
 
-		// watch, launch, ack, extend and status compare the poller's version with
-		// the CLI's (reminder poller check); doctor inspects it.
-		{Sid: "ReadPoller", Action: []string{"lambda:GetFunction"},
+		// watch, ack, extend and status read the poller's Version tag (the
+		// reminder, group and owner-key poller checks), launch checks it is
+		// deployed, and doctor inspects it. GetFunction returns the tags only
+		// with lambda:ListTags as well (lagotto#417): without it those checks
+		// cannot tell the poller's version, so they stay quiet even when it is
+		// too old for the watch, and doctor reports it unread. On the poller
+		// function only; its tags are all ListTags reveals.
+		{Sid: "ReadPoller", Action: []string{"lambda:GetFunction", "lambda:ListTags"},
 			Resource: regional("lambda", "function:"+pollerFunctionName)},
 
 		// --notify email: watch/update/ack/extend subscribe the address to the

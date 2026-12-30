@@ -19,7 +19,8 @@ import (
 // The version is read the way CheckReminderPoller reads it (the Version tag
 // `lagotto deploy` stamps on the poller Lambda), and the check is as quiet
 // when it cannot say: no poller in this region, a dev build, or no
-// lambda:GetFunction permission. An untagged poller IS warned about.
+// lambda:GetFunction or lambda:ListTags permission (its tags unread,
+// lagotto#417). An untagged poller IS warned about.
 
 // CheckGroupPoller returns the warning for w, or "" when there is nothing to
 // warn about (or no way to know). It inspects the poller only when w is an
@@ -36,7 +37,7 @@ func CheckGroupPoller(ctx context.Context, p PollerInspector, region string, w *
 // GroupPollerWarning returns the warning for w given the inspected poller, or
 // "" (see CheckGroupPoller). The text is one line, starting "Warning: ".
 func GroupPollerWarning(info deploy.PollerInfo, inspectErr error, region string, w *watcher.Watch) string {
-	if !needsGroupPoller(w) || inspectErr != nil || !info.Exists {
+	if !needsGroupPoller(w) || !pollerVersionKnown(info, inspectErr) {
 		return ""
 	}
 	minVer := watcher.MinGroupPollerVersion

@@ -357,7 +357,9 @@ func (r *awsRegion) Poller(ctx context.Context) (*Item, string, error) {
 	if arn == "" {
 		arn = r.arn("lambda", "function:"+deploy.PollerFunctionName)
 	}
-	return &Item{ARN: arn, Name: deploy.PollerFunctionName, Tags: info.Tags, IdleGrace: info.IdleGrace}, info.RoleARN, nil
+	// A function GetFunction returned without its tags is there: it is
+	// listed, with why its tags are unread (lagotto#417).
+	return &Item{ARN: arn, Name: deploy.PollerFunctionName, Tags: info.Tags, IdleGrace: info.IdleGrace, TagsErr: info.TagsErr}, info.RoleARN, nil
 }
 
 func (r *awsRegion) Topic(ctx context.Context) (*Item, error) {

@@ -16,6 +16,9 @@ var _ PollerInspector = (*deploy.Deployer)(nil)
 
 var reminderDeadline = time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 
+// errTagsUnread is PollerInfo.TagsErr for a caller without lambda:ListTags.
+var errTagsUnread = errors.New(deploy.FunctionTagsNeedListTags + ": AccessDeniedException")
+
 func untilLandedWatch() *watcher.Watch {
 	return &watcher.Watch{WatchID: "w-ul", Status: watcher.StatusActive, UntilLanded: true, ExpiresAt: reminderDeadline}
 }
@@ -38,6 +41,8 @@ func TestReminderPollerWarning(t *testing.T) {
 			[]string{"in us-east-1 is v0.67.0, older than v" + watcher.MinReminderPollerVersion, "pauses at 2026-11-27T12:00:00Z", "'lagotto ack w-ul'", "lagotto deploy"}},
 		{"v-prefixed older poller", ul, deploy.PollerInfo{Exists: true, Version: "v0.66.0"}, nil, []string{"is v0.66.0,"}},
 		{"untagged poller", ul, deploy.PollerInfo{Exists: true}, nil, []string{"has no Version tag", "may predate v" + watcher.MinReminderPollerVersion}},
+		// Without lambda:ListTags the tags are unread, not absent (lagotto#417).
+		{"tags unread (no lambda:ListTags)", ul, deploy.PollerInfo{Exists: true, TagsErr: errTagsUnread}, nil, nil},
 		{"the minimum itself", ul, deploy.PollerInfo{Exists: true, Version: watcher.MinReminderPollerVersion}, nil, nil},
 		{"newer poller", ul, deploy.PollerInfo{Exists: true, Version: "9.0.0"}, nil, nil},
 		{"dev-build poller: cannot tell", ul, deploy.PollerInfo{Exists: true, Version: "dev"}, nil, nil},

@@ -168,6 +168,12 @@ func TestApplyImplied(t *testing.T) {
 		[]string{"scheduler:DeleteScheduleGroup", "scheduler:DeleteSchedule"}) {
 		t.Errorf("DeleteScheduleGroup implied = %v", got.actions)
 	}
+	// GetFunction returns the function's tags only with lambda:ListTags
+	// (lagotto#417).
+	if got := applyImplied(foundOp{key: "lambda:GetFunction", actions: []string{"lambda:GetFunction"}}); !reflect.DeepEqual(got.actions,
+		[]string{"lambda:GetFunction", "lambda:ListTags"}) {
+		t.Errorf("GetFunction implied = %v", got.actions)
+	}
 
 	// A rule naming a field the input type lacks is an error, not a skip.
 	in := types.NewPointer(types.NewNamed(types.NewTypeName(0, nil, "RunInstancesInput", nil),

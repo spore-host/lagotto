@@ -148,7 +148,8 @@ type RegionStackRead struct {
 // in d's region (OwningStack): the tags of the poller function, its topic and
 // log group, the artifact bucket and the tables named, then each stack they
 // name, one DescribeStacks each. A resource that is not there is skipped. One
-// whose tags cannot be read is in Unread, and the rest are still judged, so
+// whose tags cannot be read is in Unread (the function too when GetFunction
+// answers without its tags), and the rest are still judged, so
 // a read the caller does not need (a throttle, or a permission it lacks)
 // does not stop it. accountID "" leaves the topic, log group and bucket
 // unread, with ErrAccountUnknown. d's partition (SetPartition) names their
@@ -165,7 +166,12 @@ func (d *Deployer) RegionStack(ctx context.Context, region, accountID string, ta
 			tags = append(tags, t)
 		}
 	}
+	// GetFunction can answer without the function's tags (TagsErr, no
+	// lambda:ListTags): they are unread, not absent (lagotto#417).
 	info, err := d.InspectPoller(ctx)
+	if err == nil {
+		err = info.TagsErr
+	}
 	add(FunctionResource, info.Tags, err)
 	if accountID == "" {
 		add(TopicResource, nil, ErrAccountUnknown)

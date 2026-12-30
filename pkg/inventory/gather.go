@@ -392,6 +392,11 @@ func gatherRegion(ctx context.Context, rs RegionSource, region string, o Options
 		r.ActiveWatches, r.ArmedLaunches, r.RecordedSchedules = act.ActiveWatches, act.ArmedLaunches, act.Recorded
 	}
 	fail("the poller "+deploy.PollerFunctionName, fnErr)
+	if r.Function != nil {
+		// Found, but its tags unread (lagotto#417): as for a topic whose
+		// tags cannot be read, the region's read is incomplete.
+		fail("the tags of the poller "+deploy.PollerFunctionName, r.Function.TagsErr)
+	}
 	fail("the topic "+deploy.AlertsTopicName, topicErr)
 	fail("the log group "+deploy.PollerLogGroupName, logErr)
 	fail("the schedule groups", groupsErr)
