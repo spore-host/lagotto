@@ -392,17 +392,19 @@ func TestSubstrate_Teardown_RemovesAllThreeAndIsRepeatable(t *testing.T) {
 	d := substrateDeployer(t)
 	ctx := context.Background()
 
-	res, err := d.Deploy(ctx, substrateDeployOptions())
+	dep, err := d.Deploy(ctx, substrateDeployOptions())
 	if err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 
-	deleted, err := d.Teardown(ctx, "us-east-1", "123456789012")
+	// Everything Deploy made is tagged lagotto's, so all of it goes
+	// (lagotto#412).
+	res, err := d.Teardown(ctx, "us-east-1", "123456789012")
 	if err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
-	if len(deleted) != 5 {
-		t.Errorf("Teardown deleted %v, want all five resources", deleted)
+	if len(res.Deleted) != 5 || len(res.Left) != 0 {
+		t.Errorf("Teardown deleted %v and left %v, want all five resources deleted", res.Deleted, res.Left)
 	}
 
 	if _, err := d.pollerLogRetention(ctx, "us-east-1"); err == nil {
@@ -415,7 +417,7 @@ func TestSubstrate_Teardown_RemovesAllThreeAndIsRepeatable(t *testing.T) {
 		t.Error("the poller schedule is still there after Teardown")
 	}
 	if _, err := d.sns.GetTopicAttributes(ctx, &sns.GetTopicAttributesInput{
-		TopicArn: aws.String(res.Outputs["CapacityAlertsTopicArn"]),
+		TopicArn: aws.String(dep.Outputs["CapacityAlertsTopicArn"]),
 	}); err == nil {
 		t.Error("the alerts topic is still there after Teardown")
 	}
@@ -424,8 +426,8 @@ func TestSubstrate_Teardown_RemovesAllThreeAndIsRepeatable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Teardown: %v", err)
 	}
-	if len(again) != 0 {
-		t.Errorf("second Teardown reported deleting %v; there was nothing left to delete", again)
+	if len(again.Deleted)+len(again.Left) != 0 {
+		t.Errorf("second Teardown reported %+v; there was nothing left to delete", again)
 	}
 }
 
@@ -610,31 +612,16 @@ func TestDeploy_RequiresAccountAndRegion(t *testing.T) {
 
 // TestTeardown_DeletesInTheRightOrder: schedule → function → log group → topic
 // → schedule group, so nothing can fire into a half-deleted poller, and Lambda cannot recreate the
-// log group after it is gone (#305).
+// log group after it is gone (#305). Each is tagged lagotto's (lagotto#412).
 func TestTeardown_DeletesInTheRightOrder(t *testing.T) {
 	log := &callLog{}
-	l := &fakeLambda{log: log, getOut: &lambda.GetFunctionOutput{
-		Configuration: &lambdatypes.FunctionConfiguration{
-			FunctionArn: aws.String(PollerFunctionARN("us-east-1", "123456789012")),
-			State:       lambdatypes.StateActive,
-		},
-	}}
-	sn := &fakeSNS{log: log, arn: AlertsTopicARN("us-east-1", "123456789012"),
-		attributes: map[string]string{"DisplayName": "Lagotto Capacity Alerts"}}
-	sc := &fakeScheduler{log: log, groupExists: true, schedules: map[string]*scheduler.GetScheduleOutput{
-		"lagotto": {Name: aws.String(PollerScheduleName)},
-		"default": {Name: aws.String(PollerScheduleName)}, // an interrupted #324 move
-	}}
-	d, _ := testDeployer(l, sn, sc)
-	d.logs = &fakeLogs{log: log, exists: true}
+	d, _ := ownedPoller(log)
 
-	deleted, err := d.Teardown(context.Background(), "us-east-1", "123456789012")
+	res, err := d.Teardown(context.Background(), "us-east-1", "123456789012")
 	if err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
-	// Both copies of the schedule first, the schedule group (#324), empty by
-	// then, last.
-	want := []string{"DeleteSchedule lagotto", "DeleteSchedule default", "DeleteFunction", "DeleteLogGroup", "DeleteTopic", "DeleteScheduleGroup"}
+	want := []string{"DeleteSchedule lagotto", "DeleteFunction", "DeleteLogGroup", "DeleteTopic", "DeleteScheduleGroup"}
 	if len(log.calls) != len(want) {
 		t.Fatalf("delete calls = %v, want %v", log.calls, want)
 	}
@@ -643,8 +630,8 @@ func TestTeardown_DeletesInTheRightOrder(t *testing.T) {
 			t.Errorf("delete call %d = %s, want %s (order: %v, want %v)", i, log.calls[i], w, log.calls, want)
 		}
 	}
-	if len(deleted) != 6 {
-		t.Errorf("Teardown reported %v, want both schedules, the function, log group, topic and schedule group", deleted)
+	if len(res.Deleted) != 5 || len(res.Left) != 0 {
+		t.Errorf("Teardown reported %+v, want the schedule, function, log group, topic and schedule group deleted", res)
 	}
 }
 
@@ -658,12 +645,12 @@ func TestTeardown_AbsentEverythingIsSuccess(t *testing.T) {
 	sc := &fakeScheduler{log: log, getErr: &schedulertypes.ResourceNotFoundException{Message: aws.String("Schedule not found")}}
 	d, _ := testDeployer(l, sn, sc)
 
-	deleted, err := d.Teardown(context.Background(), "us-east-1", "123456789012")
+	res, err := d.Teardown(context.Background(), "us-east-1", "123456789012")
 	if err != nil {
 		t.Fatalf("Teardown with nothing deployed: %v", err)
 	}
-	if len(deleted) != 0 {
-		t.Errorf("Teardown reported deleting %v, but nothing existed", deleted)
+	if len(res.Deleted)+len(res.Left) != 0 {
+		t.Errorf("Teardown reported %+v, but nothing existed", res)
 	}
 	if len(log.calls) != 0 {
 		t.Errorf("Teardown issued delete calls %v for resources that don't exist", log.calls)

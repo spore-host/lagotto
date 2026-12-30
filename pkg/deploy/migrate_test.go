@@ -107,6 +107,9 @@ func (w *world) DeleteFunction(context.Context, *lambda.DeleteFunctionInput, ...
 func (w *world) TagResource(context.Context, *lambda.TagResourceInput, ...func(*lambda.Options)) (*lambda.TagResourceOutput, error) {
 	return nil, errors.New("unexpected TagResource")
 }
+func (w *world) ListTags(context.Context, *lambda.ListTagsInput, ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	return nil, errors.New("unexpected ListTags")
+}
 
 type worldSched struct{ *world }
 

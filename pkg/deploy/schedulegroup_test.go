@@ -230,15 +230,15 @@ func TestEnsureScheduleGroup(t *testing.T) {
 // Teardown deletes the group only when it is empty: a pending per-launch
 // schedule (retained by deploy --teardown) keeps it.
 func TestTeardown_KeepsANonEmptyScheduleGroup(t *testing.T) {
-	sc := &fakeScheduler{groupExists: true, listByGroup: map[string][][]string{"lagotto": {{"lagotto-launch-sl-1"}}},
+	sc := &fakeScheduler{groupExists: true, groupTags: lagottoTags(), listByGroup: map[string][][]string{"lagotto": {{"lagotto-launch-sl-1"}}},
 		schedules: map[string]*scheduler.GetScheduleOutput{}}
 	d, _ := testDeployer(&fakeLambda{getErr: notFoundLambda()}, &fakeSNS{getErr: notFoundSNS()}, sc)
-	deleted, err := d.Teardown(context.Background(), testRegion, testAccount)
+	res, err := d.Teardown(context.Background(), testRegion, testAccount)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sc.groupDeletes != 0 || len(deleted) != 0 {
-		t.Errorf("deleted %v (group deletes %d) with a schedule still in the group", deleted, sc.groupDeletes)
+	if sc.groupDeletes != 0 || len(res.Deleted)+len(res.Left) != 0 {
+		t.Errorf("reported %+v (group deletes %d) with a schedule still in the group", res, sc.groupDeletes)
 	}
 }
 

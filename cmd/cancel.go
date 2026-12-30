@@ -43,6 +43,13 @@ rate until its 30-minute window ends, so release it as soon as you know you
 won't launch into it. The watch keeps its matched status. Releasing a
 reservation that already expired or was already released is not an error.
 
+cancel releases a reservation only when its tags say a hold of lagotto's
+made it: spore-host:managed-by=lagotto (and not spore-host:role=service) and
+lagotto:managed=true, which every hold carries (lagotto#412). One that does
+not is left in place, never released, and cancel says why and how to release
+it yourself; so is one whose tags cannot be read (ec2:DescribeCapacityReservations).
+For a fired hold that is an error; an active watch is cancelled all the same.
+
 A scheduled launch: the launch is marked cancelled, then its EventBridge
 schedule and any boundary-retry schedules (-r<n>) are deleted. A schedule that
 is already gone is not an error. A one-shot launch that already fired is
@@ -119,8 +126,10 @@ func runCancel(cmd *cobra.Command, args []string) error {
 }
 
 // reservationReleaser is the Holder method cancel needs; a fake in tests.
+// ReleaseOwned releases a reservation only when its tags say a hold of
+// lagotto's made it (lagotto#412).
 type reservationReleaser interface {
-	Release(ctx context.Context, region, reservationID string) (watcher.ReleaseOutcome, error)
+	ReleaseOwned(ctx context.Context, region, reservationID string) (watcher.ReleaseOutcome, error)
 }
 
 // heldReservation returns the reservation a watch holds, or "": the one still
@@ -159,6 +168,12 @@ func heldReservationWhere(w *watcher.Watch) (region, az string) {
 //     is the whole point here, so a failure is an error, but an already-ended
 //     reservation is success (Release is idempotent).
 //   - anything else: refuse, as before.
+//
+// Either way the reservation is released only when its tags say a hold of
+// lagotto's made it, spore-host:managed-by=lagotto and lagotto:managed=true
+// (Holder.ReleaseOwned, lagotto#412); one that does not is left, with how to
+// release it by hand: an error for a fired hold, a note for an active watch,
+// which is cancelled all the same.
 func cancelWatch(ctx context.Context, out, errOut io.Writer, w *watcher.Watch, rel reservationReleaser,
 	setStatus func(context.Context, string, watcher.WatchStatus) error, confirm func(string) bool) error {
 	resID := heldReservation(w)
@@ -174,10 +189,13 @@ func cancelWatch(ctx context.Context, out, errOut io.Writer, w *watcher.Watch, r
 		// here must not block cancelling the watch.
 		if resID != "" {
 			region, az := heldReservationWhere(w)
-			outcome, rerr := rel.Release(ctx, region, resID)
-			if rerr != nil {
+			outcome, rerr := rel.ReleaseOwned(ctx, region, resID)
+			switch {
+			case errors.Is(rerr, watcher.ErrNotLagottos):
+				_, _ = fmt.Fprintf(errOut, "Note: %v\n", rerr)
+			case rerr != nil:
 				_, _ = fmt.Fprintf(errOut, "Note: could not release capacity reservation %s: %v\n", resID, rerr)
-			} else {
+			default:
 				reportRelease(out, resID, az, outcome)
 			}
 		}
@@ -200,8 +218,11 @@ func cancelWatch(ctx context.Context, out, errOut io.Writer, w *watcher.Watch, r
 			_, _ = fmt.Fprintln(out, "Aborted.")
 			return nil
 		}
-		outcome, err := rel.Release(ctx, m.Region, resID)
+		outcome, err := rel.ReleaseOwned(ctx, m.Region, resID)
 		if err != nil {
+			if errors.Is(err, watcher.ErrNotLagottos) {
+				return fmt.Errorf("%w\nWatch %s stays matched", err, watcher.ShortID(w.WatchID))
+			}
 			if errors.Is(err, watcher.ErrReleaseNotPermitted) {
 				return fmt.Errorf("%w\nYour AWS credentials need ec2:CancelCapacityReservation in %s to release it early. "+
 					"Otherwise it expires on its own 30 minutes after it was created (matched at %s)",

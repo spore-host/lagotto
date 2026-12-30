@@ -56,6 +56,11 @@ type fakeLambda struct {
 	getCalls    int
 	deleteErr   error
 	log         *callLog
+
+	// tags are what ListTags answers (lagotto#412), or getOut's when nil;
+	// listTagsErr fails it.
+	tags        map[string]string
+	listTagsErr error
 }
 
 type getResult struct {
@@ -120,6 +125,17 @@ func (f *fakeLambda) DeleteFunction(_ context.Context, _ *lambda.DeleteFunctionI
 	return &lambda.DeleteFunctionOutput{}, nil
 }
 
+func (f *fakeLambda) ListTags(_ context.Context, _ *lambda.ListTagsInput, _ ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	if f.listTagsErr != nil {
+		return nil, f.listTagsErr
+	}
+	t := f.tags
+	if t == nil && f.getOut != nil {
+		t = f.getOut.Tags
+	}
+	return &lambda.ListTagsOutput{Tags: t}, nil
+}
+
 func (f *fakeLambda) TagResource(_ context.Context, in *lambda.TagResourceInput, _ ...func(*lambda.Options)) (*lambda.TagResourceOutput, error) {
 	f.tagCalls = append(f.tagCalls, in)
 	return &lambda.TagResourceOutput{}, nil
@@ -141,10 +157,11 @@ type fakeSNS struct {
 	deleteCalls int
 	getCalls    int
 
-	createErr error
-	getErr    error
-	deleteErr error
-	log       *callLog
+	createErr   error
+	getErr      error
+	deleteErr   error
+	listTagsErr error
+	log         *callLog
 }
 
 func (f *fakeSNS) CreateTopic(_ context.Context, in *sns.CreateTopicInput, _ ...func(*sns.Options)) (*sns.CreateTopicOutput, error) {
@@ -163,6 +180,9 @@ func (f *fakeSNS) CreateTopic(_ context.Context, in *sns.CreateTopicInput, _ ...
 }
 
 func (f *fakeSNS) ListTagsForResource(_ context.Context, _ *sns.ListTagsForResourceInput, _ ...func(*sns.Options)) (*sns.ListTagsForResourceOutput, error) {
+	if f.listTagsErr != nil {
+		return nil, f.listTagsErr
+	}
 	out := &sns.ListTagsForResourceOutput{}
 	for k, v := range f.tags {
 		out.Tags = append(out.Tags, snstypes.Tag{Key: aws.String(k), Value: aws.String(v)})
@@ -233,6 +253,8 @@ type fakeScheduler struct {
 	groupTagCalls    []*scheduler.TagResourceInput
 	groupDeletes     int
 	groupCreateErr   error
+	// groupTagsErr fails ListTagsForResource on the group (lagotto#412).
+	groupTagsErr error
 
 	// listByGroup, when set, are the ListSchedules pages per group; otherwise
 	// listPages are the default group's and every other group is empty.
@@ -388,6 +410,12 @@ func (f *fakeScheduler) DeleteScheduleGroup(_ context.Context, _ *scheduler.Dele
 }
 
 func (f *fakeScheduler) ListTagsForResource(_ context.Context, _ *scheduler.ListTagsForResourceInput, _ ...func(*scheduler.Options)) (*scheduler.ListTagsForResourceOutput, error) {
+	if f.groupTagsErr != nil {
+		return nil, f.groupTagsErr
+	}
+	if !f.groupExists {
+		return nil, &schedulertypes.ResourceNotFoundException{Message: aws.String("Schedule group lagotto does not exist.")}
+	}
 	out := &scheduler.ListTagsForResourceOutput{}
 	for k, v := range f.groupTags {
 		out.Tags = append(out.Tags, schedulertypes.Tag{Key: aws.String(k), Value: aws.String(v)})

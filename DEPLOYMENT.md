@@ -70,8 +70,13 @@ the tagged schedule group `lagotto`.
 poller's idle teardown, the account-wide teardown and the last mile) attribute
 by that tag alone: a resource with only one of lagotto's names is `foreign`,
 reported and never deleted, and `lagotto teardown` deletes a table only when
-it carries the tag. A resource tagged `spore-host:role=service` (spore.host's
-own live service) is never lagotto's, and `setup` and `deploy` never tag one.
+it carries the tag. `lagotto deploy --teardown`, the capacity reservation
+`lagotto cancel` releases and the instance profile `setup
+--revoke-instance-role` deletes follow the same rule (lagotto#412): a resource
+with only lagotto's name, or only a legacy `lagotto:managed` tag, is left in
+place and reported, with why and the AWS CLI command that removes it by hand.
+A resource tagged `spore-host:role=service` (spore.host's own live service) is
+never lagotto's, and `setup` and `deploy` never tag one.
 
 **`lagotto:managed`** is the older per-resource marker. It is not ownership: its
 values are matched on exactly, as a second condition, and are kept as they are;
@@ -79,9 +84,9 @@ it is not added to anything new:
 
 | Value | On | Read by |
 |---|---|---|
-| `cli` | the three tables, the artifact bucket, the poller log group, the `lagotto-cli-user` policy | the artifact bucket's and the policy's deleters (`deploy --teardown`, `teardown --iam-roles`), the poller's opt-in `AUTO_DELETE_TABLES` (with `spore-host:managed-by=lagotto` too) |
-| `true` | capacity reservations and SageMaker jobs the poller creates | `lagotto cancel` releases only reservations carrying it |
-| `instance-profile` | `lagotto-instance-role` and the instance profiles `setup` creates | the instance-profile deleters |
+| `cli` | the three tables, the artifact bucket, the poller log group, the `lagotto-cli-user` policy | the artifact bucket's deleter (`deploy --teardown`, with `spore-host:managed-by=lagotto` too) and the policy's (`teardown --iam-roles`), the poller's opt-in `AUTO_DELETE_TABLES` (with `spore-host:managed-by=lagotto` too) |
+| `true` | capacity reservations and SageMaker jobs the poller creates | `lagotto cancel` releases only reservations carrying it and `spore-host:managed-by=lagotto` (lagotto#412) |
+| `instance-profile` | `lagotto-instance-role` and the instance profiles `setup` creates | the instance-profile deleters (`setup --revoke-instance-role` with `spore-host:managed-by=lagotto` too, lagotto#412) |
 
 FSx filesystems and `lagotto-fsx-*` buckets created for an `fsx_create` launch
 are tagged by spawn, which creates them, not by lagotto.
@@ -523,25 +528,48 @@ there are **neither** active watches **nor** pending scheduled launches, so a
 lagotto deploy --teardown
 ```
 
-This deletes the poller resources in that region, in the order schedule (in
-either schedule group) → function → log group → topic → schedule group `lagotto`,
-so nothing can fire into a half-deleted poller and Lambda cannot recreate the log
-group once it is gone (#305). The schedule group is deleted only when nothing is
-left in it: a pending per-launch schedule keeps it until `lagotto teardown`. The log group
-`/aws/lambda/lagotto-capacity-poller` is deleted whether or not it carries the
-`lagotto:managed=cli` tag: its name belongs to the poller function, so an untagged
-one is the group Lambda created implicitly before #305. A teardown that finds
-only a leftover log group deletes it. Deleting the topic deletes its
-email subscriptions with it. It is idempotent: running it twice
-succeeds.
+This deletes the poller resources in that region, in the order schedule →
+function → log group → topic → schedule group `lagotto`, so nothing can fire
+into a half-deleted poller and Lambda cannot recreate the log group once it is
+gone (#305). The schedule group is deleted only when nothing is left in it: a
+pending per-launch schedule keeps it until `lagotto teardown`. Deleting the
+topic deletes its email subscriptions with it. It is idempotent: running it
+twice succeeds.
+
+**Each resource only when it is lagotto's** (lagotto#412): tagged
+`spore-host:managed-by=lagotto` and not `spore-host:role=service`. A resource
+with only lagotto's name is left in place, and the output says why and gives
+the AWS CLI command that deletes it by hand. `deploy` tags what it creates and
+adds the tag to what an older lagotto made, so run `lagotto deploy` once
+before tearing down a region deployed by an older one.
+
+- **The function, topic and log group** are judged by their own tags, read
+  with `lambda:ListTags`, `sns:ListTagsForResource` and
+  `logs:ListTagsForResource`. The one exception is a log group with no tags at
+  all, the group Lambda created implicitly before #305: it is deleted when this
+  teardown deletes lagotto's function, as the poller's idle teardown does.
+- **The poller schedule** cannot be tagged, so it is judged by its schedule
+  group `lagotto`'s tags. One still in the `default` group (from before
+  lagotto#324) is left: `default` is no tool's, so its tags say nothing.
+  `lagotto deploy` moves it into `lagotto`.
+- **What a kept resource depends on is kept**: a schedule left in place keeps
+  the function it invokes, and a function left in place keeps the log group it
+  writes to and the topic it publishes to.
+- **A tag that cannot be read** (an `AccessDenied`, a throttle) leaves that
+  resource in place, with the error; the rest go ahead as above, and the
+  command exits non-zero. The artifact bucket then stays too, since it goes
+  only after the poller is gone. A resource that is not there is skipped, so
+  a re-run after a partial teardown goes ahead.
 
 **The artifact bucket** `lagotto-lambda-<account>-<region>` is deleted last,
 after the poller, with every object version and delete marker in it (#264). Only
 when lagotto manages it: this account owns it (every call carries
-`ExpectedBucketOwner`) and it carries the `lagotto:managed=cli` tag. `lagotto
-deploy` writes the tag when it creates the bucket, and adds it to an existing
-default-named bucket this account owns, so a bucket from an older deploy becomes
-deletable after one more `deploy`. An untagged bucket is retained and reported. A
+`ExpectedBucketOwner`), it is tagged `spore-host:managed-by=lagotto` and not
+`spore-host:role=service` (lagotto#412), and it carries the `lagotto:managed=cli`
+tag. `lagotto deploy` writes both tags when it creates the bucket, and adds them
+to an existing default-named bucket this account owns, so a bucket from an older
+deploy becomes deletable after one more `deploy`. A bucket without them is
+retained and reported, with which tag it lacks. A
 bucket you supplied with `--lambda-bucket` is never tagged or deleted, even one
 spelled like the default. `lagotto doctor` warns about an artifact bucket in a
 region with no poller.

@@ -29,10 +29,11 @@
 // # Ownership
 //
 // spore-host:managed-by=lagotto is the only thing that makes a resource
-// lagotto's (lagotto#329): lagotto's footprint, and every teardown planned
-// from it, attribute by it alone, never by a name and never by
-// lagotto:managed. A resource tagged spore-host:role=service is never
-// lagotto's, and is never tagged by [Converge].
+// lagotto's (lagotto#329, [IsLagottos]): lagotto's footprint, every teardown
+// planned from it, `lagotto deploy --teardown`, `lagotto cancel` and `setup
+// --revoke-instance-role` (lagotto#412) attribute by it, never by a name and
+// never by lagotto:managed alone. A resource tagged spore-host:role=service
+// is never lagotto's, and is never tagged by [Converge].
 //
 // # lagotto:managed
 //
@@ -42,15 +43,18 @@
 //
 //   - "cli": created by the lagotto CLI (the three DynamoDB tables, the
 //     artifact bucket, the poller log group, the lagotto-cli-user policy).
-//     The artifact bucket's and the policy's deleters, and the poller's
-//     AUTO_DELETE_TABLES, delete only what carries it (the last also only
-//     what is tagged spore-host:managed-by=lagotto); `teardown` deletes a
-//     table only when it is tagged spore-host:managed-by=lagotto.
+//     The artifact bucket's deleter (also with spore-host:managed-by=lagotto,
+//     lagotto#412), the policy's, and the poller's AUTO_DELETE_TABLES (also
+//     with spore-host:managed-by=lagotto) delete only what carries it;
+//     `teardown` deletes a table only when it is tagged
+//     spore-host:managed-by=lagotto.
 //   - "true": created by the poller at runtime (capacity reservations,
 //     SageMaker jobs). `lagotto cancel` releases only a reservation that
-//     carries it.
+//     carries it and is tagged spore-host:managed-by=lagotto (lagotto#412).
 //   - "instance-profile": an instance profile (and lagotto's own instance
-//     role) that `setup` created. The instance-profile deleters require it.
+//     role) that `setup` created. The instance-profile deleters require it;
+//     the one `setup --revoke-instance-role` runs also requires
+//     spore-host:managed-by=lagotto (lagotto#412).
 //
 // spore-host:managed-by=lagotto is set on all of those and on everything
 // that has no lagotto:managed tag at all (the SNS topic, the Lambda, the
@@ -154,6 +158,32 @@ func Converge(existing, desired map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// IsLagottos reports whether t says a resource is lagotto's: tagged
+// spore-host:managed-by=lagotto, and not spore-host:role=service, which marks
+// spore.host's own live service (lagotto#329). A name, one of lagotto's, says
+// nothing, and nor does a legacy tag (lagotto:managed, spawn:managed). Every
+// path that deletes or releases what lagotto made decides by it: the
+// footprint and its teardowns, `lagotto teardown`'s tables, and `deploy
+// --teardown`, `lagotto cancel` and `setup --revoke-instance-role`
+// (lagotto#412).
+func IsLagottos(t map[string]string) bool {
+	return tags.IsManagedBy(t, tags.ToolLagotto) && !tags.IsService(t)
+}
+
+// NotLagottos says why t does not make a resource lagotto's ([IsLagottos]),
+// as a clause ("it is not tagged ..."), or "" when it does.
+func NotLagottos(t map[string]string) string {
+	switch {
+	case tags.IsService(t):
+		return "it is tagged " + tags.Role + "=" + tags.RoleService + ", so it is part of spore.host's own service, never lagotto's"
+	case ForeignManagedBy(t) != "":
+		return "its " + tags.ManagedBy + " tag names " + ForeignManagedBy(t) + ", not lagotto"
+	case !tags.IsManagedBy(t, tags.ToolLagotto):
+		return "it is not tagged " + tags.ManagedBy + "=" + string(tags.ToolLagotto) + ", so only its name is lagotto's (lagotto#329)"
+	}
+	return ""
 }
 
 // Stamp is who creates a resource and when, for its spore-host:owner and

@@ -21,7 +21,7 @@ type fakeLogs struct {
 	retention *int32
 	tags      map[string]string
 
-	createErr, tagErr, describeErr, retentionErr, deleteErr error
+	createErr, tagErr, describeErr, retentionErr, deleteErr, listTagsErr error
 
 	calls   []string
 	regions []string
@@ -56,6 +56,12 @@ func (f *fakeLogs) CreateLogGroup(_ context.Context, in *cloudwatchlogs.CreateLo
 
 func (f *fakeLogs) ListTagsForResource(_ context.Context, _ *cloudwatchlogs.ListTagsForResourceInput, optFns ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.ListTagsForResourceOutput, error) {
 	f.record("ListTagsForResource", optFns)
+	if f.listTagsErr != nil {
+		return nil, f.listTagsErr
+	}
+	if !f.exists {
+		return nil, &logstypes.ResourceNotFoundException{Message: aws.String("The specified log group does not exist.")}
+	}
 	tags := map[string]string{}
 	for k, v := range f.tags {
 		tags[k] = v
@@ -231,25 +237,42 @@ func TestDeletePollerLogGroup(t *testing.T) {
 }
 
 // The #305 leftover: an earlier teardown removed the function but not the
-// group. A re-run deletes the group on its own.
+// group. A re-run deletes the group on its own when it is lagotto's
+// (lagotto#412); one with only its name is left, and says how to delete it.
 func TestTeardown_DeletesALeftoverLogGroup(t *testing.T) {
-	log := &callLog{}
-	l := &fakeLambda{log: log, getErr: &lambdatypes.ResourceNotFoundException{Message: aws.String("Function not found")}}
-	sc := &fakeScheduler{log: log, getErr: &schedulertypes.ResourceNotFoundException{Message: aws.String("Schedule not found")}}
-	sn := &fakeSNS{log: log, getErr: &snstypes.NotFoundException{Message: aws.String("Topic not found")}}
-	d, _ := testDeployer(l, sn, sc)
-	lg := &fakeLogs{log: log, exists: true}
-	d.logs = lg
+	for _, c := range []struct {
+		name    string
+		tags    map[string]string
+		deleted bool
+		why     string
+	}{
+		{"lagotto's", lagottoTags(), true, ""},
+		{"untagged", nil, false, "no tags at all"},
+		{"legacy tag only", map[string]string{ManagedTagKey: ManagedTagValue}, false, "not tagged spore-host:managed-by=lagotto"},
+		{"the service's", map[string]string{"spore-host:role": "service"}, false, "spore-host:role=service"},
+	} {
+		log := &callLog{}
+		l := &fakeLambda{log: log, getErr: &lambdatypes.ResourceNotFoundException{Message: aws.String("Function not found")}}
+		sc := &fakeScheduler{log: log, getErr: &schedulertypes.ResourceNotFoundException{Message: aws.String("Schedule not found")}}
+		sn := &fakeSNS{log: log, getErr: &snstypes.NotFoundException{Message: aws.String("Topic not found")}}
+		d, _ := testDeployer(l, sn, sc)
+		lg := &fakeLogs{log: log, exists: true, tags: c.tags}
+		d.logs = lg
 
-	deleted, err := d.Teardown(context.Background(), "us-east-1", "123456789012")
-	if err != nil {
-		t.Fatalf("Teardown: %v", err)
-	}
-	if len(deleted) != 1 || deleted[0] != "log group "+PollerLogGroupName {
-		t.Errorf("deleted = %v, want only the log group", deleted)
-	}
-	if lg.exists {
-		t.Error("the log group survived the teardown")
+		res, err := d.Teardown(context.Background(), "us-east-1", "123456789012")
+		if err != nil {
+			t.Fatalf("%s: Teardown: %v", c.name, err)
+		}
+		if c.deleted {
+			if len(res.Deleted) != 1 || res.Deleted[0] != "log group "+PollerLogGroupName || lg.exists {
+				t.Errorf("%s: deleted = %v (still there: %v), want only the log group", c.name, res.Deleted, lg.exists)
+			}
+			continue
+		}
+		if len(res.Deleted) != 0 || !lg.exists || len(res.Left) != 1 || !strings.Contains(res.Left[0].Why, c.why) ||
+			!strings.Contains(res.Left[0].Why, "aws logs delete-log-group --log-group-name "+PollerLogGroupName+" --region us-east-1") {
+			t.Errorf("%s: deleted %v, left %+v; want it left, saying %q and how to delete it", c.name, res.Deleted, res.Left, c.why)
+		}
 	}
 }
 

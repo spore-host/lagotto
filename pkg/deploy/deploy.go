@@ -50,7 +50,6 @@ import (
 	cfn "github.com/spore-host/lagotto/deployment/cloudformation"
 	"github.com/spore-host/lagotto/pkg/awsarn"
 	"github.com/spore-host/lagotto/pkg/managedtags"
-	"github.com/spore-host/lagotto/pkg/schedgroup"
 )
 
 const (
@@ -342,99 +341,6 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) (*Result, error) {
 			fmt.Sprintf("schedule %s: %s", PollerScheduleName, schedAction),
 		},
 	}, nil
-}
-
-// Teardown deletes the poller resources explicitly, in the order
-// schedule → function → log group → topic → schedule group, and returns a description of each
-// one it actually removed.
-//
-// The order matters: the schedule goes FIRST so nothing can fire into a
-// half-deleted poller. Every step tolerates an already-absent resource, so a
-// Teardown is idempotent — running it twice, or after a partial failure, succeeds
-// and simply reports fewer deletions.
-//
-// Deliberately NOT deleted (each is stated in the CLI's confirmation prompt):
-//
-//   - The three DynamoDB tables. They hold watches and match history; `lagotto
-//     teardown` owns those.
-//   - Both IAM roles. runtimeiam owns them since #146 and the Scheduler invoke
-//     role is shared with the #49 per-launch schedules, so deleting it here would
-//     break a pending `lagotto launch --at`.
-//   - The artifact bucket. DeleteArtifactBucket (bucket.go, #264) is its
-//     deleter, called separately by `deploy --teardown` once this succeeds,
-//     and only for a lagotto-managed default bucket.
-//   - Per-launch lagotto-launch-sl-* schedules. Each belongs to a scheduled
-//     launch recorded in the retained scheduled-launches table, and a
-//     redeployed poller fires them again; deleting them here would strand
-//     those records as "pending" forever. `lagotto teardown` deletes the
-//     schedules together with the table (DeleteLaunchSchedules, #260).
-func (d *Deployer) Teardown(ctx context.Context, region, accountID string) ([]string, error) {
-	if region == "" || accountID == "" {
-		return nil, fmt.Errorf("teardown: region and accountID are required (the topic ARN is derived from them)")
-	}
-	var deleted []string
-
-	// 1. Schedule first: an enabled schedule firing into a deleted function just
-	// produces invocation errors, and a schedule outliving its target is worse than
-	// a target outliving its schedule. In both groups (#324): lagotto's, and the
-	// default one a schedule deployed before #324 is in.
-	for _, group := range schedgroup.Groups {
-		exists, err := d.pollerScheduleExists(ctx, group)
-		if err != nil {
-			return deleted, err
-		}
-		if !exists {
-			continue
-		}
-		if err := d.deletePollerSchedule(ctx, group); err != nil {
-			return deleted, err
-		}
-		what := "schedule " + PollerScheduleName
-		if group != schedgroup.Name {
-			what += " (schedule group " + group + ")"
-		}
-		deleted = append(deleted, what)
-	}
-
-	// 2. The function.
-	if exists, err := d.pollerFunctionExists(ctx); err != nil {
-		return deleted, err
-	} else if exists {
-		if err := d.deletePollerFunction(ctx); err != nil {
-			return deleted, err
-		}
-		deleted = append(deleted, "function "+PollerFunctionName)
-	}
-
-	// 3. The function's log group (#305), once nothing can write to it. Lambda
-	// recreates a missing group on the next invocation, so it must go after the
-	// function, never before.
-	if gone, err := d.deletePollerLogGroup(ctx, region); err != nil {
-		return deleted, err
-	} else if gone {
-		deleted = append(deleted, "log group "+PollerLogGroupName)
-	}
-
-	// 4. The topic last: it's the only resource whose deletion loses something
-	// (subscriptions), so it goes after the things that publish to it are gone.
-	if exists, err := d.alertsTopicExists(ctx, region, accountID); err != nil {
-		return deleted, err
-	} else if exists {
-		if err := d.deleteAlertsTopic(ctx, region, accountID); err != nil {
-			return deleted, err
-		}
-		deleted = append(deleted, "SNS topic "+AlertsTopicName)
-	}
-
-	// 5. lagotto's schedule group (#324), when nothing is left in it. Per-launch
-	// schedules are retained (see above), and keep it.
-	if gone, err := d.deleteScheduleGroupIfEmpty(ctx); err != nil {
-		return deleted, err
-	} else if gone {
-		deleted = append(deleted, "schedule group "+ScheduleGroupName)
-	}
-
-	return deleted, nil
 }
 
 // orDefault returns v, or d when v is empty.

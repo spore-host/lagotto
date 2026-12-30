@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ type fakeReleaser struct {
 	id      string
 }
 
-func (f *fakeReleaser) Release(_ context.Context, region, id string) (watcher.ReleaseOutcome, error) {
+func (f *fakeReleaser) ReleaseOwned(_ context.Context, region, id string) (watcher.ReleaseOutcome, error) {
 	f.calls++
 	f.region, f.id = region, id
 	return f.outcome, f.err
@@ -114,6 +115,53 @@ func TestCancel_FiredHoldNotPermitted(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q: %v", want, err)
 		}
+	}
+}
+
+// TestCancel_FiredHoldNotLagottos (lagotto#412): a fired hold whose
+// reservation's tags do not say lagotto made it is not released. cancel
+// fails, saying why and how to release it by hand, and the watch stays
+// matched.
+func TestCancel_FiredHoldNotLagottos(t *testing.T) {
+	refusal := &watcher.NotLagottosError{ID: "cr-0abc123", Region: "us-east-2", Why: "it is not tagged spore-host:managed-by=lagotto"}
+	rel := &fakeReleaser{err: refusal}
+	st := &statusRecorder{}
+	var out, errOut bytes.Buffer
+	err := cancelWatch(context.Background(), &out, &errOut, firedHold(), rel, st.fn, yes)
+	if !errors.Is(err, watcher.ErrNotLagottos) {
+		t.Fatalf("err = %v, want the refusal", err)
+	}
+	for _, want := range []string{"cr-0abc123 left in place: it is not tagged spore-host:managed-by=lagotto",
+		"aws ec2 cancel-capacity-reservation --capacity-reservation-id cr-0abc123 --region us-east-2", "Watch w-hold stays matched"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+	if len(st.set) != 0 || strings.Contains(out.String(), "Released") {
+		t.Errorf("status %v, output %q; want nothing released or changed", st.set, out.String())
+	}
+}
+
+// TestCancel_ActiveWatchNotLagottosReservation (lagotto#412): an active
+// watch whose recorded reservation is not lagotto's is cancelled all the
+// same; the reservation is left, and a note says why and how to release it.
+func TestCancel_ActiveWatchNotLagottosReservation(t *testing.T) {
+	w := &watcher.Watch{WatchID: "w-a", Status: watcher.StatusActive, PendingReservationID: "cr-9", PendingRegion: "us-west-2"}
+	rel := &fakeReleaser{err: &watcher.NotLagottosError{ID: "cr-9", Region: "us-west-2", Why: "it is tagged spore-host:role=service"}}
+	st := &statusRecorder{}
+	var out, errOut bytes.Buffer
+	if err := cancelWatch(context.Background(), &out, &errOut, w, rel, st.fn, yes); err != nil {
+		t.Fatal(err)
+	}
+	if rel.calls != 1 || rel.id != "cr-9" || rel.region != "us-west-2" {
+		t.Errorf("release calls %d id %q region %q", rel.calls, rel.id, rel.region)
+	}
+	if len(st.set) != 1 || st.set[0] != watcher.StatusCancelled {
+		t.Errorf("status set = %v, want [cancelled]", st.set)
+	}
+	if !strings.Contains(errOut.String(), "Note: capacity reservation cr-9 left in place: it is tagged spore-host:role=service") ||
+		!strings.Contains(errOut.String(), "--capacity-reservation-id cr-9 --region us-west-2") {
+		t.Errorf("note = %q", errOut.String())
 	}
 }
 

@@ -105,7 +105,8 @@ func init() {
 			"Setup adds spawn's spored/SSM baseline to the role and creates its instance profile; the poller may then only pass it to EC2. "+
 			"Every lagotto user can launch with an authorized role, so authorize only roles whose permissions they may all have.")
 	setupCmd.Flags().StringArrayVar(&setupRevokeRoles, "revoke-instance-role", nil,
-		"Remove a previously authorized instance role (repeatable), and the instance profile setup created for it. Takes precedence over --instance-role for the same name.")
+		"Remove a previously authorized instance role (repeatable), and the instance profile setup created for it, when that profile is tagged "+
+			"spore-host:managed-by=lagotto (the role itself is never changed). Takes precedence over --instance-role for the same name.")
 	setupCmd.Flags().StringArrayVar(&setupSageMakerRoles, "sagemaker-role", nil,
 		"Authorize the hosted poller to pass this SageMaker execution role (full role ARN, repeatable) for --service sagemaker watches. "+
 			"A job spec naming any other RoleArn fails at submit. Every lagotto user can submit jobs with an authorized role.")
@@ -239,8 +240,9 @@ type instanceProfileSetup interface {
 	// (runtimeiam.RemoveSpawnLegacyTags, lagotto#409). Best-effort: its error
 	// is a warning.
 	RemoveSpawnTags(ctx context.Context, roleName string) error
-	// DeleteManagedProfile deletes the role's instance profile if setup
-	// created it (runtimeiam.DeleteManagedInstanceProfile).
+	// DeleteManagedProfile deletes the role's instance profile if it is
+	// lagotto's and setup created it (runtimeiam.DeleteManagedInstanceProfile,
+	// lagotto#412). The role is never changed.
 	DeleteManagedProfile(ctx context.Context, roleName string) (bool, error)
 }
 
@@ -481,8 +483,13 @@ func applySetupRoles(ctx context.Context, iamClient runtimeiam.IAMAPI, profiles 
 		if containsString(roles, name) {
 			continue
 		}
+		// The authorization is revoked by now (the runtime policy above no
+		// longer names the role). The profile goes only when it is
+		// lagotto's and setup made it (lagotto#412); one that is not is
+		// left, with why and how to delete it by hand. The role itself is
+		// the administrator's and is never changed.
 		gone, err := profiles.DeleteManagedProfile(ctx, name)
-		if errors.Is(err, runtimeiam.ErrClaimedByAnotherTool) {
+		if errors.Is(err, runtimeiam.ErrClaimedByAnotherTool) || errors.Is(err, runtimeiam.ErrNotLagottos) {
 			_, _ = fmt.Fprintf(out, "warning: %v\n", err)
 			continue
 		}
