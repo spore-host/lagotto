@@ -40,8 +40,9 @@ How to read it:
 ## Outside any command
 
 What runs outside every command's own code: startup, the root command's
-persistent pre-run (the `--account` guard) and its post-run, the last mile
-(libs#78), which after a command succeeds checks what lagotto left behind.
+persistent pre-run (the `--account` guard) and the last mile (libs#78),
+which after a command, whether it succeeded or failed (lagotto#414), checks
+what lagotto left behind.
 A read your identity is not allowed is skipped silently (one debug line under
 `--verbose`), so none of these is needed for any command to work.
 `lagotto-cli-user` deliberately does not grant its reads of the

@@ -1176,9 +1176,11 @@ The poller's teardown leaves, and logs as `phase=kept`:
   but is never removed. Delete the stack, then run `lagotto teardown`
   ([CloudFormation](#alternate-deploy-via-cloudformation-iac--enterprise)).
 
-The CLI's **lazy last mile** (libs#78) checks what is left after a command
-succeeds, at most every 6 h per account and within a 30 s budget, with your
-own credentials. It reports:
+The CLI's **lazy last mile** (libs#78) checks what is left after a command,
+whether the command succeeded or failed (lagotto#414), at most every 6 h per
+account and within a 30 s budget, with your own credentials. It does not run
+after a command that did not look up your account (`sts:GetCallerIdentity`),
+one `--account` refused, or one you interrupted. It reports:
 
 - a stale lease, which it leaves to the region's poller;
 - an empty lifecycle table;
