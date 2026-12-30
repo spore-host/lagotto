@@ -429,9 +429,9 @@ func TestDeleterOutcomes(t *testing.T) {
 			t.Errorf("%s failure: %v", k, err)
 		}
 	}
-	for _, k := range []string{TypeTable + " lagotto-watches", TypeBucket + " " + deploy.DefaultBucketName(acct, "us-east-1")} {
-		if err := del(untagged, nil).Delete(ctx, res[k]); err == nil || !strings.Contains(err.Error(), "lagotto:managed") {
-			t.Errorf("%s without lagotto's tag: %v", k, err)
+	for k, tag := range map[string]string{TypeTable + " lagotto-watches": "spore-host:managed-by=lagotto", TypeBucket + " " + deploy.DefaultBucketName(acct, "us-east-1"): "lagotto:managed"} {
+		if err := del(untagged, nil).Delete(ctx, res[k]); err == nil || !strings.Contains(err.Error(), tag) {
+			t.Errorf("%s without lagotto's tag: %v, want one naming %s", k, err, tag)
 		}
 	}
 	// A bucket that is not this account's artifact bucket for its region.

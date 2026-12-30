@@ -26,12 +26,34 @@
 //
 // # Ownership
 //
-// A resource tagged spore-host:managed-by=lagotto is "tagged"; one that only
-// has lagotto's name (made before lagotto#324 tagged everything) is
-// "legacy-name", reported and never deleted; anything else listed (an
-// administrator's authorized instance role) is "foreign". A schedule cannot
-// be tagged, so it carries its group's tags: tagged in lagotto's groups,
-// legacy-name in the default one.
+// Only the tag says a resource is lagotto's (lagotto#329): one tagged
+// spore-host:managed-by=lagotto is "tagged", and everything else listed is
+// "foreign", never deleted. A name is never ownership: a resource that has
+// only lagotto's name (an older lagotto's, made before lagotto#324 tagged
+// everything, or anyone else's) is foreign, as is an administrator's
+// authorized instance role. One is still listed because it holds a name
+// lagotto uses, and because what it depends on is kept while it stays: the
+// delete guard refuses it, and a teardown then deletes nothing it depends on.
+//
+// A resource tagged spore-host:role=service belongs to spore.host's own live
+// service (the infra account's service tables have lagotto's table names)
+// and is never lagotto's, whatever else it carries. It is not listed, unless
+// it also carries lagotto's tag, a claim of two owners that is listed as
+// foreign. Its activity, a table's watches, still counts: that only ever
+// keeps what lagotto has.
+//
+// A schedule cannot be tagged, so it carries its group's tags: tagged in
+// lagotto's groups when the group is, foreign in the default group (a
+// lagotto-* schedule there was made before lagotto#324 and has only
+// lagotto's name). It keeps its class and what it depends on, so a pending
+// launch's schedule there still keeps the table that records it.
+//
+// The legacy tags are not ownership either. lagotto:managed is still
+// written, and the deleters that check it check it in addition to the
+// footprint's verdict; lagotto:managed=true still finds a capacity
+// reservation or training job as activity (which only keeps things).
+// spawn's legacy ownership tags count only against lagotto: a profile for an
+// authorized role that carries them is foreign (managedtags.ForeignOwner).
 //
 // # Class
 //
@@ -429,36 +451,25 @@ func (f Facts) partition() string {
 // orphan nothing lists or cancels. `lagotto doctor`'s launch-schedule check
 // (#260) and the footprint both decide it here.
 func LaunchScheduleRecorded(schedule string, recorded []string) bool {
-	for _, r := range recorded {
-		if r != "" && (schedule == r || isRetryOf(schedule, r)) {
-			return true
-		}
-	}
-	return false
+	return deploy.LaunchScheduleRecorded(schedule, recorded)
 }
 
-func isRetryOf(schedule, recorded string) bool {
-	n := len(recorded) + len("-r")
-	if len(schedule) <= n || schedule[:n] != recorded+"-r" {
-		return false
-	}
-	for _, c := range schedule[n:] {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// ownership attributes a resource lagotto named.
-func ownership(t map[string]string, lagottoNamed bool) fp.Ownership {
-	switch {
-	case tags.IsManagedBy(t, Tool):
+// ownership attributes a listed resource by its tags alone (lagotto#329):
+// tagged when it carries spore-host:managed-by=lagotto and is not part of
+// spore.host's own service (spore-host:role=service), foreign otherwise.
+// Its name, which is how most of them were found, says nothing.
+func ownership(t map[string]string) fp.Ownership {
+	if tags.IsManagedBy(t, Tool) && !tags.IsService(t) {
 		return fp.OwnershipTagged
-	case lagottoNamed:
-		return fp.OwnershipLegacyName
 	}
 	return fp.OwnershipForeign
+}
+
+// serviceOnly reports whether t marks a resource of spore.host's own live
+// service (spore-host:role=service) that makes no claim of lagotto's: not
+// lagotto's, and not listed (see the package documentation).
+func serviceOnly(t map[string]string) bool {
+	return tags.IsService(t) && !tags.IsManagedBy(t, Tool)
 }
 
 // class applies the one rule above every other: anything tagged permanent is
@@ -503,6 +514,14 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 			Ownership: own, Class: class(it.Tags, c), DependsOn: compact(deps), Tags: it.Tags,
 		})
 	}
+	// found adds a resource found by one of lagotto's names (or its tags),
+	// attributed by its tags alone; spore.host's own service's is not listed.
+	found := func(dst *[]fp.Resource, region, typ string, it Item, c fp.Class, deps ...string) {
+		if serviceOnly(it.Tags) {
+			return
+		}
+		add(dst, region, typ, it, ownership(it.Tags), c, deps...)
+	}
 
 	anyActive := false
 	pollerRoleActive := false
@@ -518,17 +537,17 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 		var tableARNs []string
 		scheduledARN := inRegion("dynamodb", reg, "table/"+o.ScheduledTable)
 		for _, t := range r.Tables {
-			add(&regional, reg, TypeTable, t.Item, ownership(t.Tags, true), activeOr(active, fp.ClassLitter))
+			found(&regional, reg, TypeTable, t.Item, activeOr(active, fp.ClassLitter))
 			tableARNs = append(tableARNs, t.ARN)
 			if t.Name == o.ScheduledTable {
 				scheduledARN = t.ARN
 			}
 		}
 		if r.Bucket != nil {
-			add(&regional, reg, TypeBucket, *r.Bucket, ownership(r.Bucket.Tags, true), activeOr(active && r.Function != nil, fp.ClassLitter))
+			found(&regional, reg, TypeBucket, *r.Bucket, activeOr(active && r.Function != nil, fp.ClassLitter))
 		}
 		if r.Topic != nil {
-			add(&regional, reg, TypeTopic, *r.Topic, ownership(r.Topic.Tags, true), activeOr(active, fp.ClassLitter))
+			found(&regional, reg, TypeTopic, *r.Topic, activeOr(active, fp.ClassLitter))
 		}
 		fnClass := activeOr(active, fp.ClassLitter)
 		fnARN := inRegion("lambda", reg, "function:"+deploy.PollerFunctionName)
@@ -545,7 +564,7 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 			if r.LogGroup != nil {
 				deps = append(deps, r.LogGroup.ARN)
 			}
-			add(&regional, reg, TypeFunction, *r.Function, ownership(r.Function.Tags, true), fnClass, deps...)
+			found(&regional, reg, TypeFunction, *r.Function, fnClass, deps...)
 		}
 
 		// Schedules first, so each group's class can follow theirs.
@@ -577,36 +596,36 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 				deps = append(deps, s.TargetARN)
 			}
 			deps = append(deps, groupARN[s.Group], invokeRole)
-			t := groupTags[s.Group] // a schedule carries its group's tags
-			own := fp.OwnershipLegacyName
-			if s.Group != schedgroup.Default {
-				own = ownership(t, true)
-			}
+			// A schedule carries its group's tags. One in the default group
+			// (made before lagotto#324) carries none: it has only lagotto's
+			// name, so it is foreign, reported and never deleted, and it
+			// still keeps what it depends on (lagotto#329).
+			t := groupTags[s.Group]
 			if s.Group == schedgroup.Default {
 				t = nil
 			}
 			c = class(t, c)
 			groupActive[s.Group] = groupActive[s.Group] || c == fp.ClassActive
-			add(&regional, reg, TypeSchedule, Item{ARN: inRegion("scheduler", reg, "schedule/"+s.Group+"/"+s.Name), Name: s.Name, Tags: copyTags(t)}, own, c, deps...)
+			found(&regional, reg, TypeSchedule, Item{ARN: inRegion("scheduler", reg, "schedule/"+s.Group+"/"+s.Name), Name: s.Name, Tags: copyTags(t)}, c, deps...)
 		}
 		for _, g := range r.Groups {
-			add(&regional, reg, TypeScheduleGroup, g, ownership(g.Tags, true), activeOr(groupActive[g.Name], fp.ClassLitter))
+			found(&regional, reg, TypeScheduleGroup, g, activeOr(groupActive[g.Name], fp.ClassLitter))
 		}
 		for _, h := range r.Holds {
-			add(&regional, reg, TypeCapacityReservation, h, ownership(h.Tags, true), fp.ClassActive)
+			found(&regional, reg, TypeCapacityReservation, h, fp.ClassActive)
 		}
 		for _, j := range r.Jobs {
-			add(&regional, reg, TypeTrainingJob, j, ownership(j.Tags, true), fp.ClassActive)
+			found(&regional, reg, TypeTrainingJob, j, fp.ClassActive)
 		}
 		if r.Stack != nil {
-			add(&regional, reg, TypeStack, *r.Stack, ownership(r.Stack.Tags, true), fp.ClassLitter)
+			found(&regional, reg, TypeStack, *r.Stack, fp.ClassLitter)
 		}
 		if r.LogGroup != nil {
 			c := fp.ClassResidue // its function is gone: Lambda recreated it
 			if r.Function != nil {
 				c = fnClass
 			}
-			add(&logGroups, reg, TypeLogGroup, *r.LogGroup, ownership(r.LogGroup.Tags, true), c)
+			found(&logGroups, reg, TypeLogGroup, *r.LogGroup, c)
 		}
 	}
 
@@ -620,10 +639,10 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 	everywhereActive := anyActive || !known
 	var global []fp.Resource
 	for _, p := range f.Account.InstanceProfiles {
-		add(&global, Global, TypeInstanceProfile, p.Item, ownership(p.Tags, true), activeOr(everywhereActive, fp.ClassLitter), roleARNs(part, acct, p.Roles)...)
+		found(&global, Global, TypeInstanceProfile, p.Item, activeOr(everywhereActive, fp.ClassLitter), roleARNs(part, acct, p.Roles)...)
 	}
 	for _, p := range f.Account.AuthorizedProfiles {
-		own := ownership(p.Tags, false)
+		own := ownership(p.Tags)
 		if managedtags.ForeignOwner(p.Tags) != "" {
 			// Another tool's ownership tags too (lagotto#341): not lagotto's
 			// to delete, whatever lagotto's own tags say.
@@ -645,13 +664,13 @@ func Classify(f Facts, o Options, now time.Time) *fp.Report {
 		default:
 			c = activeOr(everywhereActive, fp.ClassLitter)
 		}
-		add(&global, Global, TypeRole, role, ownership(role.Tags, true), c)
+		found(&global, Global, TypeRole, role, c)
 	}
 	for _, role := range f.Account.AuthorizedRoles {
 		add(&global, Global, TypeRole, role, fp.OwnershipForeign, activeOr(everywhereActive, fp.ClassLitter))
 	}
 	if p := f.Account.Policy; p != nil {
-		add(&global, Global, TypePolicy, *p, ownership(p.Tags, true), activeOr(f.Account.PolicyAttachments > 0, fp.ClassLitter))
+		found(&global, Global, TypePolicy, *p, activeOr(f.Account.PolicyAttachments > 0, fp.ClassLitter))
 	}
 
 	rep.Resources = append(append(append(rep.Resources, regional...), global...), logGroups...)

@@ -24,6 +24,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The permissions boundary `spore-host/spawn-instance-boundary` and the
     managed spored baseline policy are as in v0.182.0. The poller's
     launches are unchanged.
+- **Name-only matches are no longer reported as lagotto's** (#329, phase 5
+  of spore-host/spore-host#752). Only `spore-host:managed-by=lagotto` makes a
+  resource lagotto's now. A lagotto name alone does not, and neither do the
+  legacy tags `lagotto:managed` and `spawn:managed`. This holds in `lagotto
+  footprint` and in every teardown planned from it: `teardown --plan`, the
+  poller's idle teardown, the account-wide teardown and the last mile.
+  - **`lagotto footprint`:** ownership is `tagged` or `foreign`, never
+    `legacy-name`. A resource with only one of lagotto's names (an older
+    lagotto's, from before #324, or anyone else's) is `foreign`. So are a
+    `lagotto-*` schedule in the `default` schedule group, the legacy
+    CloudFormation stack `lagotto`, and a capacity reservation or training
+    job found by `lagotto:managed=true` alone. Each is still listed and never
+    deleted, and while it stays a teardown still keeps what it depends on, as
+    before. A capacity reservation or training job found that way still
+    makes its region active.
+  - **spore.host's own service:** a resource tagged `spore-host:role=service`
+    is never lagotto's. It is not listed at all, unless it also carries
+    lagotto's tag, in which case it is listed as `foreign`. The infra
+    account's live service tables `lagotto-watches` and
+    `lagotto-match-history`, which until now were listed as `legacy-name`
+    litter, drop out of its footprint. `lagotto setup` and `lagotto deploy`
+    no longer add lagotto's tags to such a resource they find by name.
+  - **`lagotto teardown` (without `--plan`)** deletes a table only when it
+    is tagged `spore-host:managed-by=lagotto` and not
+    `spore-host:role=service`. Until now it deleted the watches and history
+    tables by name, and the scheduled-launches table by
+    `lagotto:managed=cli`. A table that does not pass is left in place and
+    reported. `lagotto setup` tags the tables an older lagotto made.
+  - **`lagotto teardown`'s per-launch schedules:** a `lagotto-launch-sl-*`
+    schedule in the `default` group is deleted only when a scheduled-launch
+    record names it, or it is the poller's retry of one. Any other one there
+    is left in place and reported, with the command to delete it. Those in
+    lagotto's `lagotto` group are deleted as before.
+  - **The poller's opt-in `AUTO_DELETE_TABLES`** now also requires
+    `spore-host:managed-by=lagotto`, on top of `lagotto:managed=cli`.
+  - **Unchanged:** a teardown still needs lagotto's tag and lagotto's name
+    to delete anything. The poller's own log group, which Lambda recreates
+    untagged, still gets its one-shot job when lagotto's tagged function is
+    removed. `deploy --teardown`, `lagotto cancel` and `setup
+    --revoke-instance-role` are unchanged. The footprint JSON schema is
+    unchanged too: `legacy-name` remains a valid value, and lagotto just
+    no longer emits it.
 
 ### Fixed
 

@@ -53,6 +53,7 @@ func EvalLaunchSchedules(region string, schedules []string, listErr error, recor
 	for _, o := range orphans {
 		c.Detail = append(c.Detail, fmt.Sprintf("aws scheduler delete-schedule --name %s --region %s", o, region))
 	}
-	c.Detail = append(c.Detail, "or 'lagotto teardown' (deletes every per-launch schedule together with lagotto's tables)")
+	c.Detail = append(c.Detail, "or 'lagotto teardown', which deletes one in lagotto's schedule group together with lagotto's tables "+
+		"(one in the default group has only lagotto's name, and it is left: lagotto#329)")
 	return c, true
 }

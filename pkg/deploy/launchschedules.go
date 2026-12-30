@@ -60,6 +60,34 @@ func IsScheduleOfLaunch(name, scheduleID string) bool {
 	return true
 }
 
+// LaunchScheduleRecorded reports whether a per-launch schedule belongs to a
+// scheduled-launch record: it is a recorded schedule name, or one of the
+// poller's boundary retries of one (<name>-r<n>, #62). One that does not is an
+// orphan nothing lists or cancels. `lagotto doctor`'s launch-schedule check
+// (#260), the footprint and `lagotto teardown` (DeleteLaunchSchedules) all
+// decide it here.
+func LaunchScheduleRecorded(schedule string, recorded []string) bool {
+	for _, r := range recorded {
+		if r != "" && (schedule == r || isRetryOf(schedule, r)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRetryOf(schedule, recorded string) bool {
+	n := len(recorded) + len("-r")
+	if len(schedule) <= n || schedule[:n] != recorded+"-r" {
+		return false
+	}
+	for _, c := range schedule[n:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // ListLaunchSchedules returns the name of every per-launch schedule in
 // lagotto's schedule group and the default one (#324), sorted and without
 // duplicates, following every page.
@@ -128,14 +156,25 @@ type LaunchScheduleTeardown struct {
 	// GroupDeleted reports that DeleteLaunchSchedules also deleted lagotto's
 	// schedule group, which nothing was left in (#324).
 	GroupDeleted bool
+	// Left holds the per-launch schedules DeleteLaunchSchedules found in the
+	// default schedule group that no scheduled-launch record names: they
+	// have only lagotto's name, so they are not lagotto's to delete
+	// (lagotto#329), and were left in place.
+	Left []string
 }
 
-// DeleteLaunchSchedules deletes every per-launch schedule (#260): the ones
-// named by scheduled-launch records (recorded) and every one ListLaunchSchedules
-// finds, which catches the poller's retry schedules and any schedule whose
-// record is gone. A recorded name without LaunchSchedulePrefix is skipped:
-// lagotto never writes one, so it is not lagotto's to delete. Then, when no
-// schedule is left in it, it deletes lagotto's schedule group (#324).
+// DeleteLaunchSchedules deletes the per-launch schedules (#260): the ones
+// named by scheduled-launch records (recorded, and their -r<n> retries) in
+// either group, and every one ListLaunchSchedules finds in lagotto's schedule
+// group, which catches the poller's retry schedules and any schedule there
+// whose record is gone. A recorded name without LaunchSchedulePrefix is
+// skipped: lagotto never writes one, so it is not lagotto's to delete. Then,
+// when no schedule is left in it, it deletes lagotto's schedule group (#324).
+//
+// One in the default group that no record names is left in place and
+// reported in Left (lagotto#329): a schedule takes no tags, and one there
+// (made before #324) has only lagotto's name, which is not ownership. One a
+// record names goes, before the table that is its only record.
 //
 // The listing runs before any deletion, so a caller without
 // scheduler:ListSchedules gets an error and nothing is deleted. A schedule that
@@ -145,7 +184,17 @@ func (d *Deployer) DeleteLaunchSchedules(ctx context.Context, recorded []string)
 	if err != nil {
 		return LaunchScheduleTeardown{}, err
 	}
-	res, err := d.deleteSchedules(ctx, recorded, listed, IsLaunchSchedule)
+	var ours []scheduleRef
+	var left []string
+	for _, r := range listed {
+		if r.group == schedgroup.Default && !LaunchScheduleRecorded(r.name, recorded) {
+			left = append(left, r.name)
+			continue
+		}
+		ours = append(ours, r)
+	}
+	res, err := d.deleteSchedules(ctx, recorded, ours, IsLaunchSchedule)
+	res.Left = left
 	if err != nil {
 		return res, err
 	}

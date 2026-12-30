@@ -14,12 +14,14 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/spf13/cobra"
 	"github.com/spore-host/libs/lifecycle"
+	"github.com/spore-host/libs/tags"
 
 	"github.com/spore-host/lagotto/pkg/awscfg"
 	"github.com/spore-host/lagotto/pkg/cliiam"
 	"github.com/spore-host/lagotto/pkg/deploy"
 	"github.com/spore-host/lagotto/pkg/idle"
 	"github.com/spore-host/lagotto/pkg/inventory"
+	"github.com/spore-host/lagotto/pkg/schedgroup"
 	"github.com/spore-host/lagotto/pkg/watcher"
 )
 
@@ -62,17 +64,21 @@ name the topic, log group and bucket whose tags it reads.
 
 By default it refuses to delete tables that still hold records, so you don't lose
 match history or a pending scheduled launch; pass --force to delete regardless.
-The scheduled-launches table is deleted only if it carries lagotto's
-lagotto:managed=cli tag; an untagged table of that name is left in place and
-reported. A table that does not exist is skipped.
+A table is deleted only when it is tagged spore-host:managed-by=lagotto and not
+spore-host:role=service (spore.host's own service): one that only has
+lagotto's name is not lagotto's, and is left in place and reported
+(lagotto#329). 'lagotto setup' tags the tables an older lagotto made. A table
+that does not exist is skipped.
 
 Before deleting the tables it deletes the per-launch EventBridge Scheduler
 schedules 'lagotto launch' creates (lagotto-launch-sl-*): every one a
-scheduled-launch record names, and every one with that prefix in lagotto's
-schedule group "lagotto" and in the "default" group (where schedules created
-before lagotto#324 are), including the poller's retry schedules and any whose
-record is gone. Then it deletes the "lagotto" schedule group if nothing is left
-in it (a deployed poller's schedule keeps it). The scheduled-launches table is the only record of those schedules, and a
+scheduled-launch record names, and the poller's retries of it, in lagotto's
+schedule group "lagotto" or the "default" group (where schedules created before
+lagotto#324 are), and every one with that prefix in "lagotto", including any
+whose record is gone. One in "default" that no record names is left in place
+and reported: a schedule takes no tags, so it has only lagotto's name, which is
+not lagotto's to go by (lagotto#329). Then it deletes the "lagotto" schedule
+group if nothing is left in it (a deployed poller's schedule keeps it). The scheduled-launches table is the only record of those schedules, and a
 cron schedule never removes itself, so deleting the table first would leave it
 firing indefinitely. A schedule that no longer exists is reported, not an error.
 With --force this cancels any pending scheduled launch. If the schedules cannot
@@ -93,8 +99,9 @@ deleting anything, while a poller still exists in any of them (remove each with
 --iam-roles also deletes the customer-managed policy lagotto-cli-user that
 'lagotto setup' writes for the people who run lagotto (lagotto#232), once nothing
 is attached to it: while any user, group or role has it, it is kept and reported
-(detach it yourself first if you mean to remove it). A policy of that name without
-lagotto's lagotto:managed=cli tag is left in place and reported.
+(detach it yourself first if you mean to remove it). A policy of that name not
+tagged spore-host:managed-by=lagotto, or without lagotto's lagotto:managed=cli
+tag, is left in place and reported.
 
 --iam-roles also deletes each region's empty lagotto-teardown schedule group
 (lagotto#382). A poller's idle teardown leaves it: its one-shot jobs, which
@@ -137,9 +144,10 @@ the poller before its role, topic and tables, each log group after every
 function), each one re-checked first: one that is gone is skipped, and one
 whose tags or class changed since the plan is refused. Only a resource tagged
 spore-host:managed-by=lagotto, with lagotto's name, is ever deleted; never one
-tagged spore-host:role=service or spore-host:permanent=true, a legacy-name or
-foreign one, a capacity reservation, a training job or the legacy stack. When
-one is not removed, nothing it depends on is tried.
+tagged spore-host:role=service or spore-host:permanent=true, a foreign one (one
+with only lagotto's name among them, lagotto#329), a capacity reservation, a
+training job or the legacy stack. When one is not removed, nothing it depends
+on is tried.
 
 --mode report, the default, deletes nothing and says what reap would delete.
 --mode reap deletes and needs --yes. It first takes the teardown lease
@@ -254,8 +262,9 @@ func runTeardown(cmd *cobra.Command, args []string) error {
 		_, _ = fmt.Fprintf(out, "Already absent: %s\n", strings.Join(res.Absent, ", "))
 	}
 	for _, name := range res.Unmanaged {
-		_, _ = fmt.Fprintf(out, "Left table %s in place: it lacks the lagotto:managed=cli tag, so lagotto did not create it. "+
-			"Delete it yourself if it is yours.\n", name)
+		_, _ = fmt.Fprintf(out, "Left table %s in place: it is not tagged %s=%s (or it is tagged %s=%s, spore.host's own service), "+
+			"so it is not lagotto's: only its name is. 'lagotto setup' tags the tables an older lagotto made; "+
+			"delete it yourself if it is yours.\n", name, tags.ManagedBy, tags.ToolLagotto, tags.Role, tags.RoleService)
 	}
 	// The region's lagotto lifecycle item: with its tables gone and no poller
 	// left, nothing will ever carry it on, and while it is in use it keeps the
@@ -307,8 +316,10 @@ type launchScheduleDeleter interface {
 // newLaunchScheduleDeleter builds the scheduler teardown uses. A seam for tests.
 var newLaunchScheduleDeleter = func(cfg aws.Config) launchScheduleDeleter { return deploy.New(cfg) }
 
-// deleteLaunchSchedules deletes every per-launch schedule, those the
-// scheduled-launch records name and those found by prefix, and reports each.
+// deleteLaunchSchedules deletes the per-launch schedules, those the
+// scheduled-launch records name and those found by prefix in lagotto's
+// group, and reports each, and each it left in the default group
+// (lagotto#329).
 // Any failure is returned before a table is touched, so the records survive
 // for a retry.
 func deleteLaunchSchedules(ctx context.Context, store teardownTables, sched launchScheduleDeleter, out io.Writer) error {
@@ -326,6 +337,12 @@ func deleteLaunchSchedules(ctx context.Context, store teardownTables, sched laun
 	}
 	if len(res.Absent) > 0 {
 		_, _ = fmt.Fprintf(out, "Schedules already absent: %s\n", strings.Join(res.Absent, ", "))
+	}
+	for _, name := range res.Left {
+		_, _ = fmt.Fprintf(out, "Left schedule %s in the %q schedule group in place: no scheduled-launch record names it, "+
+			"and a schedule takes no tags, so only its name is lagotto's (lagotto#329). "+
+			"Delete it yourself if it is yours: aws scheduler delete-schedule --group-name %s --name %s\n",
+			name, schedgroup.Default, schedgroup.Default, name)
 	}
 	if res.GroupDeleted {
 		_, _ = fmt.Fprintf(out, "Deleted schedule group %s (nothing was left in it)\n", deploy.ScheduleGroupName)
