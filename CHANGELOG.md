@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.87.0] - 2027-01-02
+
 ### Changed
 
 - **`github.com/spore-host/libs` v0.65.0 → v0.67.0** (spore-host/libs#118), in the CLI and the capacity poller. A lifecycle table that holds another tool's residue marker (spawn's self-hosted reaper writes `residue#spawn` when it removes itself) is now kept: neither lagotto's last mile nor the poller's account-wide close deletes the table while the marker names something left. v0.66.0's account-wide lease is opt-in, and lagotto doesn't opt in.
@@ -3730,7 +3732,8 @@ Initial tagged release from the standalone `spore-host/lagotto` repository.
 Older releases are summarized in the
 [GitHub Releases](https://github.com/spore-host/lagotto/releases) for this repo.
 
-[Unreleased]: https://github.com/spore-host/lagotto/compare/v0.86.0...HEAD
+[Unreleased]: https://github.com/spore-host/lagotto/compare/v0.87.0...HEAD
+[0.87.0]: https://github.com/spore-host/lagotto/compare/v0.86.0...v0.87.0
 [0.86.0]: https://github.com/spore-host/lagotto/compare/v0.85.0...v0.86.0
 [0.85.0]: https://github.com/spore-host/lagotto/compare/v0.84.0...v0.85.0
 [0.84.0]: https://github.com/spore-host/lagotto/compare/v0.83.0...v0.84.0
